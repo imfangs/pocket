@@ -42,6 +42,12 @@ Explicit native decision lists take precedence, including empty lists. Installed
 
 Legacy clients keep their once-only `choices`/`decision` path and normal request keys remain byte compatible so accepted/unknown receipts survive an update. A present empty or malformed `approvalOptions` list never falls back to an invented grant. Missing file review data, oversized content or ambiguous/unencodable text removes grants while preserving available refusals. Keep rules, hosts, directories and permission scopes fully reviewable; test approvals with synthetic peers, not real user requests.
 
+## Desktop snapshot compatibility
+
+The bundled transport accepts the verified local snapshot protocol versions 11 and 13. Acceptance still requires the original owner, targeted client, local host, conversation ID and valid state envelope. Version numbers must be integers; unknown versions are rejected. Version 13 retains the consumed snapshot/canonical-history fields and the existing mutation RPC versions, so this adaptation does not change sending, stopping, settings or approval semantics.
+
+Keep explicit bridge-module overrides under the installation owner's control. Using Pocket's bundled modules pins transport behavior to its source release and avoids changes in another live tools checkout affecting the service. Local compatibility patches record their current hash separately from the original upstream hash in `vendor/codex-bridge/provenance.json`.
+
 ## Runtime activity clocks
 
 The optional native `runtimeActivity.lastActionAt` records only timestamped visible replies and command, tool, file or delegation activity from the current turn. Reasoning, analysis, compaction and status reads do not reset it. The broader `lastEventAt` remains compatible with older clients and is never treated as an action clock by the current frontend. Missing action timing is unknown, not proof that no work occurred.

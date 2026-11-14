@@ -22,13 +22,19 @@ const pythonConfig = config => JSON.parse(execFileSync(python, ['-B', '-c',
   'import json,sys;sys.path.insert(0,sys.argv[1]);from bridge_config import load_bridge_config;print(json.dumps(load_bridge_config()))', join(root, 'bin')],
   { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NAVIGATOR_BRIDGE_CONFIG: config }, timeout: 5000 }));
 
-test('bundled standard-library bridge files keep their exact recorded source bytes', () => {
+test('bundled bridge files retain upstream provenance and bind explicitly patched current bytes', () => {
   const provenance = JSON.parse(readFileSync(join(modules, 'provenance.json')));
   assert.deepEqual(provenance.files.map(file => file.file).sort(), ['app_ipc.py', 'archive_cli.py', 'contracts.py', 'metadata_cli.py']);
   for (const file of provenance.files) {
     const bytes = readFileSync(join(modules, file.file));
-    assert.equal(createHash('sha256').update(bytes).digest('hex'), file.sha256);
-    assert.equal(file.modified, false);
+    const patched = file.file === 'app_ipc.py';
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), patched ? file.localPatch.sha256 : file.sha256);
+    assert.equal(file.modified, patched);
+    if (patched) {
+      assert.notEqual(file.localPatch.sha256, file.sha256);
+      assert.deepEqual(file.localPatch.snapshotVersions, [11, 13]);
+      assert.ok(file.localPatch.reason);
+    } else assert.equal(file.localPatch, undefined);
     assert.equal(file.sourceMatchesCommit, true);
   }
 });

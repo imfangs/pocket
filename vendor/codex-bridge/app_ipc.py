@@ -85,7 +85,8 @@ class AppIPC:
                     or self.client_id not in message["targetClientIds"] or params.get("hostId") != "local"):
                 raise CompatibilityError("unsupported_app_protocol:snapshot_envelope")
             change = params.get("change", {})
-            if message.get("version") != 11:
+            version = message.get("version")
+            if type(version) is not int or version not in (11, 13):
                 raise CompatibilityError("unsupported_snapshot_protocol")
             if not isinstance(change, dict):
                 raise CompatibilityError("unsupported_app_protocol:snapshot_envelope")
