@@ -6,13 +6,13 @@ const mac = 1790000000000, mono = 1000, scope = 'machine/source/thread';
 const active = { source: 'desktop', resumeState: 'resumed', runtime: 'active', latestTurnStatus: 'inProgress',
   activeTurnId: 'current', latestTurnId: 'current', messages: [], checkedAt: mac, canSend: true, hint: '',
   turnTiming: { turnId: 'current', status: 'inProgress', startedAt: mac - 20 * 60000, observedAt: mac, durationMs: null },
-  runtimeActivity: { turnId: 'current', lastMessageAt: mac - 14 * 60000, lastEventAt: mac - 4 * 1000, activeOperation: null } };
+  runtimeActivity: { turnId: 'current', lastMessageAt: mac - 14 * 60000, lastEventAt: mac - 4 * 1000, lastActionAt: mac - 4 * 1000, activeOperation: null } };
 const capture = (history = active, previous = null, receivedAt = mono) => observeConversationRuntime(history, { scope, receivedAt, previous });
 const feedback = (observation = capture(), extra = {}) => conversationRuntimeFeedback({ scope, history: active, observation, working: true, now: mono, ...extra });
 
 test('explicit disclosure can inspect a short run without inventing a new event or renewing authority', () => {
   const short = { ...active, turnTiming: { ...active.turnTiming, startedAt: mac - 30000 },
-    runtimeActivity: { ...active.runtimeActivity, lastMessageAt: mac - 20000, lastEventAt: mac - 4000 } };
+    runtimeActivity: { ...active.runtimeActivity, lastMessageAt: mac - 20000, lastEventAt: mac - 4000, lastActionAt: mac - 4000 } };
   const observation = capture(short);
   assert.equal(feedback(observation, { history: short }), null);
   const expanded = feedback(observation, { history: short, includeRecent: true });
@@ -25,7 +25,7 @@ test('explicit disclosure can inspect a short run without inventing a new event 
 
 test('text silence and real tool events have separate clocks, independent of the phone wall clock', () => {
   const result = feedback();
-  assert.deepEqual(result, { state: 'working', turnId: 'current', operation: null, detail: 'activity', ageMs: 4000, confirmedAgeMs: 0 });
+  assert.deepEqual(result, { state: 'working', turnId: 'current', operation: null, detail: 'actions', ageMs: 4000, hasAction: true, messageAgeMs: 14 * 60000, confirmedAgeMs: 0 });
   assert.equal(feedback(capture(), { now: mono + 5000 }).ageMs, 9000);
   const operation = capture({ ...active, runtimeActivity: { ...active.runtimeActivity, activeOperation: { kind: 'command', startedAt: mac - 8 * 60000 } } });
   assert.equal(feedback(operation).operation, 'command');
@@ -34,10 +34,10 @@ test('text silence and real tool events have separate clocks, independent of the
 });
 
 test('a repeated successful read does not manufacture an activity or reset a long command duration', () => {
-  const original = capture({ ...active, runtimeActivity: { ...active.runtimeActivity, lastEventAt: mac - 8 * 60000 } });
+  const original = capture({ ...active, runtimeActivity: { ...active.runtimeActivity, lastEventAt: mac - 8 * 60000, lastActionAt: mac - 8 * 60000 } });
   const newer = capture({ ...active, checkedAt: mac + 30000,
     turnTiming: { ...active.turnTiming, observedAt: mac + 30000 },
-    runtimeActivity: { ...active.runtimeActivity, lastEventAt: mac - 8 * 60000 } }, original, mono + 30000);
+    runtimeActivity: { ...active.runtimeActivity, lastEventAt: mac - 8 * 60000, lastActionAt: mac - 8 * 60000 } }, original, mono + 30000);
   assert.equal(feedback(newer, { now: mono + 30000 }).ageMs, 8 * 60000 + 30000);
   const cached = capture({ ...active, turnTiming: { ...active.turnTiming, observedAt: mac + 30000 } }, newer, mono + 40000);
   assert.equal(cached.receivedAt, newer.receivedAt, 'The same native sample cannot renew its observation lease');
@@ -146,4 +146,92 @@ test('known stops, waiting, compaction and terminal states do not become a gener
     assert.equal(feedback(capture(), { working: false, allowUnconfirmed: true, history }), null);
   }
   assert.equal(feedback(capture(), { working: false, allowUnconfirmed: true, history: { ...active, source: 'rollout' } }).state, 'unconfirmed');
+});
+
+
+test('reasoning events and refreshed observations never reset the observable action clock', () => {
+  const quiet = { ...active, runtimeActivity: { ...active.runtimeActivity, lastActionAt: mac - 18 * 60000,
+    lastMessageAt: mac - 23 * 60000, lastEventAt: mac - 1000 } };
+  const first = capture(quiet);
+  const initial = feedback(first, { history: quiet, includeRecent: true });
+  assert.equal(initial.detail, 'actions'); assert.equal(initial.ageMs, 18 * 60000);
+  assert.equal(initial.messageAgeMs, 23 * 60000); assert.equal(initial.hasAction, true);
+  const renewedHistory = { ...quiet, checkedAt: mac + 30000,
+    turnTiming: { ...quiet.turnTiming, observedAt: mac + 30000 },
+    runtimeActivity: { ...quiet.runtimeActivity, lastEventAt: mac + 29000 } };
+  const renewed = capture(renewedHistory, first, mono + 30000);
+  const result = feedback(renewed, { history: renewedHistory, now: mono + 30000, includeRecent: true });
+  assert.equal(result.ageMs, 18 * 60000 + 30000); assert.equal(result.messageAgeMs, 23 * 60000 + 30000);
+  assert.equal(result.confirmedAgeMs, 0); assert.equal(result.state, 'working');
+});
+
+test('legacy event clocks are never used as proof of an action; missing action times remain honest', () => {
+  const legacy = { ...active, runtimeActivity: { turnId: 'current', lastEventAt: mac, lastMessageAt: null, activeOperation: null } };
+  const first = feedback(capture(legacy), { history: legacy, includeRecent: true });
+  assert.equal(first.ageMs, 20 * 60000); assert.equal(first.hasAction, false); assert.equal(first.messageAgeMs, null);
+  const short = { ...legacy, turnTiming: { ...legacy.turnTiming, startedAt: mac - 30000 } };
+  assert.equal(feedback(capture(short), { history: short, includeRecent: true }).hasAction, false);
+  const unknown = { ...legacy, turnTiming: { ...legacy.turnTiming, startedAt: null } };
+  const result = feedback(capture(unknown), { history: unknown, includeRecent: true });
+  assert.equal(result.detail, 'actions'); assert.equal(result.ageMs, null); assert.equal(result.hasAction, false);
+  for (const lastActionAt of [true, '123', mac + 1000, [], {}, NaN, Infinity]) {
+    const bad = { ...legacy, runtimeActivity: { ...legacy.runtimeActivity, lastActionAt } };
+    assert.equal(capture(bad).lastActionAt, null);
+  }
+});
+
+test('missing later action metadata preserves the same-turn known watermark without manufacturing freshness', () => {
+  const first = capture(active);
+  const lacking = { ...active, runtimeActivity: { ...active.runtimeActivity, lastActionAt: undefined, lastMessageAt: null },
+    turnTiming: { ...active.turnTiming, observedAt: mac + 10000 } };
+  const retained = capture(lacking, first, mono + 10000);
+  assert.equal(retained.lastActionAt, first.lastActionAt);
+  assert.equal(feedback(retained, { history: lacking, includeRecent: true, now: mono + 10000 }).ageMs, 14000);
+  const isolated = observeConversationRuntime(lacking, { scope: 'other-scope', previous: first, receivedAt: mono + 10000 });
+  assert.equal(isolated.lastActionAt, null);
+});
+
+test('a changed body on the same frozen sample cannot masquerade as new streaming output', () => {
+  const text = { id: 'body', role: 'assistant', phase: 'commentary', turnId: 'current', timestamp: mac - 14 * 60000, text: 'First' };
+  const first = capture({ ...active, messages: [text] });
+  const frozen = capture({ ...active, messages: [{ ...text, text: 'Changed but unproven sample' }] }, first, mono + 10000);
+  assert.equal(frozen.visibleChangedAt, null);
+  assert.equal(frozen.receivedAt, first.receivedAt);
+});
+
+test('a previously observed streaming update keeps aging when a later window omits that visible tail', () => {
+  const text = { id: 'body', role: 'assistant', phase: 'commentary', turnId: 'current', timestamp: mac - 14 * 60000, text: 'First' };
+  const history = { ...active, runtimeActivity: undefined, messages: [text] };
+  const first = capture(history);
+  const changed = capture({ ...history, messages: [{ ...text, text: 'First and more' }],
+    turnTiming: { ...active.turnTiming, observedAt: mac + 2000 } }, first, mono + 2000);
+  const missing = { ...history, messages: [], turnTiming: { ...active.turnTiming, observedAt: mac + 10000 } };
+  const retained = capture(missing, changed, mono + 10000);
+  assert.equal(retained.visibleChangedAt, changed.visibleChangedAt);
+  const result = feedback(retained, { history: missing, includeRecent: true, now: mono + 10000 });
+  assert.equal(result.ageMs, 8000); assert.equal(result.messageAgeMs, 8000); assert.equal(result.hasAction, true);
+});
+
+test('explicitly unknown native action timing is not replaced by a display turn-start timestamp', () => {
+  const unknown = { ...active, messages: [{ id: 'unclocked', role: 'assistant', phase: 'commentary', turnId: 'current',
+    text: 'Visible text with only a display fallback', timestamp: active.turnTiming.startedAt }],
+    runtimeActivity: { ...active.runtimeActivity, lastActionAt: null, lastMessageAt: null, lastEventAt: mac - 1000 } };
+  const result = feedback(capture(unknown), { history: unknown, includeRecent: true });
+  assert.equal(result.hasAction, false); assert.equal(result.messageAgeMs, null);
+  assert.equal(result.ageMs, 20 * 60000);
+});
+
+test('frozen samples cannot advance action, output or operation watermarks through changed metadata', () => {
+  const quiet = { ...active, runtimeActivity: { ...active.runtimeActivity,
+    lastActionAt: mac - 10 * 60000, lastMessageAt: mac - 14 * 60000 } };
+  const first = capture(quiet);
+  for (const runtimeActivity of [
+    { ...quiet.runtimeActivity, lastActionAt: mac - 1000 },
+    { ...quiet.runtimeActivity, lastMessageAt: mac - 1000 },
+    { ...quiet.runtimeActivity, activeOperation: { kind: 'tool', startedAt: mac - 1000 } },
+  ]) {
+    const frozen = capture({ ...quiet, runtimeActivity }, first, mono + 10000);
+    assert.equal(frozen, first);
+    assert.equal(feedback(frozen, { history: quiet, now: mono + 10000, includeRecent: true }).ageMs, 610000);
+  }
 });

@@ -5,6 +5,7 @@ export type RuntimeOperationKind = "command" | "tool" | "file" | "delegation";
 export type RuntimeActivity = {
   turnId: string;
   lastEventAt: number | null;
+  lastActionAt?: number | null;
   lastMessageAt: number | null;
   activeOperation: { kind: RuntimeOperationKind; startedAt: number | null } | null;
 };
@@ -14,6 +15,7 @@ export type RuntimeObservation = {
   observedAt: number;
   receivedAt: number;
   lastEventAt: number | null;
+  lastActionAt: number | null;
   lastMessageAt: number | null;
   waitBaselineAt: number | null;
   activeOperation: RuntimeActivity["activeOperation"];
@@ -26,8 +28,10 @@ export type RuntimeFeedback = {
   state: "working" | "unconfirmed";
   turnId: string;
   operation: RuntimeOperationKind | null;
-  detail: "operation" | "activity" | "messages" | "confirmed";
+  detail: "operation" | "actions" | "confirmed";
   ageMs: number | null;
+  hasAction: boolean;
+  messageAgeMs: number | null;
   confirmedAgeMs: number | null;
 };
 export type RuntimeFeedbackInput = {
@@ -48,12 +52,14 @@ const finite = (value: unknown): value is number => typeof value === "number" &&
 const eventTime = (value: unknown, observedAt: number): number | null => finite(value) && value > 0 && value <= observedAt ? value : null;
 const maxTime = (...values: (number | null)[]) => values.reduce<number | null>((latest, value) => value === null ? latest : Math.max(latest ?? value, value), null);
 
-function activity(value: unknown, turnId: string, observedAt: number): RuntimeActivity | null {
+function activity(value: unknown, turnId: string, observedAt: number): (RuntimeActivity & { actionClockAvailable: boolean }) | null {
   if (!record(value) || value.turnId !== turnId) return null;
   const raw = value.activeOperation;
   const operation = record(raw) && typeof raw.kind === "string" && ["command", "tool", "file", "delegation"].includes(raw.kind)
     ? { kind: raw.kind as RuntimeOperationKind, startedAt: eventTime(raw.startedAt, observedAt) } : null;
-  return { turnId, lastEventAt: eventTime(value.lastEventAt, observedAt), lastMessageAt: eventTime(value.lastMessageAt, observedAt), activeOperation: operation };
+  return { turnId, lastEventAt: eventTime(value.lastEventAt, observedAt), lastActionAt: eventTime(value.lastActionAt, observedAt),
+    lastMessageAt: eventTime(value.lastMessageAt, observedAt), activeOperation: operation,
+    actionClockAvailable: Object.prototype.hasOwnProperty.call(value, "lastActionAt") };
 }
 
 // Capture only a genuine native active read. Parent owns request epochs and
@@ -68,15 +74,18 @@ export function observeConversationRuntime(history: History & { runtimeActivity?
   if (sampledAt === null) return null;
   const known = previous?.scope === scope && previous.turnId === turnId ? previous : null;
   // A cached native sample or an older reply cannot renew observation age.
-  if (known && sampledAt < known.observedAt) return known;
+  if (known && sampledAt <= known.observedAt) return known;
   const native = activity(history.runtimeActivity, turnId, sampledAt);
   const last = history.messages.slice().reverse().find(message => message.role === "assistant" && message.turnId === turnId &&
     message.phase !== "analysis" && !!message.text.trim());
-  const lastMessageAt = maxTime(native?.lastMessageAt ?? null, eventTime(last?.timestamp, sampledAt));
+  // New native clocks explicitly preserve unknown timing. The display message
+  // timestamp can be a turn-start fallback and cannot override that unknown.
+  const lastMessageAt = maxTime(native?.lastMessageAt ?? null,
+    native?.actionClockAvailable ? null : eventTime(last?.timestamp, sampledAt), known?.lastMessageAt ?? null);
   const signature = last && !last.truncated ? JSON.stringify([last.id, last.text, last.phase ?? ""]) : null;
-  let visibleChangedAt: number | null = null;
+  let visibleChangedAt: number | null = known?.visibleChangedAt ?? null;
   if (known && last && known.visibleMessageId === last.id) {
-    visibleChangedAt = known.visibleSignature !== null && signature !== null && known.visibleSignature !== signature
+    visibleChangedAt = sampledAt > known.observedAt && known.visibleSignature !== null && signature !== null && known.visibleSignature !== signature
       ? receivedAt : known.visibleChangedAt;
   } else if (known?.visibleMessageId && last && signature !== null && sampledAt > known.observedAt) {
     // Older adapters may timestamp a new commentary at turn start. Only a
@@ -94,6 +103,9 @@ export function observeConversationRuntime(history: History & { runtimeActivity?
     receivedAt: known && sampledAt === known.observedAt ? known.receivedAt : receivedAt,
     lastMessageAt, waitBaselineAt: lastMessageAt ?? startedAt,
     lastEventAt: maxTime(native?.lastEventAt ?? null, lastMessageAt, startedAt),
+    // Legacy event clocks can include reasoning. Only an explicit action
+    // clock, visible output or a timed active operation supplies action proof.
+    lastActionAt: maxTime(native?.lastActionAt ?? null, lastMessageAt, native?.activeOperation?.startedAt ?? null, known?.lastActionAt ?? null),
     activeOperation: native?.activeOperation ?? null,
     visibleMessageId: last?.id ?? null, visibleSignature: signature, visibleChangedAt,
   };
@@ -135,17 +147,19 @@ export function conversationRuntimeFeedback(input: RuntimeFeedbackInput): Runtim
   const visibleAge = observation.visibleChangedAt !== null && now >= observation.visibleChangedAt ? now - observation.visibleChangedAt : null;
   const minAge = (left: number | null, right: number | null) => left === null ? right : right === null ? left : Math.min(left, right);
   const messageAge = minAge(since(observation.waitBaselineAt), visibleAge);
+  const messageAgeMs = minAge(since(observation.lastMessageAt), visibleAge);
+  const hasAction = observation.lastActionAt !== null || visibleAge !== null;
   const fresh = conversationRuntimeIsCurrent(input);
   if (!fresh && !working && !allowUnconfirmed) return null;
   if (!input.includeRecent && messageAge !== null && messageAge < runtimeTextSilenceMs) return null;
   // Missing event/turn start evidence alone cannot manufacture a long wait.
   if (messageAge === null && fresh && !input.includeRecent) return null;
   if (!fresh) return { state: "unconfirmed", turnId: observation.turnId, operation: null,
-    detail: "confirmed", ageMs: elapsed, confirmedAgeMs: elapsed };
+    detail: "confirmed", ageMs: elapsed, hasAction, messageAgeMs, confirmedAgeMs: elapsed };
   const operation = observation.activeOperation;
   const operationAge = since(operation?.startedAt ?? null);
-  const eventAge = minAge(since(observation.lastEventAt), visibleAge);
+  const actionAge = minAge(since(observation.lastActionAt ?? observation.waitBaselineAt), visibleAge);
   return { state: "working", turnId: observation.turnId, operation: operation?.kind ?? null,
-    detail: operationAge !== null ? "operation" : eventAge !== null ? "activity" : messageAge !== null ? "messages" : "confirmed",
-    ageMs: operationAge ?? eventAge ?? messageAge, confirmedAgeMs: elapsed };
+    detail: operationAge !== null ? "operation" : "actions",
+    ageMs: operationAge ?? actionAge, hasAction, messageAgeMs, confirmedAgeMs: elapsed };
 }

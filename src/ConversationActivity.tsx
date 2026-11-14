@@ -3,12 +3,8 @@ import { useEffect, useId, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { AppIcon } from "./ui/AppIcon";
 import type { RuntimeFeedback } from "./conversationRuntimeActivity";
+import { conversationActivityText } from "./conversationActivityText";
 import "./conversation-activity.css";
-
-const operationLabels = { command: "正在执行命令", tool: "工具处理中", file: "正在修改文件", delegation: "子会话处理中" };
-const duration = (ms: number | null) => ms === null ? t("时间未知") : ms < 60000 ? t("不到1分钟")
-  : ms < 3600000 ? t("{{count}}分钟", { count: Math.floor(ms / 60000) }) : t("{{count}}小时", { count: Math.floor(ms / 3600000) });
-const ago = (ms: number | null) => ms === null ? t("时间未知") : ms < 60000 ? t("刚刚") : t("{{time}}前", { time: duration(ms) });
 
 export default function ConversationActivity({ turnId, working = true, feedbackAt, authorityAt, refresh, onLayoutChange, onAuthorityChange }: {
   turnId: string;
@@ -31,7 +27,8 @@ export default function ConversationActivity({ turnId, working = true, feedbackA
   const feedback = feedbackAt?.(renderNow) ?? null;
   const current = working && (authorityAt?.(renderNow) ?? feedback?.state !== "unconfirmed");
   const showDetails = expanded && !!feedback;
-  const layout = `${current}:${showDetails}`;
+  const caption = feedback ? conversationActivityText(feedback, t) : null;
+  const layout = `${current}:${showDetails}:${showDetails && !!caption?.reply}`;
   const lastLayout = useRef(layout); lastLayout.current = layout;
   useEffect(() => {
     mounted.current = true;
@@ -45,7 +42,8 @@ export default function ConversationActivity({ turnId, working = true, feedbackA
       if (document.hidden) return;
       const next = performance.now(), value = latest.current.feedbackAt?.(next);
       const current = latest.current.working && (latest.current.authorityAt?.(next) ?? value?.state !== "unconfirmed");
-      const nextLayout = `${current}:${latest.current.expanded && !!value}`;
+      const visible = latest.current.expanded && !!value;
+      const nextLayout = `${current}:${visible}:${visible && !!(value && conversationActivityText(value, t).reply)}`;
       if (nextLayout !== lastLayout.current) latest.current.onLayoutChange?.();
       setNow(next);
     };
@@ -66,13 +64,6 @@ export default function ConversationActivity({ turnId, working = true, feedbackA
     setExpanded(value => !value);
   };
   if (!current && !feedback) return null;
-  const label = feedback?.state === "unconfirmed" ? t("状态待核对")
-    : feedback?.operation ? t(operationLabels[feedback.operation]) : t("正在运行");
-  const detail = feedback?.detail === "operation" ? duration(feedback.ageMs)
-    : feedback?.detail === "activity" ? ago(feedback.ageMs)
-    : feedback?.detail === "messages" ? t("暂无新消息：{{time}}", { time: duration(feedback.ageMs) })
-    : t("上次确认：{{time}}", { time: ago(feedback?.confirmedAgeMs ?? null) });
-  const title = feedback ? t("最近核对：{{time}}", { time: ago(feedback.confirmedAgeMs) }) : undefined;
   return <div className={current ? "conversation-working" : "conversation-activity-unconfirmed"} role="status" aria-live="polite" aria-atomic="true"
     data-turn-id={turnId} data-detail={showDetails ? "true" : undefined} data-current={current ? "true" : "false"}>
     <span className="sr-only">{current ? t("正在运行") : t("状态待核对")}</span>
@@ -86,10 +77,9 @@ export default function ConversationActivity({ turnId, working = true, feedbackA
     </span>
     </button>
     {showDetails && <span id={detailsId} className="conversation-activity-details">
-      <span className="conversation-activity-summary" title={title}>
-        <span className="conversation-activity-label">{label}</span>
-        <span aria-hidden="true">·</span>
-        <span className="conversation-activity-detail" aria-label={feedback?.detail === "activity" ? t("最近活动：{{time}}", { time: detail }) : undefined}>{detail}</span>
+      <span className="conversation-activity-summary" title={caption?.title}>
+        <span className="conversation-activity-primary">{caption?.primary}</span>
+        {caption?.reply && <small className="conversation-activity-reply">{caption.reply}</small>}
       </span>
       {refresh && <button type="button" className="conversation-activity-check" disabled={checking} aria-label={t("核对进展")} aria-busy={checking}
         onPointerDown={event => { if (event.button === 0) event.preventDefault(); }} onClick={() => void check()}>

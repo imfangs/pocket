@@ -12,6 +12,7 @@ _event_types = frozenset({"agentMessage", "reasoning", "commandExecution", "mcpT
                           "fileChange", "collabAgentToolCall", "subAgentActivity", "contextCompaction"})
 _operation_types = {"commandExecution": "command", "mcpToolCall": "tool", "fileChange": "file",
                     "collabAgentToolCall": "delegation"}
+_action_types = frozenset({"commandExecution", "mcpToolCall", "fileChange", "collabAgentToolCall", "subAgentActivity"})
 
 
 def identifier(value):
@@ -35,10 +36,16 @@ def mapped(turn, name, item_id):
 def runtime_activity(turn, observed_at):
     if (not isinstance(turn, dict) or not identifier(turn.get("turnId"))
             or turn.get("status") not in ("inProgress", "completed", "failed", "interrupted")
-            or type(observed_at) not in (int, float) or not math.isfinite(observed_at) or observed_at < 0):
+            or type(observed_at) not in (int, float) or observed_at < 0):
+        return None
+    try:
+        if not math.isfinite(observed_at):
+            return None
+    except OverflowError:
         return None
     start = timestamp(turn.get("turnStartedAtMs"), observed_at)
-    result = {"turnId": turn["turnId"], "lastEventAt": start, "lastMessageAt": None, "activeOperation": None}
+    result = {"turnId": turn["turnId"], "lastEventAt": start, "lastMessageAt": None,
+              "lastActionAt": None, "activeOperation": None}
     completed = turn.get("completedItemIds")
     completed = {value for value in completed if identifier(value)} if isinstance(completed, list) else set()
     items = turn.get("items")
@@ -62,8 +69,13 @@ def runtime_activity(turn, observed_at):
         times = [value for value in starts + ends if value is not None]
         if times:
             result["lastEventAt"] = max(times + ([result["lastEventAt"]] if result["lastEventAt"] is not None else []))
-            if kind == "agentMessage" and item.get("phase") != "analysis" and isinstance(item.get("text"), str) and item["text"].strip():
+            visible_message = kind == "agentMessage" and item.get("phase") != "analysis" and isinstance(item.get("text"), str) and bool(item["text"].strip())
+            if visible_message:
                 result["lastMessageAt"] = max(times + ([result["lastMessageAt"]] if result["lastMessageAt"] is not None else []))
+            # Thought/analysis/compaction timestamps remain compatible events,
+            # but cannot renew an action age or prove productive execution.
+            if visible_message or kind in _action_types:
+                result["lastActionAt"] = max(times + ([result["lastActionAt"]] if result["lastActionAt"] is not None else []))
         operation = _operation_types.get(kind)
         valid_starts = [value for value in starts if value is not None]
         # Require a real start time for a call-level label. Legacy snapshots

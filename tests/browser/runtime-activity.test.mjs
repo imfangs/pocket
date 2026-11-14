@@ -14,6 +14,8 @@ after(() => {
 
 const toggle = page => page.locator('.conversation-activity-toggle');
 const summary = page => page.locator('.conversation-activity-summary');
+const primary = page => page.locator('.conversation-activity-primary');
+const reply = page => page.locator('.conversation-activity-reply');
 const readonlyCalls = h => h.calls.filter(call => call.action === 'history' || call.action === 'transcript').length;
 const belowDotsGeometry = async page => {
   const value = await toggle(page).evaluate(button => {
@@ -35,6 +37,7 @@ const belowDotsGeometry = async page => {
   assert.ok(value.check.width >= 44 && value.check.height >= 44, JSON.stringify(value));
   assert.equal(value.overlap, false, 'Interactive rectangles must not intersect: ' + JSON.stringify(value));
   assert.equal(value.overflow, false, JSON.stringify(value));
+  assert.ok(value.text.height <= 40 && value.details.height <= 44, 'The compact summary fits at most two lines: ' + JSON.stringify(value));
   return value;
 };
 const openDetails = async page => {
@@ -63,7 +66,7 @@ for (const engine of engines) test(`${engine}: a long text silence exposes the a
       h.setRuntime(ids.regular, 'running');
       h.patchHistory(ids.regular, {
         turnTiming: { turnId: 'initial', status: 'inProgress', startedAt: at - 20 * 60000, durationMs: null, observedAt: at },
-        runtimeActivity: { turnId: 'initial', lastMessageAt: at - 14 * 60000, lastEventAt: at - 8 * 60000,
+        runtimeActivity: { turnId: 'initial', lastActionAt: at - 8 * 60000, lastMessageAt: at - 14 * 60000, lastEventAt: at - 8 * 60000,
           activeOperation: { kind: 'command', startedAt: at - 8 * 60000 } },
       });
       const page = await h.open();
@@ -75,11 +78,14 @@ for (const engine of engines) test(`${engine}: a long text silence exposes the a
       assert.equal(await summary(page).count(), 0);
       await openDetails(page);
       assert.equal(readonlyCalls(h), beforeToggle, 'Toggling is a local disclosure, not a status request');
-      await page.getByText('正在执行命令', { exact: true }).waitFor();
-      assert.ok((await page.locator('.conversation-activity-summary').textContent()).includes('8分钟'));
+      await primary(page).filter({ hasText: '命令运行8分钟 · 未返回' }).waitFor();
+      assert.ok((await reply(page).textContent()).includes('14分钟'));
       const input = page.locator('.conversation-composer textarea');
       await input.focus(); await input.fill('Keep this draft.');
-      await input.evaluate(node => { window.runtimeInput = node; node.setSelectionRange(2, 9); });
+      await input.evaluate(node => { window.runtimeInput = node; node.setSelectionRange(2, 9);
+        window.runtimeCompositionEnds = 0;
+        node.addEventListener('compositionend', () => window.runtimeCompositionEnds++);
+        node.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '中' })); });
       const control = page.getByRole('button', { name: '核对进展', exact: true });
       assert.equal((await control.textContent()).trim(), '', 'The refresh action is icon-only');
       const icon = await control.locator('svg').getAttribute('class');
@@ -99,13 +105,17 @@ for (const engine of engines) test(`${engine}: a long text silence exposes the a
       assert.equal(await page.evaluate(() => window.runtimeInput === document.querySelector('.conversation-composer textarea')), true);
       assert.equal(await page.evaluate(() => window.runtimeInput === document.activeElement), true);
       assert.deepEqual(await input.evaluate(node => [node.selectionStart, node.selectionEnd]), [2, 9]);
+      assert.equal(await page.evaluate(() => window.runtimeCompositionEnds), 0, 'Refreshing does not finish the user IME session');
+      await input.evaluate(node => node.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '中' })));
+      assert.equal(await page.evaluate(() => window.runtimeCompositionEnds), 1);
+      assert.equal(await primary(page).textContent(), '命令运行8分钟 · 未返回', 'Rechecking cannot reset the operation clock or invent a completion');
       assert.equal(await toggle(page).getAttribute('aria-expanded'), 'true');
       assert.equal(h.calls.filter(call => call.method !== 'GET' && call.path !== '/api/sync').length, 0);
     }, record: result => results.push(result),
   }));
 
-for (const engine of engines) for (const locale of ['zh-CN', 'en-US']) test(`${engine}/${locale}: old text and fresh actual tool events are not presented as a stalled conversation`, { timeout: 30000 },
-  () => runScenario({ engine, name: 'fresh actual activity beneath quiet text',
+for (const engine of engines) for (const locale of ['zh-CN', 'en-US']) test(`${engine}/${locale}: fresh actions and an outstanding command retain distinct clocks`, { timeout: 30000 },
+  () => runScenario({ engine, name: `${locale}: fresh actual activity beneath quiet text`,
     create: () => createHarness(engine, { width: 320, locale }),
     run: async h => {
       const at = Date.now();
@@ -116,16 +126,15 @@ for (const engine of engines) for (const locale of ['zh-CN', 'en-US']) test(`${e
       h.setRuntime(ids.regular, 'running');
       h.patchHistory(ids.regular, {
         turnTiming: { turnId: 'initial', status: 'inProgress', startedAt: at - 20 * 60000, durationMs: null, observedAt: at },
-        runtimeActivity: { turnId: 'initial', lastMessageAt: at - 14 * 60000, lastEventAt: at - 4000, activeOperation: null },
+        runtimeActivity: { turnId: 'initial', lastActionAt: at - 4000, lastMessageAt: at - 14 * 60000, lastEventAt: at - 4000, activeOperation: null },
       });
       const page = await h.open();
       await openDetails(page);
-      const text = await summary(page).textContent();
-      assert.ok(locale === 'zh-CN' ? text.includes('刚刚') : /(now|just)/i.test(text), text);
-      assert.ok(!text.includes('最近活动：') && !/activity:/i.test(text), 'Visible prose drops the activity prefix');
-      const semantics = await page.locator('.conversation-activity-detail').getAttribute('aria-label');
-      assert.ok(locale === 'zh-CN' ? semantics.includes('最近活动：刚刚') : /activity/i.test(semantics), semantics);
+      const text = await primary(page).textContent();
+      assert.equal(text, locale === 'zh-CN' ? '刚有新动作' : 'New activity just now');
+      assert.ok(!text.includes('最近活动：') && !/activity:/i.test(text), 'Visible prose identifies actions without an event prefix');
       assert.ok(!text.includes('14分钟'), 'Real recent tool activity is distinct from the last prose message');
+      assert.ok((await reply(page).textContent()).includes('14'), 'A substantially older reply remains secondary');
       for (const theme of ['light', 'dark']) {
         await page.emulateMedia({ colorScheme: theme });
         const geometry = await page.locator('.conversation-working').evaluate(node => {
@@ -134,27 +143,29 @@ for (const engine of engines) for (const locale of ['zh-CN', 'en-US']) test(`${e
             contained: children.every(child => { const rect = child.getBoundingClientRect(); return rect.left >= parent.left - 1 && rect.right <= parent.right + 1; }),
             control: node.querySelector('button').getBoundingClientRect().height };
         });
-        assert.equal(geometry.height, 64);
+        assert.equal(geometry.height, 64, JSON.stringify(geometry));
         assert.equal(geometry.control, 44);
         assert.equal(geometry.overflow, false, JSON.stringify(geometry));
         assert.equal(geometry.contained, true, JSON.stringify(geometry));
         await belowDotsGeometry(page);
       }
       h.patchHistory(ids.regular, {
-        turnTiming: { turnId: 'initial', status: 'inProgress', startedAt: at - 20 * 60000, durationMs: null, observedAt: at },
-        runtimeActivity: { turnId: 'initial', lastMessageAt: at - 14 * 60000, lastEventAt: at - 4000,
+        turnTiming: { turnId: 'initial', status: 'inProgress', startedAt: at - 20 * 60000, durationMs: null, observedAt: at + 2000 },
+        runtimeActivity: { turnId: 'initial', lastActionAt: at - 4000, lastMessageAt: at - 14 * 60000, lastEventAt: at - 4000,
           activeOperation: { kind: 'command', startedAt: at - 8 * 60000 } },
       });
       await refresh(page);
-      await page.locator('.conversation-activity-label').filter({ hasText: locale === 'zh-CN' ? '正在执行命令' : /command/i }).waitFor();
+      await primary(page).filter({ hasText: locale === 'zh-CN' ? '命令运行8分钟 · 未返回' : 'Command · 8m · no result' }).waitFor();
       const commandGeometry = await page.locator('.conversation-working').evaluate(node => ({ height: node.getBoundingClientRect().height,
         overflow: node.scrollWidth > node.clientWidth }));
-      assert.deepEqual(commandGeometry, { height: 64, overflow: false });
+      assert.equal(commandGeometry.height, 64, JSON.stringify(commandGeometry));
+      assert.equal(commandGeometry.overflow, false);
       await belowDotsGeometry(page);
       await toggle(page).click();
       assert.equal(await summary(page).count(), 0);
       assert.equal(await toggle(page).evaluate(node => node.parentElement.getBoundingClientRect().height), 20);
       await openDetails(page);
+      assert.equal(h.calls.filter(call => call.method !== 'GET' && call.path !== '/api/sync').length, 0);
     }, record: result => results.push(result),
   }));
 
@@ -170,13 +181,20 @@ for (const engine of engines) test(`${engine}: a frozen short sample stops dots 
       h.setRuntime(ids.regular, 'running');
       h.patchHistory(ids.regular, {
         turnTiming: { turnId: 'initial', status: 'inProgress', startedAt: at, durationMs: null, observedAt: at },
-        runtimeActivity: { turnId: 'initial', lastMessageAt: at, lastEventAt: at, activeOperation: null },
+        runtimeActivity: { turnId: 'initial', lastActionAt: at, lastMessageAt: at, lastEventAt: at, activeOperation: null },
       });
       const page = await h.open();
       await page.locator('.conversation-working-dots').waitFor();
       assert.equal(await page.locator('.conversation-activity-summary').count(), 0);
       await openDetails(page);
       assert.ok((await summary(page).textContent()).includes('now'), 'Short work can be explicitly inspected without waiting two minutes');
+      await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'dark' });
+      const reduced = await page.locator('.conversation-working-dot').evaluateAll(nodes => nodes.map(node => ({
+        animation: getComputedStyle(node).animationName, transform: getComputedStyle(node).transform,
+      })));
+      assert.equal(reduced.length, 3);
+      assert.ok(reduced.every(dot => dot.animation === 'none' && dot.transform === 'none'));
+      await page.emulateMedia({ reducedMotion: 'no-preference' });
       const gate = h.pause('history', { repeat: true });
       const root = page.locator('.conversation-messages');
       await root.evaluate(node => { node.scrollTop = 300; });
@@ -230,7 +248,7 @@ for (const engine of engines) test(`${engine}: a genuine legacy commentary appen
       await refresh(page);
       await page.getByText(second.text, { exact: true }).waitFor();
       assert.equal(await toggle(page).getAttribute('aria-expanded'), 'true', 'New same-turn visible progress does not close a manual disclosure');
-      await page.locator('.conversation-activity-detail').filter({ hasText: '刚刚' }).waitFor();
+      await primary(page).filter({ hasText: '刚有新动作' }).waitFor();
       await page.locator('.conversation-working-dots').waitFor();
       assert.equal(h.calls.filter(call => call.method !== 'GET' && call.path !== '/api/sync').length, 0);
     }, record: result => results.push(result),
@@ -246,7 +264,7 @@ for (const engine of engines) test(`${engine}: short running work has a keyboard
       h.setRuntime(ids.regular, 'running');
       h.patchHistory(ids.regular, {
         turnTiming: { turnId: 'initial', status: 'inProgress', startedAt: at, durationMs: null, observedAt: at },
-        runtimeActivity: { turnId: 'initial', lastMessageAt: at, lastEventAt: at,
+        runtimeActivity: { turnId: 'initial', lastActionAt: at, lastMessageAt: at, lastEventAt: at,
           activeOperation: { kind: 'tool', startedAt: at } },
       });
       const page = await h.open();
@@ -255,7 +273,7 @@ for (const engine of engines) test(`${engine}: short running work has a keyboard
       assert.equal(await summary(page).count(), 0);
       const before = readonlyCalls(h);
       await toggle(page).focus(); await toggle(page).press('Enter');
-      await page.getByText('工具处理中', { exact: true }).waitFor();
+      await primary(page).filter({ hasText: /工具.*未返回/ }).waitFor();
       assert.equal(await toggle(page).getAttribute('aria-expanded'), 'true');
       assert.equal(await toggle(page).getAttribute('aria-label'), '收起运行详情');
       assert.equal(await toggle(page).evaluate(node => node === document.activeElement), true);
