@@ -29,8 +29,9 @@ test('text silence and real tool events have separate clocks, independent of the
   assert.equal(feedback(capture(), { now: mono + 5000 }).ageMs, 9000);
   const operation = capture({ ...active, runtimeActivity: { ...active.runtimeActivity, activeOperation: { kind: 'command', startedAt: mac - 8 * 60000 } } });
   assert.equal(feedback(operation).operation, 'command');
-  assert.equal(feedback(operation).detail, 'operation');
-  assert.equal(feedback(operation).ageMs, 8 * 60000);
+  assert.equal(feedback(operation).detail, 'actions');
+  assert.equal(feedback(operation).ageMs, 4000);
+  assert.equal(feedback(operation).operationAgeMs, 8 * 60000);
 });
 
 test('a repeated successful read does not manufacture an activity or reset a long command duration', () => {
@@ -234,4 +235,50 @@ test('frozen samples cannot advance action, output or operation watermarks throu
     assert.equal(frozen, first);
     assert.equal(feedback(frozen, { history: quiet, now: mono + 10000, includeRecent: true }).ageMs, 610000);
   }
+});
+
+test('a latest build action pairs its own two-minute time with its description despite a 45-minute pending command', () => {
+  const h = { ...active, runtimeActivity: { ...active.runtimeActivity, lastActionAt: mac - 120000,
+    activeOperation: { kind: 'command', startedAt: mac - 45 * 60000 },
+    latestAction: { kind: 'command', state: 'started', at: mac - 120000, label: 'build' } } };
+  const out = feedback(capture(h), { history: h, includeRecent: true });
+  assert.deepEqual(out.latestAction, { label: 'build', state: 'started', ageMs: 120000 });
+  assert.equal(out.operationAgeMs, 45 * 60000);
+});
+test('description and time remain bound when a newer sample has only an older action descriptor', () => {
+  const h = { ...active, runtimeActivity: { ...active.runtimeActivity, lastActionAt: mac - 60000,
+    latestAction: { kind: 'command', state: 'started', at: mac - 45 * 60000, label: 'command' } } };
+  const out = feedback(capture(h), { history: h, includeRecent: true });
+  assert.equal(out.latestAction, undefined, 'Never label an old description as the newer unclassified action or attach its time');
+});
+test('visible summary requires the exact native message ID and excludes analysis or foreign turns', () => {
+  const native = { ...active.runtimeActivity, lastActionAt: mac - 60000, lastMessageAt: mac - 60000,
+    latestAction: { kind: 'message', state: 'updated', at: mac - 60000, label: 'message', messageId: 'm1' } };
+  const body = { id: 'm1', role: 'assistant', phase: 'commentary', turnId: 'current', text: '已更新公开预览。' };
+  const h = { ...active, runtimeActivity: native, messages: [body] };
+  assert.equal(feedback(capture(h), { history: h, includeRecent: true }).latestAction.summary, body.text);
+  for (const changed of [{ ...body, id: 'm2' }, { ...body, phase: 'analysis' }, { ...body, turnId: 'other' }]) {
+    const bad = { ...h, messages: [changed] };
+    assert.equal(feedback(capture(bad), { history: bad, includeRecent: true }).latestAction.summary, undefined);
+  }
+});
+test('invalid future, unrecognized and mismatched action descriptions cannot manufacture a concrete latest progress', () => {
+  for (const descriptor of [
+    { kind: 'command', state: 'started', label: 'private-token', at: mac },
+    { kind: 'command', state: 'started', label: 'build', at: mac + 1000 },
+    { kind: 'message', state: 'updated', label: 'message', at: mac },
+    { kind: 'file', state: 'completed', label: 'build', at: mac },
+  ]) {
+    const h = { ...active, runtimeActivity: { ...active.runtimeActivity, latestAction: descriptor } };
+    assert.equal(feedback(capture(h), { history: h, includeRecent: true }).latestAction, undefined);
+  }
+});
+test('a retained visible text update never borrows the summary from an unproven replacement window', () => {
+  const body = { id: 'm1', role: 'assistant', phase: 'commentary', turnId: 'current', text: 'First' };
+  const h = { ...active, messages: [body] }, first = capture(h);
+  const updated = { ...h, messages: [{ ...body, text: 'First completed check' }], turnTiming: { ...h.turnTiming, observedAt: mac + 2000 } };
+  const proof = capture(updated, first, mono + 2000);
+  const replaced = { ...h, messages: [{ ...body, id: 'm2', text: 'Unproven replacement' }], turnTiming: { ...h.turnTiming, observedAt: mac + 10000 } };
+  const out = feedback(capture(replaced, proof, mono + 10000), { history: replaced, now: mono + 10000, includeRecent: true });
+  assert.equal(out.latestAction.summary, 'First completed check'); assert.equal(out.latestAction.ageMs, 8000);
 });

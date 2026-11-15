@@ -35,6 +35,7 @@ import { emptyConversationState } from "./conversationReadState";
 import Outbox from "./Outbox";
 import { waitForSubmission, type SubmissionReceipt as Receipt } from "./submissionReceipt";
 import { requestSubmissionReceipt } from "./submissionTransport";
+import { createSubmissionReadPolicy, readOriginalSubmissionReceipt } from "./submissionReadPolicy";
 import { holdReload, useReloadGuard } from "./updateSafety";
 import { connectionFailureHint, connectionFromHistory, isConnectionCompatibilityFailure, newerConnection } from "./threadConnection";
 import type { ConnectOptions, OpenThreadResult, ThreadConnection } from "./threadConnection";
@@ -352,6 +353,7 @@ export default function Conversation({
   }, [earlierWindow.leave]);
   const receiptRead = useRef<AbortController | null>(null);
   const checkingSubmissions = useRef(new Map<string, AbortController>());
+  const submissionReadPolicy = useRef(createSubmissionReadPolicy());
   const connectionOpen = useRef<AbortController | null>(null);
   const passiveConnection = useRef(false);
   const inputPreferred = useRef(false);
@@ -360,7 +362,10 @@ export default function Conversation({
   const restorePending = useRef(false);
   const inputConnection = useRef<ReturnType<typeof createComposerConnectionIntent> | null>(null);
   useEffect(() => () => receiptRead.current?.abort(), [thread.id]);
-  useEffect(() => () => { checkingSubmissions.current.forEach(controller => controller.abort()); checkingSubmissions.current.clear(); }, [thread.id]);
+  useEffect(() => () => {
+    checkingSubmissions.current.forEach(controller => controller.abort()); checkingSubmissions.current.clear();
+    submissionReadPolicy.current.reset();
+  }, [thread.id]);
   useEffect(() => () => connectionOpen.current?.abort(), [thread.id]);
   useEffect(() => () => { readViewGeneration.current++; }, [thread.id]);
   useEffect(() => {
@@ -491,18 +496,16 @@ export default function Conversation({
     });
   }, [thread.id, historyCache]);
   useEffect(earlierWindow.bindScroll, [earlierWindow.bindScroll]);
-  const checkSubmissionReceipt = useCallback(async (requestId: string) => {
+  const checkSubmissionReceipt = useCallback(async (requestId: string, options: { automatic?: boolean } = {}) => {
     if (checkingSubmissions.current.has(requestId)) return;
+    const entry = submissions.getThread(thread.id).find(item => item.requestId === requestId);
+    if (entry?.status === "unknown" && !submissionReadPolicy.current.claimUnknown(thread.id, requestId, !options.automatic)) return;
     const controller = new AbortController();
     checkingSubmissions.current.set(requestId, controller);
     try {
-      const receipt = await api<SubmittedQueryReceipt>(`/api/tasks/${thread.id}/messages/${requestId}`, "GET", undefined,
-        { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) });
-      if (receipt.requestId !== requestId) throw new Error("回执与这条消息不匹配，请重新核对。");
-      // The shared store knows whether the original POST is still in flight,
-      // even if this view has changed or several checks returned not_found.
-      submissions.receipt(thread.id, receipt);
-      if (!controller.signal.aborted && receipt.status === "accepted") {
+      const receipt = await readOriginalSubmissionReceipt(thread.id, requestId, submissions, api<SubmittedQueryReceipt>,
+        { automatic: options.automatic, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) });
+      if (!controller.signal.aborted && receipt?.status === "accepted") {
         confirmAccepted({ requestId, status: "accepted" }); onActivity?.();
       }
     } finally { if (checkingSubmissions.current.get(requestId) === controller) checkingSubmissions.current.delete(requestId); }
@@ -600,9 +603,11 @@ export default function Conversation({
           }
         }
         const queuedIds = new Set((data.outbox ?? []).map(item => item.id));
-        for (const entry of submissions.getThread(thread.id)) {
-          if (!entry.echoed && !entry.dismissed && (queueChecks.has(entry.requestId) || (!queuedIds.has(entry.requestId) && ["pending", "queued"].includes(entry.status))))
-            void checkSubmissionReceipt(entry.requestId).catch(() => {});
+        const entries = submissions.getThread(thread.id);
+        submissionReadPolicy.current.observe(thread.id, entries);
+        for (const entry of entries) {
+          if (!entry.echoed && !entry.dismissed && (entry.status === "unknown" || queueChecks.has(entry.requestId) || (!queuedIds.has(entry.requestId) && ["pending", "queued"].includes(entry.status))))
+            void checkSubmissionReceipt(entry.requestId, { automatic: true }).catch(() => {});
         }
         rememberHistory(historyCache, thread.id, data);
         setHistory(data);

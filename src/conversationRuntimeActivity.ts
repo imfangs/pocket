@@ -2,12 +2,16 @@ import type { History } from "./conversationFeed";
 import { conversationIsWorking } from "./conversationWorking.ts";
 
 export type RuntimeOperationKind = "command" | "tool" | "file" | "delegation";
+export type ActionLabel = "command" | "build" | "test" | "read" | "search" | "check" | "install" | "git-status" | "git-commit" | "git-publish" | "tool" | "file" | "delegation" | "message" | "render";
+export type LatestAction = { kind: RuntimeOperationKind | "message"; state: "started" | "completed" | "failed" | "updated";
+  at: number; label: ActionLabel; messageId?: string };
 export type RuntimeActivity = {
   turnId: string;
   lastEventAt: number | null;
   lastActionAt?: number | null;
   lastMessageAt: number | null;
   activeOperation: { kind: RuntimeOperationKind; startedAt: number | null } | null;
+  latestAction?: LatestAction;
 };
 export type RuntimeObservation = {
   scope: string;
@@ -23,6 +27,10 @@ export type RuntimeObservation = {
   visibleMessageId: string | null;
   visibleSignature: string | null;
   visibleChangedAt: number | null;
+  latestAction?: LatestAction;
+  visibleSummary?: string;
+  visibleProgressSummary?: string;
+  latestActionSummary?: string;
 };
 export type RuntimeFeedback = {
   state: "working" | "unconfirmed";
@@ -32,6 +40,8 @@ export type RuntimeFeedback = {
   ageMs: number | null;
   hasAction: boolean;
   messageAgeMs: number | null;
+  operationAgeMs?: number | null;
+  latestAction?: { label: ActionLabel; state: LatestAction["state"]; ageMs: number; summary?: string };
   confirmedAgeMs: number | null;
 };
 export type RuntimeFeedbackInput = {
@@ -51,6 +61,25 @@ const record = (value: unknown): value is Record<string, unknown> => !!value && 
 const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
 const eventTime = (value: unknown, observedAt: number): number | null => finite(value) && value > 0 && value <= observedAt ? value : null;
 const maxTime = (...values: (number | null)[]) => values.reduce<number | null>((latest, value) => value === null ? latest : Math.max(latest ?? value, value), null);
+const actionLabels = new Set<ActionLabel>(["command", "build", "test", "read", "search", "check", "install", "git-status", "git-commit", "git-publish", "tool", "file", "delegation", "message", "render"]);
+function latestAction(value: unknown, observedAt: number): LatestAction | undefined {
+  if (!record(value) || !["command", "tool", "file", "delegation", "message"].includes(value.kind as string) ||
+      !["started", "completed", "failed", "updated"].includes(value.state as string) || !actionLabels.has(value.label as ActionLabel)) return;
+  const at = eventTime(value.at, observedAt);
+  if (at === null || (value.kind === "message") !== (value.label === "message") ||
+      value.kind === "file" && value.label !== "file" || value.kind === "delegation" && value.label !== "delegation") return;
+  if (value.kind === "command" && ["tool", "file", "delegation"].includes(value.label as string) ||
+      value.kind === "tool" && ["command", "file", "delegation", "git-status", "git-commit", "git-publish"].includes(value.label as string)) return;
+  const messageId = typeof value.messageId === "string" && value.messageId.length > 0 && value.messageId.length <= 128 &&
+    !/[\x00-\x1f\x7f]/.test(value.messageId) ? value.messageId : undefined;
+  if (value.kind === "message" && (!messageId || value.state !== "updated")) return;
+  return { kind: value.kind as LatestAction["kind"], state: value.state as LatestAction["state"], at,
+    label: value.label as ActionLabel, ...(value.kind === "message" ? { messageId } : {}) };
+}
+function summary(text: string) {
+  return text.slice(0, 800).replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/[`*_#]/g, "")
+    .replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 100);
+}
 
 function activity(value: unknown, turnId: string, observedAt: number): (RuntimeActivity & { actionClockAvailable: boolean }) | null {
   if (!record(value) || value.turnId !== turnId) return null;
@@ -59,7 +88,7 @@ function activity(value: unknown, turnId: string, observedAt: number): (RuntimeA
     ? { kind: raw.kind as RuntimeOperationKind, startedAt: eventTime(raw.startedAt, observedAt) } : null;
   return { turnId, lastEventAt: eventTime(value.lastEventAt, observedAt), lastActionAt: eventTime(value.lastActionAt, observedAt),
     lastMessageAt: eventTime(value.lastMessageAt, observedAt), activeOperation: operation,
-    actionClockAvailable: Object.prototype.hasOwnProperty.call(value, "lastActionAt") };
+    actionClockAvailable: Object.prototype.hasOwnProperty.call(value, "lastActionAt"), latestAction: latestAction(value.latestAction, observedAt) };
 }
 
 // Capture only a genuine native active read. Parent owns request epochs and
@@ -98,6 +127,9 @@ export function observeConversationRuntime(history: History & { runtimeActivity?
     if (previous.length === 1 && current.length === 1 && previous[0] < current[0]) visibleChangedAt = receivedAt;
   }
   const startedAt = history.turnTiming?.turnId === turnId ? eventTime(history.turnTiming.startedAt, sampledAt) : null;
+  const selected = native?.latestAction;
+  const matchingMessage = selected?.kind === "message" && history.messages.find(message => message.id === selected.messageId &&
+    message.turnId === turnId && message.role === "assistant" && message.phase !== "analysis");
   return {
     scope, turnId, observedAt: sampledAt,
     receivedAt: known && sampledAt === known.observedAt ? known.receivedAt : receivedAt,
@@ -108,6 +140,9 @@ export function observeConversationRuntime(history: History & { runtimeActivity?
     lastActionAt: maxTime(native?.lastActionAt ?? null, lastMessageAt, native?.activeOperation?.startedAt ?? null, known?.lastActionAt ?? null),
     activeOperation: native?.activeOperation ?? null,
     visibleMessageId: last?.id ?? null, visibleSignature: signature, visibleChangedAt,
+    latestAction: selected, latestActionSummary: matchingMessage ? summary(matchingMessage.text) : undefined,
+    visibleSummary: last ? summary(last.text) : undefined,
+    visibleProgressSummary: visibleChangedAt === receivedAt && last ? summary(last.text) : known?.visibleProgressSummary,
   };
 }
 
@@ -159,7 +194,15 @@ export function conversationRuntimeFeedback(input: RuntimeFeedbackInput): Runtim
   const operation = observation.activeOperation;
   const operationAge = since(operation?.startedAt ?? null);
   const actionAge = minAge(since(observation.lastActionAt ?? observation.waitBaselineAt), visibleAge);
+  const nativeDescriptionAge = since(observation.latestAction?.at ?? null);
+  const freshVisibleText = visibleAge !== null && (nativeDescriptionAge === null || visibleAge < nativeDescriptionAge);
+  const described = freshVisibleText ? { label: "message" as const, state: "updated" as const, ageMs: visibleAge, summary: observation.visibleProgressSummary }
+    : observation.latestAction && nativeDescriptionAge !== null &&
+      (observation.lastActionAt === null || observation.latestAction.at >= observation.lastActionAt) ? { label: observation.latestAction.label,
+      state: observation.latestAction.state, ageMs: nativeDescriptionAge,
+      ...(observation.latestAction.kind === "message" && observation.latestActionSummary ? { summary: observation.latestActionSummary } : {}) } : undefined;
   return { state: "working", turnId: observation.turnId, operation: operation?.kind ?? null,
-    detail: operationAge !== null ? "operation" : "actions",
-    ageMs: operationAge ?? actionAge, hasAction, messageAgeMs, confirmedAgeMs: elapsed };
+    detail: "actions",
+    ageMs: actionAge, ...(operationAge !== null ? { operationAgeMs: operationAge } : {}),
+    ...(described ? { latestAction: described } : {}), hasAction, messageAgeMs, confirmedAgeMs: elapsed };
 }

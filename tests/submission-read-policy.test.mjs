@@ -1,0 +1,121 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createSubmissionReadPolicy, readOriginalSubmissionReceipt, unknownReceiptReadIntervalMs } from '../src/submissionReadPolicy.ts';
+import { createSubmittedQueryStore, withSubmittedQueryPost } from '../src/submittedQueries.ts';
+
+const threadId = 'thread', requestId = 'original-request';
+function fixture(status = 'unknown') {
+  const store = createSubmittedQueryStore();
+  store.seed({ threadId, requestId, text: 'Immutable submitted query', status });
+  return store;
+}
+const current = store => store.getThread(threadId)[0];
+const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+function reader(status, calls, id = requestId) {
+  return async (path, method, body, { signal }) => {
+    calls.push({ path, method, body }); signal.throwIfAborted();
+    return { requestId: id, status };
+  };
+}
+const options = () => ({ automatic: true, signal: new AbortController().signal });
+
+test('an unknown submission is accepted by a GET of its existing original receipt only', async () => {
+  const store = fixture(), calls = [];
+  const receipt = await readOriginalSubmissionReceipt(threadId, requestId, store, reader('accepted', calls), options());
+  assert.deepEqual(calls, [{ path: `/api/tasks/${threadId}/messages/${requestId}`, method: 'GET', body: undefined }]);
+  assert.equal(receipt.status, 'accepted'); assert.equal(current(store).status, 'accepted');
+  assert.equal(current(store).text, 'Immutable submitted query'); assert.equal(current(store).requestId, requestId);
+});
+
+test('repeated missing automatic receipts preserve unknown and have a ten-second per-request cooldown', async () => {
+  const store = fixture(), calls = []; let now = 0;
+  store.receipt(threadId, { requestId, status: 'unknown', code: 'submission_interrupted' });
+  const policy = createSubmissionReadPolicy(() => now);
+  const check = async () => {
+    policy.observe(threadId, store.getThread(threadId));
+    if (policy.claimUnknown(threadId, requestId))
+      await readOriginalSubmissionReceipt(threadId, requestId, store, reader('not_found', calls), options());
+  };
+  await check(); assert.equal(calls.length, 1, 'The first read has no initial delay');
+  for (now of [0, 1, 1500, 5000, unknownReceiptReadIntervalMs - 1]) await check();
+  assert.equal(calls.length, 1); assert.equal(current(store).status, 'unknown');
+  assert.equal(current(store).code, 'submission_interrupted');
+  now = unknownReceiptReadIntervalMs; await check();
+  assert.equal(calls.length, 2); assert.equal(current(store).status, 'unknown');
+  assert.equal(current(store).code, 'submission_interrupted', 'An automatic missing result preserves the original unknown reason');
+  assert.ok(calls.every(call => call.method === 'GET' && call.body === undefined));
+  assert.ok(store.reloadBlocker(), 'Missing evidence does not authorize restore or a replay');
+});
+
+test('unknown reads keep pacing while queued or pending, and prune terminal, dismissed and echoed entries', () => {
+  let now = 0; const policy = createSubmissionReadPolicy(() => now);
+  const entry = { requestId, status: 'unknown' };
+  policy.observe(threadId, [entry]); assert.equal(policy.claimUnknown(threadId, requestId), true);
+  now = 1;
+  for (const status of ['queued', 'pending', 'editing']) {
+    policy.observe(threadId, [{ ...entry, status }]); assert.equal(policy.claimUnknown(threadId, requestId), false);
+  }
+  for (const patch of [{ status: 'accepted' }, { status: 'rejected' }, { status: 'cancelled' }, { dismissed: true }, { echoed: true }]) {
+    policy.observe(threadId, [{ ...entry, ...patch }]);
+    policy.observe(threadId, [entry]); assert.equal(policy.claimUnknown(threadId, requestId), true);
+  }
+  assert.equal(policy.claimUnknown('other-thread', requestId), true, 'A thread change resets page-local pacing');
+  policy.reset(); assert.equal(policy.claimUnknown('other-thread', requestId), true);
+});
+
+test('a manual check retains its existing missing-result behavior and bypasses automatic cooldown', async () => {
+  const store = fixture(), calls = [], policy = createSubmissionReadPolicy(() => 0);
+  assert.equal(policy.claimUnknown(threadId, requestId), true);
+  assert.equal(policy.claimUnknown(threadId, requestId, true), true);
+  await readOriginalSubmissionReceipt(threadId, requestId, store, reader('not_found', calls),
+    { automatic: false, signal: new AbortController().signal });
+  assert.equal(current(store).status, 'not_found'); assert.equal(calls.length, 1);
+});
+
+test('a receipt with a different request identity cannot accept the unknown query', async () => {
+  const store = fixture(), calls = [];
+  await assert.rejects(readOriginalSubmissionReceipt(threadId, requestId, store, reader('accepted', calls, 'another-request'), options()), /不匹配/);
+  assert.equal(current(store).status, 'unknown'); assert.equal(current(store).requestId, requestId);
+});
+
+test('a cancelled or cleared submission cannot be revived by a late automatic GET', async () => {
+  for (const cancel of [store => store.receipt(threadId, { requestId, status: 'cancelled' }), store => store.clear()]) {
+    const store = fixture(), gate = deferred();
+    const reading = readOriginalSubmissionReceipt(threadId, requestId, store, () => gate.promise, options());
+    cancel(store); gate.resolve({ requestId, status: 'accepted' });
+    assert.equal(await reading, null); assert.notEqual(current(store)?.status, 'accepted');
+  }
+});
+
+test('view cancellation and scope reset reject an ignored-abort response before it changes retained state', async () => {
+  const store = fixture(), view = new AbortController(), gate = deferred(), policy = createSubmissionReadPolicy(() => 0);
+  policy.claimUnknown(threadId, requestId);
+  const reading = readOriginalSubmissionReceipt(threadId, requestId, store, () => gate.promise,
+    { automatic: true, signal: view.signal });
+  view.abort(); policy.reset();
+  gate.resolve({ requestId, status: 'accepted' });
+  await assert.rejects(reading, { name: 'AbortError' }); assert.equal(current(store).status, 'unknown');
+  assert.equal(policy.claimUnknown('new-thread', requestId), true);
+});
+
+test('the original POST stays owned through missing GETs, and its late accepted acknowledgement wins', async () => {
+  const store = fixture('submitting'), acknowledgement = deferred(); let originalPosts = 0;
+  const post = withSubmittedQueryPost(store, threadId, requestId, async () => { originalPosts++; return acknowledgement.promise; });
+  const calls = [];
+  await readOriginalSubmissionReceipt(threadId, requestId, store, reader('not_found', calls), options());
+  assert.equal(current(store).status, 'unknown', 'The active original POST keeps absence inconclusive');
+  const stale = deferred();
+  const reading = readOriginalSubmissionReceipt(threadId, requestId, store, () => stale.promise, options());
+  acknowledgement.resolve({ requestId, status: 'accepted' }); store.receipt(threadId, await post);
+  stale.resolve({ requestId, status: 'rejected', code: 'old_result' }); await reading;
+  assert.equal(current(store).status, 'accepted'); assert.equal(originalPosts, 1);
+  assert.deepEqual(calls.map(call => call.method), ['GET'], 'No receipt check replays a POST');
+});
+
+test('positive queued and rejected original receipts continue through the shared store', async () => {
+  for (const status of ['queued', 'rejected']) {
+    const store = fixture();
+    await readOriginalSubmissionReceipt(threadId, requestId, store, reader(status, []), options());
+    assert.equal(current(store).status, status);
+  }
+});

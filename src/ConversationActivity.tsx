@@ -78,7 +78,8 @@ export default function ConversationActivity({ turnId, working = true, feedbackA
     </button>
     {showDetails && <span id={detailsId} className="conversation-activity-details">
       <span className="conversation-activity-summary" title={caption?.title}>
-        <span className="conversation-activity-primary">{caption?.primary}</span>
+        <span className="conversation-activity-primary"><span className="conversation-activity-description" title={caption?.primary}>{caption?.primary}</span>
+          {caption?.time && <small className="conversation-activity-time"> · {caption.time}</small>}</span>
         {caption?.reply && <small className="conversation-activity-reply">{caption.reply}</small>}
       </span>
       {refresh && <button type="button" className="conversation-activity-check" disabled={checking} aria-label={t("核对进展")} aria-busy={checking}

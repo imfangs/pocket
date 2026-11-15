@@ -325,7 +325,7 @@ export function submittedQueryLabel(entry: SubmittedQuery, connecting = false) {
   if (pendingSubmittedUpload(entry) && submittedUploadNeedsCheck(entry)) return "上传结果待核对";
   if (submittedQueryDisplayStatus(entry) === "upload_failed") return "附件上传未完成";
   if (submittedQueryDisplayStatus(entry) === "uploading") return "上传中 {{uploaded}}/{{total}}";
-  if (entry.status === "unknown") return "结果待核对";
+  if (entry.status === "unknown") return "发送结果未确认";
   if (entry.status === "rejected") return "未能发送";
   if (entry.status === "not_found") return "未找到提交记录";
   if (entry.status === "cancelled") return "已取消发送";

@@ -17,6 +17,10 @@ const summary = page => page.locator('.conversation-activity-summary');
 const primary = page => page.locator('.conversation-activity-primary');
 const reply = page => page.locator('.conversation-activity-reply');
 const readonlyCalls = h => h.calls.filter(call => call.action === 'history' || call.action === 'transcript').length;
+const nativeRefresh = async page => {
+  const response = page.waitForResponse(response => /\/history(?:\?|$)/.test(new URL(response.url()).pathname) && response.status() === 200);
+  await refresh(page); await response;
+};
 const belowDotsGeometry = async page => {
   const value = await toggle(page).evaluate(button => {
     const node = button.closest('.conversation-working,.conversation-activity-unconfirmed');
@@ -25,7 +29,13 @@ const belowDotsGeometry = async page => {
     const parent = box(node), dots = box(node.querySelector('.conversation-working-dots')), hit = box(button),
       details = box(node.querySelector('.conversation-activity-details')), text = box(node.querySelector('.conversation-activity-summary')),
       check = box(node.querySelector('.conversation-activity-check'));
-    return { parent, dots, hit, details, text, check, overflow: node.scrollWidth > node.clientWidth,
+    const lines = [...node.querySelectorAll('.conversation-activity-primary,.conversation-activity-reply')].map(element => ({
+      ...box(element), overflow: element.scrollWidth > element.clientWidth,
+    }));
+    const times = [...node.querySelectorAll('.conversation-activity-time')].map(element => ({
+      ...box(element), overflow: element.scrollWidth > element.clientWidth,
+    }));
+    return { parent, dots, hit, details, text, check, lines, times, overflow: node.scrollWidth > node.clientWidth,
       overlap: hit.left < check.right && hit.right > check.left && hit.top < check.bottom && hit.bottom > check.top };
   });
   assert.equal(value.parent.height, 64, JSON.stringify(value));
@@ -38,6 +48,10 @@ const belowDotsGeometry = async page => {
   assert.equal(value.overlap, false, 'Interactive rectangles must not intersect: ' + JSON.stringify(value));
   assert.equal(value.overflow, false, JSON.stringify(value));
   assert.ok(value.text.height <= 40 && value.details.height <= 44, 'The compact summary fits at most two lines: ' + JSON.stringify(value));
+  assert.ok(value.lines.every(line => !line.overflow && line.left >= value.parent.left - 1 && line.right <= value.parent.right + 1),
+    'Each visible line fits within the disclosure: ' + JSON.stringify(value));
+  assert.ok(value.times.every(time => !time.overflow && time.width > 0 && time.left >= value.text.left - 1 && time.right <= value.text.right + 1),
+    'The occurrence time remains fully visible: ' + JSON.stringify(value));
   return value;
 };
 const openDetails = async page => {
@@ -54,8 +68,8 @@ const openDetails = async page => {
   await belowDotsGeometry(page);
 };
 
-for (const engine of engines) test(`${engine}: a long text silence exposes the actual native operation and keeps rechecking read-only`, { timeout: 30000 },
-  () => runScenario({ engine, name: 'long native operation remains observable',
+for (const engine of engines) test(`${engine}: a long text silence exposes the latest specific action and keeps rechecking read-only`, { timeout: 30000 },
+  () => runScenario({ engine, name: 'latest native action remains observable',
     create: () => createHarness(engine),
     run: async h => {
       const at = Date.now();
@@ -67,7 +81,8 @@ for (const engine of engines) test(`${engine}: a long text silence exposes the a
       h.patchHistory(ids.regular, {
         turnTiming: { turnId: 'initial', status: 'inProgress', startedAt: at - 20 * 60000, durationMs: null, observedAt: at },
         runtimeActivity: { turnId: 'initial', lastActionAt: at - 8 * 60000, lastMessageAt: at - 14 * 60000, lastEventAt: at - 8 * 60000,
-          activeOperation: { kind: 'command', startedAt: at - 8 * 60000 } },
+          activeOperation: { kind: 'command', startedAt: at - 8 * 60000 },
+          latestAction: { kind: 'command', state: 'started', at: at - 8 * 60000, label: 'build' } },
       });
       const page = await h.open();
       await page.locator('.conversation-working-dots').waitFor();
@@ -78,8 +93,8 @@ for (const engine of engines) test(`${engine}: a long text silence exposes the a
       assert.equal(await summary(page).count(), 0);
       await openDetails(page);
       assert.equal(readonlyCalls(h), beforeToggle, 'Toggling is a local disclosure, not a status request');
-      await primary(page).filter({ hasText: '命令运行8分钟 · 未返回' }).waitFor();
-      assert.ok((await reply(page).textContent()).includes('14分钟'));
+      await primary(page).filter({ hasText: '开始构建应用 · 8分钟前' }).waitFor();
+      assert.equal(await reply(page).count(), 0, 'The latest specific action has one occurrence time');
       const input = page.locator('.conversation-composer textarea');
       await input.focus(); await input.fill('Keep this draft.');
       await input.evaluate(node => { window.runtimeInput = node; node.setSelectionRange(2, 9);
@@ -108,14 +123,14 @@ for (const engine of engines) test(`${engine}: a long text silence exposes the a
       assert.equal(await page.evaluate(() => window.runtimeCompositionEnds), 0, 'Refreshing does not finish the user IME session');
       await input.evaluate(node => node.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '中' })));
       assert.equal(await page.evaluate(() => window.runtimeCompositionEnds), 1);
-      assert.equal(await primary(page).textContent(), '命令运行8分钟 · 未返回', 'Rechecking cannot reset the operation clock or invent a completion');
+      assert.equal(await primary(page).textContent(), '开始构建应用 · 8分钟前', 'Rechecking cannot replace the action or reset its occurrence time');
       assert.equal(await toggle(page).getAttribute('aria-expanded'), 'true');
       assert.equal(h.calls.filter(call => call.method !== 'GET' && call.path !== '/api/sync').length, 0);
     }, record: result => results.push(result),
   }));
 
-for (const engine of engines) for (const locale of ['zh-CN', 'en-US']) test(`${engine}/${locale}: fresh actions and an outstanding command retain distinct clocks`, { timeout: 30000 },
-  () => runScenario({ engine, name: `${locale}: fresh actual activity beneath quiet text`,
+for (const engine of engines) for (const locale of ['zh-CN', 'en-US']) test(`${engine}/${locale}: an outstanding command cannot replace a fresher file action`, { timeout: 30000 },
+  () => runScenario({ engine, name: `${locale}: recent file action beneath quiet text`,
     create: () => createHarness(engine, { width: 320, locale }),
     run: async h => {
       const at = Date.now();
@@ -126,15 +141,16 @@ for (const engine of engines) for (const locale of ['zh-CN', 'en-US']) test(`${e
       h.setRuntime(ids.regular, 'running');
       h.patchHistory(ids.regular, {
         turnTiming: { turnId: 'initial', status: 'inProgress', startedAt: at - 20 * 60000, durationMs: null, observedAt: at },
-        runtimeActivity: { turnId: 'initial', lastActionAt: at - 4000, lastMessageAt: at - 14 * 60000, lastEventAt: at - 4000, activeOperation: null },
+        runtimeActivity: { turnId: 'initial', lastActionAt: at - 4000, lastMessageAt: at - 14 * 60000, lastEventAt: at - 4000, activeOperation: null,
+          latestAction: { kind: 'file', state: 'completed', at: at - 4000, label: 'file' } },
       });
       const page = await h.open();
       await openDetails(page);
       const text = await primary(page).textContent();
-      assert.equal(text, locale === 'zh-CN' ? '刚有新动作' : 'New activity just now');
-      assert.ok(!text.includes('最近活动：') && !/activity:/i.test(text), 'Visible prose identifies actions without an event prefix');
+      assert.equal(text, locale === 'zh-CN' ? '修改文件已结束 · 刚刚' : 'Returned: Modify files · Just now');
+      assert.ok(!text.includes('最近活动：') && !/activity:/i.test(text), 'The caption identifies the concrete action');
       assert.ok(!text.includes('14分钟'), 'Real recent tool activity is distinct from the last prose message');
-      assert.ok((await reply(page).textContent()).includes('14'), 'A substantially older reply remains secondary');
+      assert.equal(await reply(page).count(), 0, 'Older replies cannot add another clock');
       for (const theme of ['light', 'dark']) {
         await page.emulateMedia({ colorScheme: theme });
         const geometry = await page.locator('.conversation-working').evaluate(node => {
@@ -152,10 +168,12 @@ for (const engine of engines) for (const locale of ['zh-CN', 'en-US']) test(`${e
       h.patchHistory(ids.regular, {
         turnTiming: { turnId: 'initial', status: 'inProgress', startedAt: at - 20 * 60000, durationMs: null, observedAt: at + 2000 },
         runtimeActivity: { turnId: 'initial', lastActionAt: at - 4000, lastMessageAt: at - 14 * 60000, lastEventAt: at - 4000,
-          activeOperation: { kind: 'command', startedAt: at - 8 * 60000 } },
+          activeOperation: { kind: 'command', startedAt: at - 8 * 60000 },
+          latestAction: { kind: 'file', state: 'completed', at: at - 4000, label: 'file' } },
       });
-      await refresh(page);
-      await primary(page).filter({ hasText: locale === 'zh-CN' ? '命令运行8分钟 · 未返回' : 'Command · 8m · no result' }).waitFor();
+      await nativeRefresh(page);
+      assert.equal(await primary(page).textContent(), text, 'An older outstanding tool cannot displace the selected action');
+      assert.equal(await reply(page).count(), 0, 'The old command cannot add an auxiliary duration');
       const commandGeometry = await page.locator('.conversation-working').evaluate(node => ({ height: node.getBoundingClientRect().height,
         overflow: node.scrollWidth > node.clientWidth }));
       assert.equal(commandGeometry.height, 64, JSON.stringify(commandGeometry));
@@ -165,6 +183,48 @@ for (const engine of engines) for (const locale of ['zh-CN', 'en-US']) test(`${e
       assert.equal(await summary(page).count(), 0);
       assert.equal(await toggle(page).evaluate(node => node.parentElement.getBoundingClientRect().height), 20);
       await openDetails(page);
+      assert.equal(h.calls.filter(call => call.method !== 'GET' && call.path !== '/api/sync').length, 0);
+    }, record: result => results.push(result),
+  }));
+
+for (const engine of engines) for (const locale of ['zh-CN', 'en-US']) test(`${engine}/${locale}: a 45-minute outstanding command cannot replace a two-minute build action`, { timeout: 30000 },
+  () => runScenario({ engine, name: `${locale}: latest build replaces background tool duration`,
+    create: () => createHarness(engine, { width: 320, locale }),
+    run: async h => {
+      const at = Date.now();
+      const timing = { turnId: 'initial', status: 'inProgress', startedAt: at - 50 * 60000, durationMs: null, observedAt: at };
+      h.seedThread(ids.regular, { messages: [
+        { id: 'background-question', role: 'user', text: '合成的后台操作问题', turnId: 'initial', timestamp: at - 50 * 60000 },
+        { id: 'background-progress', role: 'assistant', phase: 'commentary', text: '七分钟前的合成可见回复',
+          turnId: 'initial', timestamp: at - 7 * 60000 },
+      ] });
+      h.setRuntime(ids.regular, 'running');
+      const activity = { turnId: 'initial', lastActionAt: at - 2 * 60000, lastMessageAt: at - 7 * 60000,
+        lastEventAt: at - 1000, activeOperation: { kind: 'command', startedAt: at - 45 * 60000 },
+        latestAction: { kind: 'command', state: 'started', at: at - 2 * 60000, label: 'build' } };
+      h.patchHistory(ids.regular, { turnTiming: timing, runtimeActivity: activity });
+      const page = await h.open();
+      await openDetails(page);
+      const update = locale === 'zh-CN' ? '开始构建应用 · 2分钟前' : 'Started: Build the app · 2m ago';
+      assert.equal(await primary(page).textContent(), update, 'The selected descriptor owns its own occurrence time');
+      assert.equal(await reply(page).count(), 0, 'The compact display has one action and one time');
+      assert.doesNotMatch(await summary(page).textContent(), /45|7分钟|7m|未见新动作|No new activity|未确认完成|unconfirmed/i,
+        'The background tool and older reply cannot add another clock');
+      for (const theme of ['light', 'dark']) {
+        await page.emulateMedia({ colorScheme: theme });
+        await belowDotsGeometry(page);
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1),
+          'The action description and occurrence time fit the narrow viewport');
+      }
+      h.patchHistory(ids.regular, { turnTiming: { ...timing, observedAt: at + 2000 },
+        runtimeActivity: { ...activity, lastEventAt: at + 1000 } });
+      const before = readonlyCalls(h);
+      await nativeRefresh(page);
+      assert.ok(readonlyCalls(h) > before, 'The existing read supplies the new sample');
+      assert.equal(await primary(page).textContent(), update, 'A read and reasoning event do not change the selected action or time');
+      assert.equal(await reply(page).count(), 0);
+      assert.equal(await page.locator('.conversation-working-dots').count(), 1);
+      assert.equal(await toggle(page).getAttribute('aria-expanded'), 'true');
       assert.equal(h.calls.filter(call => call.method !== 'GET' && call.path !== '/api/sync').length, 0);
     }, record: result => results.push(result),
   }));
@@ -181,13 +241,14 @@ for (const engine of engines) test(`${engine}: a frozen short sample stops dots 
       h.setRuntime(ids.regular, 'running');
       h.patchHistory(ids.regular, {
         turnTiming: { turnId: 'initial', status: 'inProgress', startedAt: at, durationMs: null, observedAt: at },
-        runtimeActivity: { turnId: 'initial', lastActionAt: at, lastMessageAt: at, lastEventAt: at, activeOperation: null },
+        runtimeActivity: { turnId: 'initial', lastActionAt: at, lastMessageAt: at, lastEventAt: at, activeOperation: null,
+          latestAction: { kind: 'tool', state: 'started', at, label: 'tool' } },
       });
       const page = await h.open();
       await page.locator('.conversation-working-dots').waitFor();
       assert.equal(await page.locator('.conversation-activity-summary').count(), 0);
       await openDetails(page);
-      assert.ok((await summary(page).textContent()).includes('now'), 'Short work can be explicitly inspected without waiting two minutes');
+      assert.ok((await summary(page).textContent()).includes('Just now'), 'Short work can be explicitly inspected without waiting two minutes');
       await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'dark' });
       const reduced = await page.locator('.conversation-working-dot').evaluateAll(nodes => nodes.map(node => ({
         animation: getComputedStyle(node).animationName, transform: getComputedStyle(node).transform,
@@ -209,6 +270,8 @@ for (const engine of engines) test(`${engine}: a frozen short sample stops dots 
       });
       await page.locator('.conversation-activity-unconfirmed').waitFor();
       assert.equal(await page.locator('.conversation-working').count(), 0, 'Unconfirmed state cannot retain an animated current-work claim');
+      assert.equal(await primary(page).textContent(), 'Unconfirmed');
+      assert.equal(await reply(page).textContent(), 'Last check 1m ago', 'Expired authority remains a confirmation-age clock');
       const staticDots = await page.locator('.conversation-activity-unconfirmed .conversation-working-dot').evaluateAll(nodes => nodes.map(node => ({
         animation: getComputedStyle(node).animationName, transform: getComputedStyle(node).transform,
       })));
@@ -218,6 +281,8 @@ for (const engine of engines) test(`${engine}: a frozen short sample stops dots 
       await belowDotsGeometry(page);
       await page.evaluate(() => { window.runtimeMonoOffset = 130000; });
       await page.locator('.conversation-activity-unconfirmed').waitFor();
+      await reply(page).filter({ hasText: 'Last check 2m ago' }).waitFor();
+      assert.equal(await primary(page).textContent(), 'Unconfirmed', 'A frozen native sample cannot become a new update');
       assert.equal(await page.locator('.conversation-working-dots').count(), 1, 'Unknown keeps its disclosure control, with static dots');
       assert.equal(await page.locator('.conversation-activity-unconfirmed').evaluate(node => node.scrollWidth > node.clientWidth), false);
       await belowDotsGeometry(page);
@@ -246,9 +311,10 @@ for (const engine of engines) test(`${engine}: a genuine legacy commentary appen
       h.seedThread(ids.regular, { messages: [first, second] });
       h.patchHistory(ids.regular, { turnTiming: { ...timing, observedAt: at + 2000 } });
       await refresh(page);
-      await page.getByText(second.text, { exact: true }).waitFor();
+      await page.locator(`[data-message-id="${second.id}"]`).getByText(second.text, { exact: true }).waitFor();
       assert.equal(await toggle(page).getAttribute('aria-expanded'), 'true', 'New same-turn visible progress does not close a manual disclosure');
-      await primary(page).filter({ hasText: '刚有新动作' }).waitFor();
+      await primary(page).filter({ hasText: second.text + ' · 刚刚' }).waitFor();
+      assert.equal(await reply(page).count(), 0);
       await page.locator('.conversation-working-dots').waitFor();
       assert.equal(h.calls.filter(call => call.method !== 'GET' && call.path !== '/api/sync').length, 0);
     }, record: result => results.push(result),
@@ -265,7 +331,8 @@ for (const engine of engines) test(`${engine}: short running work has a keyboard
       h.patchHistory(ids.regular, {
         turnTiming: { turnId: 'initial', status: 'inProgress', startedAt: at, durationMs: null, observedAt: at },
         runtimeActivity: { turnId: 'initial', lastActionAt: at, lastMessageAt: at, lastEventAt: at,
-          activeOperation: { kind: 'tool', startedAt: at } },
+          activeOperation: { kind: 'tool', startedAt: at },
+          latestAction: { kind: 'tool', state: 'started', at, label: 'tool' } },
       });
       const page = await h.open();
       await toggle(page).waitFor();
@@ -273,7 +340,9 @@ for (const engine of engines) test(`${engine}: short running work has a keyboard
       assert.equal(await summary(page).count(), 0);
       const before = readonlyCalls(h);
       await toggle(page).focus(); await toggle(page).press('Enter');
-      await primary(page).filter({ hasText: /工具.*未返回/ }).waitFor();
+      await primary(page).filter({ hasText: '开始调用工具 · 刚刚' }).waitFor();
+      assert.equal(await reply(page).count(), 0, 'The specific tool action has one occurrence time');
+      await belowDotsGeometry(page);
       assert.equal(await toggle(page).getAttribute('aria-expanded'), 'true');
       assert.equal(await toggle(page).getAttribute('aria-label'), '收起运行详情');
       assert.equal(await toggle(page).evaluate(node => node === document.activeElement), true);
