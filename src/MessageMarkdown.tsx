@@ -114,7 +114,8 @@ const components: Components = {
     );
   },
   pre({ children }) {
-    return <MarkdownCode>{children}</MarkdownCode>;
+    const { threadId } = useContext(FileLinksContext);
+    return <MarkdownCode scopeKey={threadId}>{children}</MarkdownCode>;
   },
 };
 

@@ -102,7 +102,9 @@ async function uploadService(page, { uploadOutcome, cancelFailure, cleanupFailur
           cancelFailures--; service.failNextRead = false; return await json(route, 503, { error: 'Synthetic cancellation read failed.' });
         }
         const record = reservations.get(id);
-        return await json(route, 200, record ? receipt(record) : { requestId: id, status: 'not_found' });
+        const body = record ? receipt(record) : { requestId: id, status: 'not_found' };
+        call.responseStatus = body.status; call.responseUploadCode = body.uploadProgress?.code;
+        return await json(route, 200, body);
       }
       if (action.startsWith('outbox/') && method === 'DELETE') {
         call.input = request.postDataJSON(); assert.equal(call.input.expectedRevision, 0);
@@ -197,18 +199,23 @@ const cancelAction = (row, locale) => row.locator('button').filter({ hasText: ne
 function flow(engine, label, options, run) {
   test(`${engine}: ${label}`, { timeout: 60000 }, async () => {
     const result = { engine, name: label, width: options.width, locale: options.locale, passed: false };
-    let h, service, failure;
+    let h, service, page, failure;
     try {
       h = await createHarness(engine, options); result.build = h.build;
       if (process.env.POCKET_UPLOAD_BUILD) assert.equal(h.build, process.env.POCKET_UPLOAD_BUILD, 'The tested production manifest is the frozen candidate');
-      const page = await h.open();
+      page = await h.open();
       assert.equal(new URL(page.url()).origin, origin); assert.match(await page.title(), /Pocket/);
       assert.equal(await page.locator('vite-error-overlay').count(), 0);
       const install = async configuration => service = await uploadService(page, configuration);
       await run({ h, page, install, locale: options.locale });
       assert.deepEqual(h.errors, []); assert.deepEqual(h.unexpected, []);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'The actual mobile App has no horizontal overflow');
-    } catch (error) { failure = error; }
+    } catch (error) {
+      failure = error;
+      if (service && page) console.error(JSON.stringify({ scenario: label, engine,
+        queryRows: await page.locator('article[data-query-id]').allTextContents().catch(() => []),
+        lifecycle: service.calls.map(({ method, action, startedAt, finishedAt }) => ({ method, action, startedAt, finishedAt })) }));
+    }
     finally {
       service?.close();
       try { await h?.close(); } catch (error) { failure = failure ? new AggregateError([failure, error], 'Scenario and cleanup failed') : error; }
@@ -366,12 +373,24 @@ for (const engine of engines) {
   }
 
   flow(engine, 'zh-CN/320: cancelled send with lost cleanup response retains verification and repeats only cleanup, never dispatch', { locale: 'zh-CN', width: 320 }, async ({ page, install, locale }) => {
-    const service = await install({ cleanupFailure: true }), { row } = await startUpload(page, service, 1);
+    // Exercise cleanup uncertainty explicitly. Releasing a successful PUT as
+    // cancellation starts can instead select the valid ready-to-draft branch.
+    const service = await install({ cleanupFailure: true, uploadOutcome: () => 'unknown' }), { row } = await startUpload(page, service, 1);
     await reservationSettled(service);
+    await row.locator('.submitted-upload-details [data-upload-status="unknown"]').waitFor({ state: 'attached' });
     await cancelRow(row, locale);
     await until(() => service.calls.some(call => call.method === 'DELETE' && call.action.startsWith('outbox/')));
-    service.releasePuts();
-    await assertState(row, 'cancelled'); assert.match(await row.textContent(), /待核对/, 'A lost cleanup response remains explicitly unresolved');
+    await until(() => service.calls.some(call => call.method === 'DELETE' && call.action.startsWith('attachments/') && call.finishedAt), 'The first cleanup response must finish before retrying it');
+    await assertState(row, 'cancelled');
+    await until(async () => /待核对/.test(await row.textContent()) && await cancelAction(row, locale).isEnabled() &&
+      await row.getByRole('button', { name: '核对状态', exact: true }).isEnabled(), 'Cancelled cleanup retains its recovery controls');
+    const repeated = await page.waitForResponse(async response => response.request().method() === 'GET' &&
+      /\/messages\/[^/?]+$/.test(new URL(response.url()).pathname) && response.status() === 200 &&
+      (await response.json()).status === 'cancelled');
+    assert.equal((await repeated.json()).uploadProgress.code, 'attachments_uploading');
+    await repeated.finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.match(await row.textContent(), /待核对/, 'A repeated cancelled receipt keeps local cleanup unresolved');
     assert.equal(await cancelAction(row, locale).isEnabled(), true);
     assert.equal(await row.getByRole('button', { name: '核对状态', exact: true }).isEnabled(), true);
     await typeDraft(page, 'New draft survives cancelled cleanup');

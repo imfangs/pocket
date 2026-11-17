@@ -169,7 +169,10 @@ export function createSubmittedQueryStore() {
     if (entry.dismissed && !definite.has(result.status)) return entries;
     // An early native echo/acceptance wins over late HTTP or queue snapshots.
     if (settled.has(entry.status) && result.status !== entry.status) return entries;
-    const uploadProgress = progressWithLocalFailure(entry.uploadProgress?.status === "ready" && result.uploadProgress?.status !== "ready" ? entry.uploadProgress
+    // A cancelled request receipt does not settle local file cleanup or
+    // recovery. The attachment owner clears these via finishCancelledUpload.
+    const preserveRecovery = entry.status === "cancelled" && result.status === "cancelled" && uploadNeedsRecovery(entry);
+    const uploadProgress = progressWithLocalFailure(preserveRecovery || entry.uploadProgress?.status === "ready" && result.uploadProgress?.status !== "ready" ? entry.uploadProgress
       : result.uploadProgress ? copyProgress(result.uploadProgress) : entry.uploadProgress, entry.attachmentUploads);
     const status = submittedQueryDisplayStatus({ status: result.status, uploadProgress });
     if (entry.status === status && entry.code === result.code && JSON.stringify(entry.uploadProgress) === JSON.stringify(uploadProgress)) return entries;

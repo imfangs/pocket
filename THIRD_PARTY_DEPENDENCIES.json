@@ -1,6 +1,6 @@
 {
-  "generatedOn": "2026-11-13",
-  "lockfileSha256": "161b7d5c3c7a6c99aa57b99cef2242dca8dba3065af4eaf5d0ec6e1c6f308ac1",
+  "generatedOn": "2026-11-17",
+  "lockfileSha256": "3fc94ca0552949fffb1cbdf1b1068c1ad9343bc904aea857a080ff7d15115232",
   "packages": [
     {
       "path": "node_modules/@annotorious/annotorious",
@@ -4115,6 +4115,25 @@
       "optional": false,
       "source": "https://registry.npmjs.org/@types/node/-/node-26.6.6.tgz",
       "integrity": "sha512-MzQj+8Kx3XI40OmUAE6Qoh58ZMNstNNMwn2nfd3qWsfe7nDNSqJNzes4njhz6AHwrSHOffSLwXU6yb474Q4aog==",
+      "licenseTexts": [
+        {
+          "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+          "evidence": {
+            "kind": "installed package; exact version checked",
+            "file": "LICENSE"
+          }
+        }
+      ]
+    },
+    {
+      "path": "node_modules/@types/prismjs",
+      "name": "@types/prismjs",
+      "version": "1.26.6",
+      "licenseDeclared": "MIT",
+      "dev": true,
+      "optional": false,
+      "source": "https://registry.npmjs.org/@types/prismjs/-/prismjs-1.26.6.tgz",
+      "integrity": "sha512-vqlvI7qlMvcCBbVe0AKAb4f97//Hy0EBTaiW8AalRnG/xAN5zOiWWyrNqNXeq8+KAuvRewjCVY1+IPxk4RdNYw==",
       "licenseTexts": [
         {
           "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
@@ -9734,6 +9753,25 @@
       "licenseTexts": [
         {
           "sha256": "1fe6958409c8c257a70c587a18b6f7f412b179b456630790d30b2ec9a8e4b7d4",
+          "evidence": {
+            "kind": "installed package; exact version checked",
+            "file": "LICENSE"
+          }
+        }
+      ]
+    },
+    {
+      "path": "node_modules/prismjs",
+      "name": "prismjs",
+      "version": "1.30.0",
+      "licenseDeclared": "MIT",
+      "dev": false,
+      "optional": false,
+      "source": "https://registry.npmjs.org/prismjs/-/prismjs-1.30.0.tgz",
+      "integrity": "sha512-DEvV2ZF2r2/63V+tK8hQvrR2ZGn10srHbXviTlcv7Kpzw8jWiNTqbVgjO3IY8RxrrOUF8VPMQQFysYYYv0YZxw==",
+      "licenseTexts": [
+        {
+          "sha256": "2b947f0901a7ffcf08a89957da9783c0e9c6e72cb6ce8e959f501ab5409e4d2b",
           "evidence": {
             "kind": "installed package; exact version checked",
             "file": "LICENSE"

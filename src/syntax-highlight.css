@@ -1,0 +1,36 @@
+.code-block {
+  --syntax-comment: #637080;
+  --syntax-keyword: #7947a8;
+  --syntax-string: #16704a;
+  --syntax-number: #a14d23;
+  --syntax-function: #236b9b;
+  --syntax-tag: #a33e58;
+}
+[data-theme="dark"] .code-block {
+  --syntax-comment: #96a2af;
+  --syntax-keyword: #c6a4ef;
+  --syntax-string: #91cca6;
+  --syntax-number: #e7b485;
+  --syntax-function: #91bde0;
+  --syntax-tag: #e5a0b3;
+}
+.code-block .syntax-comment,
+.code-block .syntax-prolog,
+.code-block .syntax-doctype { color: var(--syntax-comment); }
+.code-block .syntax-keyword,
+.code-block .syntax-atrule,
+.code-block .syntax-selector { color: var(--syntax-keyword); }
+.code-block .syntax-string,
+.code-block .syntax-attr-value,
+.code-block .syntax-template-string,
+.code-block .syntax-regex { color: var(--syntax-string); }
+.code-block .syntax-number,
+.code-block .syntax-boolean,
+.code-block .syntax-constant { color: var(--syntax-number); }
+.code-block .syntax-function,
+.code-block .syntax-class-name,
+.code-block .syntax-property,
+.code-block .syntax-attr-name { color: var(--syntax-function); }
+.code-block .syntax-tag,
+.code-block .syntax-builtin,
+.code-block .syntax-symbol { color: var(--syntax-tag); }

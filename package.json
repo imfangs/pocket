@@ -33,6 +33,7 @@
     "parse5": "8.0.0",
     "pele": "file:vendor/pele/pele-1.6.0-pocket.44da152.tgz",
     "posthog-js": "1.438.21",
+    "prismjs": "1.30.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-markdown": "^10.1.0",
@@ -43,6 +44,7 @@
   },
   "devDependencies": {
     "@types/node": "26.6.6",
+    "@types/prismjs": "1.26.6",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^4.5.0",

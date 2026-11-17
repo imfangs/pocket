@@ -62,6 +62,16 @@ An unknown send outcome is passively checked through its original receipt GET, p
 
 Unregistered native attachments expose `unavailableAttachments` with only a display name and `image`/`file` kind. Names come from the trusted desktop/recorded attachment metadata; directories, URLs and file capabilities are excluded. A missing name remains a generic attachment card. The existing generic text placeholder remains compatible with older clients; `unavailableAttachmentPlaceholder` identifies that generated suffix so newer clients replace it with named cards without removing authored text. The frontend retains only this descriptive metadata in its reading cache. Registered Pocket uploads and proven attachment envelopes keep their existing renderer paths, and submission identity remains intact.
 
+## Draft image previews and code highlighting
+
+Image drafts with a picker `File` display a local thumbnail before upload finishes. The local object URL belongs to that draft view and is released on removal, source replacement, decode failure, thread departure or handoff to a confirmed attachment. Local previews do not change upload status, mint file capabilities, or write to the authenticated image cache. Confirmed attachments continue through the existing verified reader; recovered drafts without a local `File` retain the existing placeholder or confirmed preview.
+
+Code blocks keep their original text, language label, copy action and horizontal scroll region. Prism languages load on demand; unsupported languages, load failures and blocks longer than 65,536 UTF-16 code units render as plain text. Tokens become React text/span nodes, not executable markup. Deferred highlighting and appended source must preserve a live code selection; scope, language and replacement-source changes cannot inherit another code snapshot. Mermaid keeps its own rendering policy. Highlighting never changes the original bytes used by the copy action.
+
+Focused regressions live in `tests/browser/draft-image-preview.test.mjs` and `tests/browser/code-highlighting.test.mjs`. Run them against the same production build as the remaining interaction suite; include Chromium and WebKit for local Blob decoding, delayed grammar loads, selection identity and narrow-screen geometry.
+
+A remote cancellation receipt settles the send request, not local attachment cleanup or recovery. Preserve `attachment_cleanup_pending` and `attachment_recovery_pending` on an already cancelled submission until the attachment owner calls `finishCancelledUpload`. Upload browser tests explicitly wait for the initial cleanup response and a subsequent cancelled receipt before checking recovery, so a successful in-flight PUT cannot silently switch the scenario into the separate ready-to-draft path.
+
 ## Source and notice checks
 
 ```sh

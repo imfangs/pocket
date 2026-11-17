@@ -8,6 +8,7 @@ import { machineApiPath } from "./machineScope";
 import { ImagePreviewGroup, useImagePreview, useImagePreviewRegistration } from "./ImagePreviewProvider";
 import { readableRequestError } from "./requestError";
 import { useImageReadProof, useImageReadUrl } from "./imageReadCacheReact";
+import { useLocalDraftImage } from "./useLocalDraftImage";
 
 function Preview({ attachment, image }: { attachment?: PublicAttachment; image: boolean }) {
   useLocale();
@@ -21,6 +22,15 @@ function Preview({ attachment, image }: { attachment?: PublicAttachment; image: 
   return <span ref={cached.ref} className={image && cached.url ? "attachment-preview" : "attachment-placeholder"} aria-hidden="true">
     {image && cached.url ? <img className="attachment-preview" src={cached.url} data-registered-source={url} alt="" loading="lazy" decoding="async" referrerPolicy="no-referrer" />
       : image ? <AppIcon icon={ImageIcon} kind="auxiliary" /> : <AppIcon icon={FileText} kind="auxiliary" />}
+  </span>;
+}
+
+function DraftPreview({ item }: { item: DraftAttachment }) {
+  const local = useLocalDraftImage(item.kind === "image" && !item.attachment ? item.file : undefined);
+  if (item.attachment) return <Preview attachment={item.attachment} image={item.attachment.kind === "image"} />;
+  return <span className={local.url ? "attachment-preview" : "attachment-placeholder"} aria-hidden="true">
+    {local.url ? <img className="attachment-preview" src={local.url} data-draft-local-preview="" alt="" decoding="async" onError={local.reject} />
+      : item.kind === "image" ? <AppIcon icon={ImageIcon} kind="auxiliary" /> : <AppIcon icon={FileText} kind="auxiliary" />}
   </span>;
 }
 
@@ -61,7 +71,7 @@ export function DraftAttachmentList({ threadId, items, controller, disabled, loc
   return <section className="draft-attachments" aria-label={t("待发送附件")}>
     {items.map(item => <div className="attachment-card attachment-draft" key={item.id} data-attachment-id={item.id} data-upload-status={item.status}
       aria-busy={item.status === "uploading" || item.status === "removing" || item.checking || undefined}>
-      <Preview attachment={item.attachment} image={item.attachment?.kind === "image" || item.kind === "image"} />
+      <DraftPreview key={`${threadId}:${item.id}`} item={item} />
       <span className="attachment-details"><span className="attachment-name" title={item.name}>{item.name}</span>
         <small role="status">{item.checking ? t("正在核对…") : t(labels[item.status])} · {attachmentSize(item.size)}</small>
         {item.error && <small className="attachment-error" role="alert">{t(readableRequestError(item.error, "附件处理未完成，请重试。"))}</small>}

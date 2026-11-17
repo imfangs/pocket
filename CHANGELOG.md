@@ -2,6 +2,12 @@
 
 Changes to the deployable source are recorded here. Personal deployment receipts and product research history are not release notes.
 
+## Unreleased — frontend reading, 2026-11-17
+
+- Show selected image drafts immediately from the local File, retaining upload status and releasing temporary previews when their view ends or a confirmed attachment takes over.
+- Add on-demand code syntax highlighting with original-text copy, selection and horizontal-scroll protection; unsupported languages, failed loads and large blocks remain readable as plain text.
+- Keep cancelled uploads' pending cleanup and recovery controls through repeated cancellation receipts, until the attachment owner explicitly completes those operations.
+
 ## Unreleased — source preparation, 2026-11-12
 
 - Keep machine configuration and private maintenance records outside Git while preserving existing local paths and configuration bytes; use disabled analytics defaults in clean checkouts.
