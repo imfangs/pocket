@@ -4,6 +4,7 @@ Changes to the deployable source are recorded here. Personal deployment receipts
 
 ## Unreleased — frontend reading, 2026-11-17
 
+- Restore diagram previews after touching a loading Mermaid source fallback; keep explicit source mode, text selections and keyboard reading distinct, with a direct return-to-diagram control.
 - Show selected image drafts immediately from the local File, retaining upload status and releasing temporary previews when their view ends or a confirmed attachment takes over.
 - Add on-demand code syntax highlighting with original-text copy, selection and horizontal-scroll protection; unsupported languages, failed loads and large blocks remain readable as plain text.
 - Keep cancelled uploads' pending cleanup and recovery controls through repeated cancellation receipts, until the attachment owner explicitly completes those operations.

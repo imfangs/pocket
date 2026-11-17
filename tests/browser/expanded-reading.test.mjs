@@ -241,7 +241,7 @@ for (const engine of engines) for (const locale of ['zh-CN', 'en-US']) {
     await page.waitForFunction(() => document.querySelector('.mermaid-block')?.dataset.diagramState === 'ready');
     evidence.state = await block.getAttribute('data-diagram-state');
     const toggle = block.locator('.diagram-source-toggle'); await toggle.click();
-    assert.equal(await block.locator('pre').textContent(), diagram); await toggle.click();
+    assert.equal(await block.locator('pre').textContent(), diagram); await block.locator('.diagram-graph-toggle').click();
     const opener = block.locator('.diagram-preview'); await opener.click();
     const viewer = page.locator('dialog[data-diagram-viewer]'); await viewer.waitFor();
     await page.waitForFunction(() => { const e = document.querySelector('dialog[data-diagram-viewer] img'); return e?.complete && e.naturalWidth > 0; });
