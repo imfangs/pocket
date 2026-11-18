@@ -16,16 +16,21 @@ import AnimatedDetails from "./AnimatedDetails";
 import { applyCreationClipboard, beginCreationClipboard, createCreationClipboardReader, creationQueryPayload, editCreationQuery, type CreationClipboard, type CreationQueryDraft } from "./creationQuery";
 import { createCreationOptionsReader, type CreationOptions } from "./creationOptions";
 import { readAutoDirectPreference } from "./sendingPreference";
+import { AttachmentPicker } from "./AttachmentList";
+import CreationAttachmentList from "./CreationAttachmentList";
+import { createLocalAttachmentDrafts, MAX_ATTACHMENTS, type DraftAttachment } from "./attachments";
 
-export type NewConversationInput = { locationId: string; name?: string; initialQuery?: string; autoDirect?: boolean };
+export type NewConversationInput = { locationId: string; name?: string; initialQuery?: string; autoDirect?: boolean;
+  initialAttachmentUploads?: Pick<DraftAttachment, "id" | "name" | "size" | "mime">[] };
 
-export default function NewConversationDialog({ preferredCwd, initialQuery, initialName, initialSelection, clipboardRead, operation, operationError, onCreate, onCheck, onCancelOperation, onClose, closeRequested = false }: {
+export default function NewConversationDialog({ preferredCwd, initialQuery, initialName, initialSelection, initialAttachments, clipboardRead, operation, operationError, onCreate, onCheck, onCancelOperation, onClose, closeRequested = false }: {
   preferredCwd?: string; operation?: TaskOperation; operationError?: string;
   initialQuery?: string;
   initialName?: string;
   initialSelection?: CreationPreference;
+  initialAttachments?: readonly DraftAttachment[];
   clipboardRead?: Promise<CreationClipboard>;
-  onCreate: (input: NewConversationInput, location?: CreateLocation) => Promise<unknown>;
+  onCreate: (input: NewConversationInput, location?: CreateLocation, attachments?: readonly DraftAttachment[]) => Promise<unknown>;
   onCheck: () => void; onCancelOperation: () => void; onClose: () => void;
   closeRequested?: boolean;
 }) {
@@ -45,6 +50,11 @@ export default function NewConversationDialog({ preferredCwd, initialQuery, init
   const queryTooLong = query.length > 16000;
   const queryBox = useRef<HTMLDivElement>(null);
   const [available, setAvailable] = useState(false);
+  const [supportsAttachments, setSupportsAttachments] = useState(false);
+  const [attachments, setAttachments] = useState<readonly DraftAttachment[]>(() => initialAttachments ?? []);
+  const attachmentSelection = useRef(attachments);
+  attachmentSelection.current = attachments;
+  const [attachmentError, setAttachmentError] = useState("");
   const [name, setName] = useState(initialName ?? ""), [loading, setLoading] = useState(true), [error, setError] = useState("");
   const [optionsError, setOptionsError] = useState("");
   const optionsReader = useRef<ReturnType<typeof createCreationOptionsReader> | null>(null);
@@ -70,7 +80,16 @@ export default function NewConversationDialog({ preferredCwd, initialQuery, init
     ? choice.label.replace(/^不归入项目(?=（| ·|$)/, tr("不归入项目"))
     : !choice.location.projectName?.trim() && !choice.location.label.trim() ? choice.label.replace(/^未命名项目(?=（| ·|$)/, tr("未命名项目")) : choice.label;
   const locked = busy || activeOperation(operation) || operation?.status === "succeeded";
-  const dirty = !activeOperation(operation) && operation?.status !== "succeeded" && (!!name || selectionTouched || !!query);
+  const dirty = !activeOperation(operation) && operation?.status !== "succeeded" && (!!name || selectionTouched || !!query || !!attachments.length);
+  const addFiles = (files: File[]) => {
+    if (locked || !supportsAttachments) return;
+    try {
+      if (attachmentSelection.current.length + files.length > MAX_ATTACHMENTS) throw new Error(tr("每条消息最多{{count}}个附件，请移除多余附件。", { count: MAX_ATTACHMENTS }));
+      const additions = createLocalAttachmentDrafts(files);
+      const next = [...attachmentSelection.current, ...additions];
+      attachmentSelection.current = next; setAttachments(next); setAttachmentError("");
+    } catch (failure) { setAttachmentError((failure as Error).message); }
+  };
   useEffect(() => {
     const reader = createCreationClipboardReader({
       onPending: setClipboardPending,
@@ -91,6 +110,7 @@ export default function NewConversationDialog({ preferredCwd, initialQuery, init
       request: signal => api<CreationOptions>("/api/tasks/create-options", "GET", undefined, { signal }),
       onData(result) {
         setAvailable(result.available && result.locations.length > 0);
+        setSupportsAttachments(result.supportsInitialAttachments === true);
         // Failed reads retain the current choice for a later successful retry.
         if (!result.available || !result.locations.length) return;
         setLocations(result.locations);
@@ -185,8 +205,10 @@ export default function NewConversationDialog({ preferredCwd, initialQuery, init
       try {
         saveCreationPreference({ cwd: selectedLocation.cwd, locationId: selectedLocation.id });
         const message = creationQueryPayload(query);
+        if (attachments.length && !supportsAttachments) throw new Error(tr("附件暂不可用，请稍后重试。"));
+        const files = attachments.length ? { initialAttachmentUploads: attachments.map(({ id, name, size, mime }) => ({ id, name, size, mime })) } : {};
         await onCreate({ locationId: selectedLocation.id, ...(name.trim() ? { name: name.trim() } : {}), ...message,
-          ...(message.initialQuery ? { autoDirect: readAutoDirectPreference() } : {}) }, selectedLocation);
+          ...files, ...(message.initialQuery || attachments.length ? { autoDirect: readAutoDirectPreference() } : {}) }, selectedLocation, attachments);
       }
       catch (failure) { setError((failure as Error).message); }
       finally { submitting.current = false; setBusy(false); }
@@ -196,6 +218,10 @@ export default function NewConversationDialog({ preferredCwd, initialQuery, init
           <label className="sr-only" htmlFor="quick-create-query">{tr("首条消息")}</label>
           <AutoTextarea id="quick-create-query" data-autofocus value={query} disabled={locked} maxLength={16000}
             aria-invalid={queryTooLong || undefined} placeholder={clipboardPending ? tr("正在读取剪贴板…") : tr("写下想讨论或完成的事，也可以粘贴内容")}
+            onPaste={event => {
+              const files = [...event.clipboardData.files];
+              if (files.length && supportsAttachments && !locked) { event.preventDefault(); addFiles(files); }
+            }}
             onChange={event => { const text = event.target.value; clipboardReader.current?.cancel(); setQueryDraft(draft => editCreationQuery(draft, text)); }} />
           {query.length > 0 && <IconButton type="button" size="2" className="icon-button quick-create-clear" title={tr("清空输入")} aria-label={tr("清空输入")} disabled={locked} onClick={() => {
             clipboardReader.current?.cancel();
@@ -214,6 +240,14 @@ export default function NewConversationDialog({ preferredCwd, initialQuery, init
                 ? { ...result, hint: "剪贴板中没有文字。" } : result), claimed.revision);
             }}><AppIcon icon={ClipboardPaste} kind="action" aria-hidden="true" /></IconButton>}
         </div>
+        {supportsAttachments && <div className="new-conversation-attachment-actions">
+          <AttachmentPicker disabled={locked || attachments.length >= MAX_ATTACHMENTS} onFiles={addFiles} preserveFocus />
+        </div>}
+        <CreationAttachmentList items={attachments} disabled={locked} onRemove={id => {
+          const next = attachmentSelection.current.filter(item => item.id !== id);
+          attachmentSelection.current = next; setAttachments(next); setAttachmentError("");
+        }} />
+        {attachmentError && <p className="inline-error" role="alert">{tr(attachmentError)}</p>}
         {queryDraft.hint && <p className="field-help">{tr(queryDraft.hint)}</p>}
         {queryTooLong && <p className="inline-error" role="alert">{tr("首条消息超过16000字，请缩短后再创建并发送。")}</p>}
       </div>
@@ -234,7 +268,7 @@ export default function NewConversationDialog({ preferredCwd, initialQuery, init
       <footer>
         {optionsError && <Button type="button" className="secondary" variant="soft" color="gray" disabled={loading || locked} onClick={() => { setError(""); void optionsReader.current?.read(); }}>{loading ? tr("正在读取…") : tr("重新读取目录")}</Button>}
         {activeOperation(operation) && <Button type="button" className="secondary" variant="soft" color="gray" disabled={busy} onClick={onClose}>{tr("返回列表")}</Button>}
-        <Button type="submit" className="primary" disabled={loading || !available || locked || queryTooLong}>{busy || operation?.status === "pending" ? tr("正在创建…") : loading ? tr("正在准备…") : query.trim() ? tr("创建并发送") : tr("创建会话")}</Button>
+        <Button type="submit" className="primary" disabled={loading || !available || locked || queryTooLong || !!attachments.length && !supportsAttachments}>{busy || operation?.status === "pending" ? tr("正在创建…") : loading ? tr("正在准备…") : query.trim() || attachments.length ? tr("创建并发送") : tr("创建会话")}</Button>
       </footer>
     </form>
   </Modal>;

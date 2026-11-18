@@ -235,6 +235,8 @@ dialog footer button { min-height:var(--control-height); }
 .new-conversation-field > .field-label, .new-conversation-field > .field-help, .new-conversation-field > .inline-error { margin:0; }
 .new-conversation-field .new-directory-heading { margin-bottom:0; }
 .new-conversation-form > footer { margin:0; flex-wrap:wrap; }
+.new-conversation-attachment-actions { display:flex; align-items:center; min-height:44px; margin-top:4px; }
+.new-conversation-dialog .creation-attachments { margin-top:4px; }
 .new-conversation-form > footer > button { flex:1 1 140px; min-width:0; max-width:100%; width:auto; white-space:normal; }
 .new-directory-heading { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:8px; }
 .new-directory-heading .field-label { margin:0; }

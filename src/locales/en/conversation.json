@@ -1,4 +1,9 @@
 {
+  "附件上传清单无效": "This attachment selection is invalid.",
+  "新会话还有未完成的附件，请处理后再更新。": "This new chat still has pending attachments. Finish them before updating.",
+  "附件暂不可用，请稍后重试。": "Attachments are temporarily unavailable. Try again shortly.",
+  "会话已创建，附件上传未完成。": "Chat created. Attachment upload is incomplete.",
+  "会话已创建，附件正在上传。": "Chat created. Uploading attachments.",
   "运行失败": "Failed",
   "本轮运行失败": "This run failed",
   "服务繁忙，本轮未能完成。": "The service is busy. This run could not finish.",

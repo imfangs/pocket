@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AppError } from './store.mjs';
 import { runBridge } from './bridge-process.mjs';
+import { validateAttachmentUploadManifest } from './attachment-upload-validation.mjs';
+import { MAX_ATTACHMENT_BYTES } from '../shared/attachment-limits.mjs';
 
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -108,7 +110,7 @@ export class LifecycleService {
     this.blocked=next;this.blockedOwners=owners;
     if(changed)this.onBlockedChange?.();
   }
-  options() { return {available:true,locations:this.locations()}; }
+  options() { return {available:true,supportsInitialAttachments:true,locations:this.locations()}; }
   row(id) {
     if(!uuid.test(id))throw new AppError('操作编号无效',400);
     const row=this.store.db.prepare('SELECT * FROM lifecycle_operations WHERE id=?').get(id);
@@ -137,7 +139,12 @@ export class LifecycleService {
     const requestId=initialMessageId(row.id);
     const saved=this.store.db.prepare('SELECT thread_id,status,code FROM dispatches WHERE id=?').get(requestId);
     if(saved&&saved.thread_id!==row.thread_id)return {requestId,status:'unknown',code:'initial_message_conflict'};
-    if(saved)return {requestId,status:saved.status,...(safeCode(saved.code)?{code:saved.code}:{})};
+    if(saved){
+      const progress=this.desktop.uploadReservations?.progress(row.thread_id,requestId);
+      const queued=progress&&this.store.db.prepare('SELECT revision FROM outgoing_messages WHERE id=? AND thread_id=?').get(requestId,row.thread_id);
+      return {requestId,status:saved.status,...(safeCode(saved.code)?{code:saved.code}:{}),
+        ...(progress||{}),...(queued?{queueRevision:queued.revision}:{})};
+    }
     return {requestId,status:planOf(row).initialMessagePersisted?'unknown':'not_queued',
       ...(planOf(row).initialMessagePersisted?{code:'initial_message_receipt_missing'}:{})};
   }
@@ -172,18 +179,23 @@ export class LifecycleService {
     this.running.set(id,promise);return promise;
   }
   startCreate(input) {
-    if(!input||Object.keys(input).some(k=>!['requestId','locationId','name','initialQuery','autoDirect'].includes(k))||typeof input.locationId!=='string'||
-      (input.autoDirect!==undefined&&(typeof input.autoDirect!=='boolean'||input.initialQuery===undefined))||
+    if(!input||Object.keys(input).some(k=>!['requestId','locationId','name','initialQuery','initialAttachmentUploads','autoDirect'].includes(k))||typeof input.locationId!=='string'||
+      (input.autoDirect!==undefined&&(typeof input.autoDirect!=='boolean'||input.initialQuery===undefined&&input.initialAttachmentUploads===undefined))||
       (input.name!==undefined&&(typeof input.name!=='string'||!input.name.trim()||input.name.length>220||input.name.includes('\0'))))
       throw new AppError('请选择工作目录；名称最多220字',400);
-    if(input.initialQuery!==undefined&&(typeof input.initialQuery!=='string'||!input.initialQuery.trim()||input.initialQuery.length>16000))
+    // Admit metadata only before reserving a creator. File bytes and dispatch
+    // authority still belong to the verified thread's ordinary upload pipeline.
+    const uploads=input.initialAttachmentUploads===undefined?undefined:
+      validateAttachmentUploadManifest(input.initialAttachmentUploads,this.desktop.attachments?.maxBytes??MAX_ATTACHMENT_BYTES);
+    if(input.initialQuery!==undefined&&(typeof input.initialQuery!=='string'||!input.initialQuery.trim()&&!uploads||input.initialQuery.length>16000))
       throw new AppError('首条消息需为1–16000字',400);
     // Use the original validated payload for an idempotent retry even if locations subsequently change.
     const existing=typeof input.requestId==='string'?this.store.db.prepare('SELECT * FROM lifecycle_operations WHERE id=?').get(input.requestId):null;
     const selected=this.locations().find(location=>location.id===input.locationId);
     if(!selected&&!existing)throw new AppError('工作目录已变化，请刷新后重新选择',409);
     const payload={locationId:input.locationId,...(input.name===undefined?{}:{name:input.name.trim()}),
-      ...(input.initialQuery===undefined?{}:{initialQuery:input.initialQuery.trim()}),
+      ...(input.initialQuery===undefined&&!uploads?{}:{initialQuery:input.initialQuery?.trim()??''}),
+      ...(uploads?{initialAttachmentUploads:uploads}:{}),
       ...(input.autoDirect===undefined?{}:{autoDirect:input.autoDirect})};
     const oldPayload=existing?JSON.parse(existing.payload):null;
     const full={...payload,cwd:selected?.cwd??oldPayload?.cwd,...((selected?.projectId??oldPayload?.projectId)?{projectId:selected?.projectId??oldPayload?.projectId}:{})};
@@ -217,6 +229,7 @@ export class LifecycleService {
       attempted=true;
       try {
         await this.desktop.send(row.thread_id,{requestId:message.requestId,text:payload.initialQuery,enqueue:true,
+          ...(payload.initialAttachmentUploads?{attachmentUploads:payload.initialAttachmentUploads}:{}),
           ...(payload.autoDirect===undefined?{}:{autoDirect:payload.autoDirect})});
       } catch { /* Read the durable queue before deciding whether handoff failed. */ }
       if(this.stopped)return;

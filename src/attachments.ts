@@ -9,6 +9,22 @@ export { MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES } from "../shared/attachment-limi
 
 const empty: readonly DraftAttachment[] = Object.freeze([]);
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+const localFileDetails = (file: File) => {
+  const name = file?.name || "附件", mime = file?.type || "application/octet-stream";
+  if (file?.size > MAX_ATTACHMENT_BYTES) throw new Error("单个附件不能超过20 MB。");
+  if (typeof File === "undefined" || !(file instanceof File) || !Number.isSafeInteger(file.size) || file.size < 1 ||
+      file.size > MAX_ATTACHMENT_BYTES || !name.trim() || name.length > 180 ||
+      /[\\/\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(name) || [".", ".."].includes(name) ||
+      mime.length > 128 || /[\x00-\x20\x7f-\x9f\u2028\u2029]/.test(mime))
+    throw new Error("附件上传清单无效");
+  return { name, size: file.size, mime, kind: mime.startsWith("image/") || /\.(heic|heif)$/i.test(name) ? "image" as const : "file" as const };
+};
+// A new conversation has no upload scope yet. These descriptors own only the
+// selected browser Files; no hash job or PUT starts until a real thread exists.
+export function createLocalAttachmentDrafts(files: readonly File[]): readonly DraftAttachment[] {
+  if (files.length > MAX_ATTACHMENTS) throw new Error(`每条消息最多添加${MAX_ATTACHMENTS}个附件。`);
+  return files.map(file => Object.freeze({ id: crypto.randomUUID(), file, ...localFileDetails(file), status: "queued" as const }));
+}
 export const attachmentPath = (threadId: string, id: string) => `/api/tasks/${threadId}/attachments/${id}`;
 export const hasDraftAttachments = (draft?: { attachments?: readonly unknown[] }) => !!draft?.attachments?.length;
 export const canRemoveLocalAttachment = (item: DraftAttachment) => !item.attachment &&
@@ -199,6 +215,45 @@ export function createAttachmentDraftController(drafts: Map<string, QueryDraft>,
       const identity = key(threadId, requestId), subscribers = submissionListeners.get(identity) ?? new Set();
       subscribers.add(listener); submissionListeners.set(identity, subscribers);
       return () => { subscribers.delete(listener); if (!subscribers.size) submissionListeners.delete(identity); };
+    },
+    adoptSubmission(threadId: string, requestId: string, staged: readonly DraftAttachment[], confirmed: readonly PublicAttachment[] = []) {
+      requireOwner();
+      if (!uuid.test(threadId) || !uuid.test(requestId) || !staged.length || staged.length > MAX_ATTACHMENTS ||
+          new Set(staged.map(item => item.id)).size !== staged.length)
+        throw new Error("附件提交身份不匹配，请重新确认原草稿。");
+      for (const item of staged) {
+        const details = item.file && localFileDetails(item.file);
+        if (!details || !uuid.test(item.id) || item.status !== "queued" || item.attachment || item.checking || item.deletePending ||
+            item.name !== details.name || item.size !== details.size || item.mime !== details.mime || item.kind !== details.kind ||
+            item.sourceSha256 !== undefined && !/^[a-f0-9]{64}$/.test(item.sourceSha256))
+          throw new Error("附件提交身份不匹配，请重新确认原草稿。");
+      }
+      const identity = key(threadId, requestId), previous = bundles.get(identity);
+      if (previous) {
+        if (previous.cancelled || previous.items.length !== staged.length || previous.items.some((item, index) =>
+          item.id !== staged[index].id || item.file !== staged[index].file || item.name !== staged[index].name ||
+          item.size !== staged[index].size || item.mime !== staged[index].mime))
+          throw new Error("附件提交身份不匹配，请重新确认原草稿。");
+        return previous.items;
+      }
+      const occupied = [...drafts.values()].flatMap(draft => draft.attachments ?? [])
+        .concat([...bundles.values()].flatMap(bundle => bundle.items));
+      if (staged.some(item => occupied.some(known => known.id === item.id) || [...active.keys()].some(id => id.endsWith(`/${item.id}`)) ||
+          [...claimed].some(id => id.endsWith(`/${item.id}`)) || [...removing].some(id => id.endsWith(`/${item.id}`))))
+        throw new Error("附件提交身份不匹配，请重新确认原草稿。");
+      const uploaded = new Map<string, PublicAttachment>();
+      for (const value of confirmed) {
+        const original = staged.find(item => item.id === value.id);
+        if (!original || value.name !== original.name || uploaded.has(value.id))
+          throw new Error("附件回执不匹配，请核对上传状态。");
+        uploaded.set(value.id, validateAttachment(value, threadId, value.id, original));
+      }
+      const items = Object.freeze(staged.map(item => Object.freeze({ ...item,
+        ...(uploaded.has(item.id) ? { attachment: uploaded.get(item.id)!, status: "uploaded" as const } : {}) })));
+      bundles.set(identity, { threadId, requestId, items, held: true, cancelled: false });
+      for (const item of items) { owners.set(key(threadId, item.id), identity); claimed.add(key(threadId, item.id)); cancelQueued(threadId, item.id); }
+      notifySubmission(threadId, requestId);
+      return items;
     },
     takeSubmission(threadId: string, requestId: string, expectedItems: readonly DraftAttachment[]) {
       requireOwner();

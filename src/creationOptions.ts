@@ -1,6 +1,6 @@
 import type { CreateLocation } from "./taskOperations";
 
-export type CreationOptions = { available: boolean; locations: CreateLocation[] };
+export type CreationOptions = { available: boolean; locations: CreateLocation[]; supportsInitialAttachments?: boolean };
 type ReaderOptions = {
   request: (signal: AbortSignal) => Promise<CreationOptions>;
   onData: (value: CreationOptions) => void;

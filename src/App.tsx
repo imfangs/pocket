@@ -48,6 +48,8 @@ import NewConversationDialog, { type NewConversationInput } from "./NewConversat
 import { startUsageAnalytics } from "./usageAnalytics";
 import { createSubmittedQueryStore, seedSubmittedQuery, visibleSubmittedQueries } from "./submittedQueries";
 import { attachmentSubmissionManager } from "./attachmentSubmissionManager";
+import { createCreationAttachmentHandoff } from "./creationAttachmentHandoff";
+import type { DraftAttachment } from "./attachmentTypes";
 import { authorizeImageReadCache } from "./imageReadCache";
 import { prepareCreationDialog, type CreationClipboard } from "./creationQuery";
 import type { CreateLocation, TaskOperation } from "./taskOperations";
@@ -120,6 +122,9 @@ export default function App({
   const [creationArrival] = useState(() => createCreationArrival({ confirmedAt: readCreationConfirmations(),
     dismiss: requestId => creationDismiss.current(requestId) }));
   const creationArrivalRevision = useSyncExternalStore(creationArrival.subscribe, creationArrival.getSnapshot, creationArrival.getSnapshot);
+  const [creationAttachmentHandoff] = useState(() => createCreationAttachmentHandoff({ draft: creationArrival.getDraft,
+    releaseFiles: creationArrival.releaseAttachmentFiles, manager: uploadSubmissions }));
+  useSyncExternalStore(creationAttachmentHandoff.subscribe, creationAttachmentHandoff.getSnapshot, creationAttachmentHandoff.getSnapshot);
   const [hiddenCreationNotices, setHiddenCreationNotices] = useState(() => new Set<string>());
   useReloadGuard(() => submissions.reloadBlocker());
   const [narrow, setNarrow] = useState(() => matchMedia("(max-width:760px)").matches);
@@ -146,7 +151,7 @@ export default function App({
     [mobile, setMobile] = useState(false),
     [settings, setSettings] = useState(false),
     [newConversationOpen, setNewConversationOpen] = useState(false),
-    [newConversationDraft, setNewConversationDraft] = useState<{ text: string; name?: string; selection?: CreationPreference; clipboardRead?: Promise<CreationClipboard> } | null>(null),
+    [newConversationDraft, setNewConversationDraft] = useState<{ text: string; name?: string; selection?: CreationPreference; attachments?: readonly DraftAttachment[]; clipboardRead?: Promise<CreationClipboard> } | null>(null),
     [createRequestId, setCreateRequestId] = useState<string | null>(null);
   const readRevision = useSyncExternalStore(pocketReadState.subscribe, pocketReadState.getSnapshot, pocketReadState.getSnapshot);
   const pocketReadScope = catalog.sourceInfo?.pocketRead?.scope;
@@ -364,10 +369,11 @@ export default function App({
     });
     refreshAfterActivity();
   });
-  useReloadGuard(() => taskOperations.creations.some(operation => operation.status === "rejected" && !operation.creationStatus
+  useReloadGuard(() => creationArrival.hasAttachmentFiles() ? "新会话还有未完成的附件，请处理后再更新。" : taskOperations.creations.some(operation => operation.status === "rejected" && !operation.creationStatus
     && (creationArrival.getDraft(operation.requestId)?.input.initialQuery || creationArrival.getDraft(operation.requestId)?.input.name))
     ? "新会话未创建，原输入已保留；请先重试或放弃本次新建。" : null);
   useEffect(() => { taskOperations.operations.forEach(operation => seedCreationMessage(operation)); }, [taskOperations.operations, submissions, selected]);
+  useEffect(() => { taskOperations.operations.forEach(operation => { void creationAttachmentHandoff.observe(operation); }); }, [taskOperations.operations, creationArrivalRevision, creationAttachmentHandoff]);
   const recentCreationConfirmation = creationArrival.recent;
   creationDismiss.current = taskOperations.dismiss;
   useEffect(() => {
@@ -394,21 +400,21 @@ export default function App({
     const { operation: existing, clipboardRead } = prepared;
     const saved = existing ? creationArrival.getDraft(existing.requestId) : undefined;
     const existingQuery = existing ? saved?.input.initialQuery ?? (existing.threadId && submissions.getThread(existing.threadId).find(entry => entry.requestId === existing.initialMessage?.requestId)?.text) : "";
-    setNewConversationDraft({ text: existingQuery || "", clipboardRead, name: saved?.input.name,
+    setNewConversationDraft({ text: existingQuery || "", clipboardRead, name: saved?.input.name, attachments: saved?.attachments,
       selection: saved?.location ? { cwd: saved.location.cwd, locationId: saved.location.id } : undefined });
     createRequest.current = existing?.requestId ?? null;
     setCreateRequestId(createRequest.current);
     setNewConversationClosing(false);
     newDialogOpen.current = true; setNewConversationOpen(true);
   };
-  const startCreation = async (input: NewConversationInput, location?: CreateLocation) => {
+  const startCreation = async (input: NewConversationInput, location?: CreateLocation, attachments?: readonly DraftAttachment[]) => {
     if (createRequest.current && activeOperation(taskOperations.operations.find(operation => operation.requestId === createRequest.current))) return;
     if (taskOperations.operations.some(operation => operation.operation === "create" && activeOperation(operation)))
       throw new Error("已有新建结果待确认，请先在列表中核对。");
     const previous = createRequest.current && taskOperations.get(createRequest.current);
     if (previous && previous.status === "rejected" && !previous.creationStatus) creationArrival.retire(previous.requestId);
     const requestId = crypto.randomUUID(); createRequest.current = requestId; setCreateRequestId(requestId);
-    creationArrival.remember(requestId, input, location);
+    creationArrival.remember(requestId, input, location, attachments, currentMachineId());
     const pending = taskOperations.start("create", input, undefined, requestId);
     // Leave only the dialog, not the request. App owns the receipt and keeps
     // observing it while the user browses the list or another conversation.
@@ -439,7 +445,7 @@ export default function App({
     if (operation.creationStatus === "created" || operation.status === "succeeded") { void guard(() => openCreation(operation)); return; }
     const saved = creationArrival.getDraft(operation.requestId);
     createRequest.current = operation.requestId; setCreateRequestId(operation.requestId);
-    setNewConversationDraft({ text: saved?.input.initialQuery ?? "",
+    setNewConversationDraft({ text: saved?.input.initialQuery ?? "", attachments: saved?.attachments,
       name: saved?.input.name, selection: saved?.location ? { cwd: saved.location.cwd, locationId: saved.location.id } : undefined });
     setNewConversationClosing(false); newDialogOpen.current = true; setNewConversationOpen(true);
   };
@@ -549,8 +555,9 @@ export default function App({
     if (thread?.archived || thread?.sourceExcluded || catalog.excludedThreadIds?.includes(operation.threadId || "") ||
       catalog.excludedThreadStates?.some(state => state.id === operation.threadId)) return [];
     const saved = creationArrival.getDraft(operation.requestId);
-    const preview = saved?.input.name?.trim() || saved?.input.initialQuery?.replace(/\s+/g, " ").trim().slice(0, 80);
-    return [{ operation, thread, cue: taskOperations.errors[operation.requestId] && cue.phase !== "confirmed"
+    const preview = saved?.input.name?.trim() || saved?.input.initialQuery?.replace(/\s+/g, " ").trim().slice(0, 80)
+      || saved?.input.initialAttachmentUploads?.[0]?.name;
+    return [{ operation, thread, cue: (taskOperations.errors[operation.requestId] || creationAttachmentHandoff.error(operation.requestId)) && cue.phase !== "confirmed"
       ? { ...cue, phase: "attention" as const, label: "确认暂时中断" } : cue,
       title: thread?.title || preview || operation.thread?.title || tr("新会话"),
       projectName: thread?.projectName || saved?.location?.projectName || operation.thread?.projectName,
@@ -969,9 +976,9 @@ export default function App({
       {newConversationOpen && <NewConversationDialog preferredCwd={current?.cwd || catalog.projects.find(item => item.id === project)?.paths[0]}
         closeRequested={newConversationClosing}
         initialQuery={newConversationDraft?.text} clipboardRead={newConversationDraft?.clipboardRead}
-        initialName={newConversationDraft?.name} initialSelection={newConversationDraft?.selection}
+        initialName={newConversationDraft?.name} initialSelection={newConversationDraft?.selection} initialAttachments={newConversationDraft?.attachments}
         operation={taskOperations.operations.find(operation => operation.requestId === createRequestId)}
-        operationError={createRequestId ? taskOperations.errors[createRequestId] : undefined}
+        operationError={createRequestId ? taskOperations.errors[createRequestId] || creationAttachmentHandoff.error(createRequestId) : undefined}
         onCreate={startCreation}
         onCheck={() => { if (createRequestId) void taskOperations.check(createRequestId); }}
         onCancelOperation={() => { if (createRequestId) void taskOperations.cancel(createRequestId); }}

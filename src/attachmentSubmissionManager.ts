@@ -6,6 +6,8 @@ import type { SubmissionReceipt } from "./submissionReceipt.ts";
 import { withSubmittedQueryPost, type SubmittedQueryStore, type SubmittedUploadActions } from "./submittedQueries.ts";
 
 type Intent = { threadId: string; requestId: string; text: string; files: readonly DraftAttachment[]; autoDirect: boolean; enqueue: boolean };
+export type ReservedAttachmentHandoff = { threadId: string; machine: MachineId | null; receipt: SubmissionReceipt };
+const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 type ReservationPhase = "posting" | "unknown" | "rejected" | "reserved";
 type SubmissionState = "active" | "cancelling" | "accepted" | "cancelled" | "restored" | "disposed";
 type UploadSubmission = Intent & { machine: MachineId | null; state: SubmissionState; reservation: ReservationPhase; unsubscribe?: () => void;
@@ -186,6 +188,46 @@ export function createAttachmentSubmissionManager(drafts: Map<string, QueryDraft
     if (record) { uploads.completeSubmission(threadId, requestId); finish(record, "cancelled"); }
   } catch (failure) { if (record) schedule(record); throw failure; }
   };
+  const register = (intent: Intent, files: readonly DraftAttachment[], reservation: ReservationPhase) => {
+    const record: UploadSubmission = { ...intent, files: files.map(item => ({ ...item, file: undefined })), machine: machine(), state: "active", reservation };
+    records.set(key(intent.threadId, intent.requestId), record);
+    submissions.seed({ threadId: intent.threadId, requestId: intent.requestId, text: intent.text, status: "uploading",
+      attachments: attachmentRefs(files), uploadProgress: { total: files.length, uploaded: attachmentRefs(files).length, status: "uploading" },
+      attachmentUploads: files.map(file => ({ id: file.id, name: file.name, size: file.size, mime: file.mime,
+        status: file.status === "removing" ? "unknown" : file.status })),
+    });
+    record.unsubscribe = uploads.subscribeSubmission(intent.threadId, intent.requestId, () => { publish(record); schedule(record); });
+    publish(record);
+    return record;
+  };
+  const verifyHandoff = (intent: Intent, proof: ReservedAttachmentHandoff) => {
+    const receipt = proof?.receipt, progress = receipt?.uploadProgress, descriptors = receipt?.attachmentUploads;
+    if (!uuid.test(intent.threadId) || !uuid.test(intent.requestId) || proof?.threadId !== intent.threadId ||
+        typeof proof?.machine !== "string" || proof.machine !== machine() || receipt?.requestId !== intent.requestId ||
+        !["queued", "editing", "pending", "accepted"].includes(receipt.status) ||
+        !progress || progress.total !== intent.files.length || !Number.isSafeInteger(progress.uploaded) || progress.uploaded < 0 || progress.uploaded > progress.total ||
+        !["uploading", "ready", "failed"].includes(progress.status) || !Array.isArray(descriptors) || descriptors.length !== intent.files.length ||
+        !descriptors.length || new Set(descriptors.map(item => item.id)).size !== descriptors.length)
+      throw new Error("附件回执不匹配，请核对上传状态。");
+    const confirmed: PublicAttachment[] = [];
+    descriptors.forEach((descriptor, index) => {
+      const item = intent.files[index];
+      const declared = descriptor as typeof descriptor & { sourceSha256?: string };
+      if (descriptor.id !== item.id || descriptor.name !== item.name || descriptor.size !== item.size || descriptor.mime !== item.mime ||
+          declared.sourceSha256 !== item.sourceSha256 ||
+          !["missing", "queued", "uploading", "uploaded", "failed"].includes(descriptor.status ?? "") ||
+          descriptor.status === "uploaded" && !descriptor.attachment || descriptor.attachment && descriptor.status !== "uploaded")
+        throw new Error("附件回执不匹配，请核对上传状态。");
+      if (descriptor.attachment) {
+        if (descriptor.attachment.name !== item.name) throw new Error("附件回执不匹配，请核对上传状态。");
+        confirmed.push(validateAttachment(descriptor.attachment, intent.threadId, item.id, item));
+      }
+    });
+    if (confirmed.length !== progress.uploaded || progress.status === "ready" && confirmed.length !== intent.files.length ||
+        ["pending", "accepted"].includes(receipt.status) && (progress.status !== "ready" || confirmed.length !== intent.files.length))
+      throw new Error("附件回执不匹配，请核对上传状态。");
+    return { receipt, confirmed };
+  };
   const manager = {
     uploads,
     hasSubmission(threadId: string, requestId: string) { return records.has(key(threadId, requestId)); },
@@ -231,15 +273,7 @@ export function createAttachmentSubmissionManager(drafts: Map<string, QueryDraft
       const identity = key(intent.threadId, intent.requestId);
       if (records.has(identity)) throw new Error("这条消息已提交，请核对原记录。");
       const files = uploads.takeSubmission(intent.threadId, intent.requestId, intent.files);
-      const record: UploadSubmission = { ...intent, files: files.map(item => ({ ...item, file: undefined })), machine: machine(), state: "active", reservation: "posting" };
-      records.set(identity, record);
-      submissions.seed({ threadId: intent.threadId, requestId: intent.requestId, text: intent.text, status: "uploading",
-        attachments: attachmentRefs(files), uploadProgress: { total: files.length, uploaded: attachmentRefs(files).length, status: "uploading" },
-        attachmentUploads: files.map(file => ({ id: file.id, name: file.name, size: file.size, mime: file.mime,
-          status: file.status === "removing" ? "unknown" : file.status })),
-      });
-      record.unsubscribe = uploads.subscribeSubmission(intent.threadId, intent.requestId, () => { publish(record); schedule(record); });
-      publish(record);
+      const record = register(intent, files, "posting");
       try {
         const receipt = await withSubmittedQueryPost(submissions, intent.threadId, intent.requestId, () => request.reserve({ ...intent, files }, lifetime.signal));
         if (receipt.requestId !== intent.requestId) throw new Error("回执与当前消息不匹配，请重新核对。");
@@ -255,6 +289,28 @@ export function createAttachmentSubmissionManager(drafts: Map<string, QueryDraft
         }
         throw failure;
       }
+    },
+    adoptReserved(intent: Intent, proof: ReservedAttachmentHandoff) {
+      requireOwner();
+      const { receipt, confirmed } = verifyHandoff(intent, proof);
+      const known = submissions.getThread(intent.threadId).find(item => item.requestId === intent.requestId);
+      if (known && ["accepted", "cancelled"].includes(known.status))
+        return { requestId: intent.requestId, status: known.status, ...(known.code ? { code: known.code } : {}) } as SubmissionReceipt;
+      const previous = records.get(key(intent.threadId, intent.requestId));
+      if (previous) {
+        if (previous.machine !== proof.machine || previous.text !== intent.text || previous.autoDirect !== intent.autoDirect || previous.enqueue !== intent.enqueue ||
+            previous.files.length !== intent.files.length || previous.files.some((item, index) => item.id !== intent.files[index].id ||
+              item.name !== intent.files[index].name || item.size !== intent.files[index].size || item.mime !== intent.files[index].mime))
+          throw new Error("附件提交身份不匹配，请重新确认原草稿。");
+        apply(previous, receipt); return receipt;
+      }
+      // Lifecycle already reserved the exact initial-message manifest. Import
+      // browser bytes directly into its held owner, never POST it a second time
+      // or touch an independent newer composer draft.
+      const files = uploads.adoptSubmission(intent.threadId, intent.requestId, intent.files, confirmed);
+      const record = register(intent, files, "reserved");
+      apply(record, receipt);
+      return receipt;
     },
     actions(threadId: string): SubmittedUploadActions {
       const find = (requestId: string) => records.get(key(threadId, requestId));

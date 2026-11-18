@@ -1,6 +1,7 @@
 import type { Thread } from "./types";
 import { machineStorageKey } from "./machineScope.ts";
 import type { ThreadConnection } from "./threadConnection";
+import type { SubmissionReceipt } from "./submissionReceipt";
 
 export type TaskOperation = {
   requestId: string;
@@ -15,7 +16,8 @@ export type TaskOperation = {
   createdAt?: number;
   updatedAt?: number;
   creationStatus?: "created";
-  initialMessage?: { requestId: string; status: "not_queued" | "queued" | "pending" | "accepted" | "unknown" | "rejected" | "editing" | "cancelled"; code?: string };
+  initialMessage?: { requestId: string; status: "not_queued" | "queued" | "pending" | "accepted" | "unknown" | "rejected" | "editing" | "cancelled"; code?: string }
+    & Pick<SubmissionReceipt, "attachmentUploads" | "uploadProgress" | "queueRevision">;
 };
 export type CreateLocation = { id: string; label: string; cwd: string; projectId?: string | null; projectName?: string | null };
 type OperationFailure = { status?: number; code?: string; message?: string; name?: string };
@@ -80,6 +82,8 @@ export function operationText(operation: TaskOperation) {
   if (operation.operation === "create" && operation.creationStatus === "created" && operation.initialMessage && operation.status !== "cancelled") {
     const status = operation.initialMessage.status;
     if (status === "accepted") return "会话已创建，首条消息已发送。";
+    if (operation.initialMessage.uploadProgress?.status === "failed") return "会话已创建，附件上传未完成。";
+    if (operation.initialMessage.uploadProgress && operation.initialMessage.uploadProgress.status !== "ready") return "会话已创建，附件正在上传。";
     if (status === "queued") return "会话已创建，首条消息待发送。";
     if (status === "pending") return "会话已创建，首条消息正在提交。";
     if (status === "editing") return "会话已创建，首条消息正在编辑。";

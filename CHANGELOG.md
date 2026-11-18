@@ -2,6 +2,11 @@
 
 Changes to the deployable source are recorded here. Personal deployment receipts and product research history are not release notes.
 
+## Unreleased — new-chat attachments, 2026-11-18
+
+- Start a new chat with images or files, including an attachment-only first message, while retaining the chosen directory and automatic title behavior.
+- Preview selected images locally; create in the background and upload under the verified new conversation, retaining the original request identities and recovery controls.
+
 ## Unreleased — frontend reading, 2026-11-17
 
 - Restore diagram previews after touching a loading Mermaid source fallback; keep explicit source mode, text selections and keyboard reading distinct, with a direct return-to-diagram control.

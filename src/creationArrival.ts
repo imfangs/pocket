@@ -2,9 +2,12 @@ import type { NewConversationInput } from "./NewConversationDialog";
 import type { CreateLocation, TaskOperation } from "./taskOperations";
 import { creationCue } from "./creationList.ts";
 import { saveCreationConfirmations } from "./creationConfirmations.ts";
+import type { DraftAttachment } from "./attachmentTypes";
+import type { MachineId } from "./machineScope";
 
 export const creationConfirmationWindowMs = 300000;
-export type CreationArrivalDraft = { input: NewConversationInput; location?: CreateLocation; startedAt: number };
+export type CreationArrivalDraft = { input: NewConversationInput; location?: CreateLocation; startedAt: number;
+  attachments?: readonly DraftAttachment[]; machine?: MachineId | null };
 
 // Own the temporary full input and green-cue lifetime together. The operation
 // store retains request/receipt identity independently; retiring this view is
@@ -44,12 +47,19 @@ export function createCreationArrival({
   return {
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     getSnapshot: () => revision,
-    remember(requestId: string, input: NewConversationInput, location?: CreateLocation) {
+    remember(requestId: string, input: NewConversationInput, location?: CreateLocation, attachments?: readonly DraftAttachment[], machine?: MachineId | null) {
       if (retired.has(requestId)) return;
-      drafts.set(requestId, { input, location, startedAt: now() });
+      drafts.set(requestId, { input, location, startedAt: now(), ...(attachments?.length ? { attachments, machine } : {}) });
       notify();
     },
     getDraft: (requestId: string) => drafts.get(requestId),
+    hasAttachmentFiles: () => [...drafts.values()].some(draft => !!draft.attachments?.length),
+    releaseAttachmentFiles(requestId: string) {
+      const draft = drafts.get(requestId);
+      if (!draft?.attachments?.length) return;
+      const { attachments: _files, ...rest } = draft;
+      drafts.set(requestId, rest); notify();
+    },
     recent,
     observe(operations: readonly TaskOperation[]) {
       let newlyConfirmed = false;

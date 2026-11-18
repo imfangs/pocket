@@ -35,6 +35,9 @@ export function creationCue(operation: TaskOperation): CreationCue | null {
   if (initial === "editing") return cue("attention", "已暂停");
   if (initial === "cancelled") return cue("attention", "消息已取消");
   if (operation.status !== "succeeded") return cue("pending", "创建中");
+  const upload = operation.initialMessage?.uploadProgress;
+  if (upload?.status === "failed") return cue("attention", "上传未完成");
+  if (upload && upload.status !== "ready") return cue("pending", "上传中…");
   if (initial === "queued") return cue("pending", "待发送");
   if (initial === "pending") return cue("pending", "发送中");
   if (!operation.initialMessage || initial === "accepted") return cue("confirmed", initial === "accepted" ? "已发送" : "已创建");

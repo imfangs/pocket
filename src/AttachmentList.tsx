@@ -25,7 +25,7 @@ function Preview({ attachment, image }: { attachment?: PublicAttachment; image: 
   </span>;
 }
 
-function DraftPreview({ item }: { item: DraftAttachment }) {
+export function DraftPreview({ item }: { item: DraftAttachment }) {
   const local = useLocalDraftImage(item.kind === "image" && !item.attachment ? item.file : undefined);
   if (item.attachment) return <Preview attachment={item.attachment} image={item.attachment.kind === "image"} />;
   return <span className={local.url ? "attachment-preview" : "attachment-placeholder"} aria-hidden="true">
