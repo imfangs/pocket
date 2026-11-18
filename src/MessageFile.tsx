@@ -14,6 +14,7 @@ import { safeMessageFile } from "./messageFileReference";
 import MessageVideo from "./MessageVideo";
 import { clientVersionHeaders } from "./clientVersion";
 import { useImagePreview, useImagePreviewRegistration } from "./ImagePreviewProvider";
+import { saveBrowserDownload as saveMessageFile } from "./saveBrowserDownload";
 import "./message-file.css";
 
 export { safeMessageFile, registeredMessageFile } from "./messageFileReference";
@@ -90,18 +91,7 @@ export async function fetchMessageHtmlPreview(file: MessageFileReference, thread
   return decodeHtmlPreviewPayload(data, file.name);
 }
 
-export function saveMessageFile(blob: Blob, name: string) {
-  const url = URL.createObjectURL(blob);
-  try {
-    const link = document.createElement("a");
-    link.href = url; link.download = name; link.rel = "noopener"; link.hidden = true;
-    document.body.append(link);
-    try { link.click(); } finally { link.remove(); }
-  } finally {
-    // Keep the object alive while the browser takes ownership of its download.
-    window.setTimeout(() => URL.revokeObjectURL(url), 60000);
-  }
-}
+export { saveMessageFile };
 
 export default function MessageFile({ file, threadId, label }: { file: MessageFileReference; threadId: string; label?: string }) {
   useLocale();

@@ -8,7 +8,7 @@ import { clearImageReadStorage, createImageReadStorage, imageReadCacheFence, ima
 
 export { imageReadCacheLimits } from "./imageReadCacheStorage.ts";
 export type ImageReadProof = { src: string; machine?: MachineId | null; sha256?: string; mime?: string; size?: number; variant?: ImageReadVariant };
-export type ImageReadLease = { url: string; release(): void };
+export type ImageReadLease = { url: string; readonly blob: Blob; isCurrent(): boolean; release(): void };
 const uuid = "[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}";
 const route = new RegExp(`^/api/tasks/(${uuid})/(?:images/[a-f0-9]{64}|files/[a-f0-9]{64}/image|attachments/${uuid}(\\?preview=1)?)$`, "i");
 const hash = /^[a-f0-9]{64}$/i, mimes = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
@@ -255,7 +255,7 @@ export function createImageReadCache({ request = (...args) => fetch(...args), se
       let entry = urls.get(urlKey);
       if (!entry || entry.blob !== blob) { entry = { url: createObjectURL(blob), count: 0, blob, machine: identity.proof.machine, revoked: false }; urls.set(urlKey, entry); liveUrls.add(entry); }
       entry.count++; let released = false;
-      return { url: entry.url, release() { if (released) return; released = true; if (--entry!.count === 0) {
+      return { url: entry.url, blob, isCurrent: () => !released && !entry!.revoked && current(identity), release() { if (released) return; released = true; if (--entry!.count === 0) {
         if (urls.get(urlKey) === entry) urls.delete(urlKey); liveUrls.delete(entry!);
         if (!entry!.revoked) { revokeObjectURL(entry!.url); entry!.revoked = true; }
       } } };

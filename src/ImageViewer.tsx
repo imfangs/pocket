@@ -1,6 +1,6 @@
 import { AppIcon } from "./ui/AppIcon";
 import { t, useLocale } from "./i18n";
-import { ChevronLeft, ChevronRight, Minus, Plus, RotateCcw, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Download, Minus, Plus, RefreshCw, RotateCcw, X } from "lucide-react";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { bindImageGestures, clampImageTransform, fitImage, imageIdentity, readableDiagramTransform, IMAGE_ZOOM_MAX, zoomImage, type ImageBounds, type ImageTransform } from "./imageViewerGestures";
@@ -10,13 +10,14 @@ import { diagramDataPrefix } from "./mermaidPolicy";
 import type { ImagePreviewItem } from "./imagePreviewGallery";
 import { useImageReadUrl } from "./imageReadCacheReact";
 import { createImageViewerMotion, decodedViewerImage, type ViewerMotion } from "./imageViewerMotion";
+import { useImageOriginalDownload } from "./useImageOriginalDownload";
 
 type ViewerEntry = { id: string; item: ImagePreviewItem; index: number };
-type DecodedEntry = { entry: ViewerEntry; natural: { width: number; height: number } };
+type DecodedEntry = { entry: ViewerEntry; natural: { width: number; height: number }; blob?: Blob; isCurrent?: () => boolean };
 function ViewerPicture({ entry, current, machine, diagram, fitted, value, ready, status }: {
   entry: ViewerEntry; current: boolean; machine: ReturnType<typeof currentMachineId>; diagram: boolean;
   fitted: { width: number; height: number }; value: ImageTransform;
-  ready: (entry: ViewerEntry, natural: { width: number; height: number }) => void;
+  ready: (entry: ViewerEntry, natural: { width: number; height: number }, blob?: Blob, isCurrent?: () => boolean) => void;
   status: (id: string, phase: "loading" | "ready" | "failed", retry: () => void) => void;
 }) {
   const cached = useImageReadUrl({ src: diagram ? "" : entry.item.src, machine });
@@ -43,14 +44,14 @@ function ViewerPicture({ entry, current, machine, diagram, fitted, value, ready,
     onLoad={event => {
       const element = event.currentTarget, expected = identity.current;
       const expectedPair = JSON.stringify([expected.key, expected.url]);
-      const valid = () => element === image.current && identity.current.key === expected.key && identity.current.url === expected.url && element.getAttribute("src") === expected.url;
+      const valid = () => element === image.current && identity.current.key === expected.key && identity.current.url === expected.url && element.getAttribute("src") === expected.url && (diagram || cached.isCurrent?.() === true);
       if (!valid() || successfulPair.current === expectedPair) return;
       void decodedViewerImage(element, valid).then(natural => {
         if (!natural || !valid() || successfulPair.current === expectedPair) return;
         // This ref closes the gap before React publishes decoded state. A
         // repeated event for these immutable bytes cannot retire a proven frame.
         successfulPair.current = expectedPair;
-        setDecoded(expectedPair); handlers.current.ready(entry, natural);
+        setDecoded(expectedPair); handlers.current.ready(entry, natural, cached.blob, cached.isCurrent);
       }).catch(() => { if (valid() && successfulPair.current !== expectedPair) setFailed(expectedPair); });
     }} onError={event => {
       if (event.currentTarget === image.current && event.currentTarget.getAttribute("src") === identity.current.url && successfulPair.current !== pair) setFailed(pair);
@@ -89,6 +90,7 @@ export default function ImageViewer({ src, alt, onClose, opener, diagram = false
   };
   const visibility = () => window.dispatchEvent(new Event("pocket-reading-visibility-change"));
   const requestClose = () => {
+    originalDownload.cancel();
     if (!mounted.current || closing.current) return;
     closing.current = true; imageMotion.current?.cancel();
     if (dialog.current?.open) dialog.current.close();
@@ -142,9 +144,9 @@ export default function ImageViewer({ src, alt, onClose, opener, diagram = false
   useLayoutEffect(() => {
     if (displayed) imageMotion.current?.play(pendingMotion.current);
   }, [displayed?.entry.id]);
-  const loaded = (entry: ViewerEntry, size: { width: number; height: number }) => {
+  const loaded = (entry: ViewerEntry, size: { width: number; height: number }, blob?: Blob, isCurrent?: () => boolean) => {
     if (!mounted.current || closing.current || entry.id !== wantedRef.current.id && entry.id !== displayedRef.current?.entry.id) return;
-    const next = { entry, natural: size };
+    const next = { entry, natural: size, blob, isCurrent };
     const changed = displayedRef.current?.entry.id !== entry.id;
     displayedRef.current = next; naturalRef.current = size;
     setDisplayed(next); ready.current = true; setCurrentReady(true);
@@ -186,6 +188,7 @@ export default function ImageViewer({ src, alt, onClose, opener, diagram = false
   const fitted = fitImage(natural, frame);
   const changeZoom = (scale: number) => { interrupt(); commit(zoomImage(valueRef.current, scale, { x: 0, y: 0 }, bounds())); };
   const visible = displayed?.entry ?? wanted;
+  const originalDownload = useImageOriginalDownload({ src: visible.item.src, name: visible.item.alt, machine, enabled: !diagram && currentReady, blob: displayed?.blob, isCurrent: displayed?.isCurrent });
   const entries = displayed && displayed.entry.id !== wanted.id ? [displayed.entry, wanted] : [wanted];
   if (typeof document === "undefined") return null;
   return createPortal(<dialog ref={dialog} className="pocket-image-viewer" data-image-viewer="" data-diagram-viewer={diagram || undefined} data-reading-overlay="" data-gallery-index={hasGallery ? visible.index : undefined} data-gallery-requested-index={hasGallery ? index : undefined} aria-label={t("查看{{noun}}：{{value1}}", { noun: t(noun), value1: visible.item.alt || t(noun) })}
@@ -199,9 +202,11 @@ export default function ImageViewer({ src, alt, onClose, opener, diagram = false
         {entries.map(entry => <ViewerPicture key={entry.id} entry={entry} current={entry.id === displayed?.entry.id} machine={machine} diagram={diagram}
           fitted={fitted} value={value} ready={loaded} status={imageStatus} />)}
       </div>
-      {phase !== "ready" && <div className={`image-viewer-message${displayed && currentReady ? " is-retained-image" : ""}`}>
-        {phase === "loading" ? <p role="status">{t("正在加载图片…")}</p> : <><p role="alert">{t("图片暂时无法显示")}</p>
-          <button type="button" data-image-viewer-control="" onClick={() => { interrupt(false); setPhase("loading"); targetRetry.current(); }}>{t("重新加载图片")}</button></>}
+      {(phase !== "ready" || originalDownload.error || originalDownload.notice) && <div className={`image-viewer-message${displayed && currentReady ? " is-retained-image" : ""}`}>
+        {phase === "loading" ? <p role="status">{t("正在加载图片…")}</p> : phase === "failed" ? <><p role="alert">{t("图片暂时无法显示")}</p>
+          <button type="button" data-image-viewer-control="" onClick={() => { interrupt(false); setPhase("loading"); targetRetry.current(); }}>{t("重新加载图片")}</button></> : null}
+        {originalDownload.error ? <p className="image-viewer-download-feedback image-viewer-download-error is-error" role="alert">{t(originalDownload.error)}</p>
+          : originalDownload.notice ? <p className="image-viewer-download-feedback image-viewer-download-notice" role="status">{t(originalDownload.notice)}</p> : null}
       </div>}
     </div>
     {hasGallery && <>
@@ -210,7 +215,12 @@ export default function ImageViewer({ src, alt, onClose, opener, diagram = false
       <button type="button" className="image-viewer-next" aria-label={t("下一张图片")} disabled={index === items.length - 1} onClick={() => navigate.current(1)}><AppIcon icon={ChevronRight} kind="navigation" aria-hidden="true" /></button>
     </>}
     <button type="button" className="image-viewer-close" aria-label={t("关闭{{noun}}", { noun: t(noun) })} onClick={requestClose}><AppIcon icon={X} kind="action" aria-hidden="true" /><span>{t("关闭")}</span></button>
-    <div className="image-viewer-zoom" role="group" aria-label={t("{{noun}}缩放", { noun: t(noun) })}>
+    <div className="image-viewer-zoom" role="group" aria-label={t(diagram ? "{{noun}}缩放" : "{{noun}}操作", { noun: t(noun) })}>
+      {!diagram && <button type="button" className="image-viewer-download" data-image-viewer-control="" title={t("下载原图")}
+        aria-label={t(originalDownload.pending ? "正在下载" : "下载原图")} aria-busy={originalDownload.pending || undefined}
+        disabled={!originalDownload.available || originalDownload.pending} onClick={() => void originalDownload.download()}>
+        <AppIcon icon={originalDownload.pending ? RefreshCw : Download} kind="action" className={originalDownload.pending ? "image-viewer-download-spin" : undefined} aria-hidden="true" />
+      </button>}
       <button type="button" aria-label={t("缩小{{noun}}", { noun: t(noun) })} disabled={!currentReady || value.scale <= 1} onClick={() => changeZoom(valueRef.current.scale / 1.5)}><AppIcon icon={Minus} kind="action" aria-hidden="true" /></button>
       <button type="button" className="image-viewer-reset" aria-label={t("复位{{noun}}", { noun: t(noun) })} disabled={!currentReady || value.scale === 1 && value.x === 0 && value.y === 0} onClick={() => { interrupt(); commit(imageIdentity()); }}><AppIcon icon={RotateCcw} kind="action" aria-hidden="true" /><span>{t("复位")}</span></button>
       <button type="button" aria-label={t("放大{{noun}}", { noun: t(noun) })} disabled={!currentReady || value.scale >= IMAGE_ZOOM_MAX} onClick={() => changeZoom(valueRef.current.scale * 1.5)}><AppIcon icon={Plus} kind="action" aria-hidden="true" /></button>

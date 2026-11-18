@@ -1,6 +1,6 @@
 import { constants, mkdirSync, chmodSync, realpathSync, lstatSync, readdirSync, rmSync } from "node:fs";
 import { open, mkdir, rename, rm, writeFile } from "node:fs/promises";
-import { join, extname, resolve } from "node:path";
+import { join, extname, resolve, dirname } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -24,6 +24,19 @@ function imageType(bytes) {
   if (bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP") return "image/webp";
   if (bytes.toString("ascii", 4, 8) === "ftyp" && /(?:heic|heix|hevc|hevx|mif1|msf1)/.test(bytes.toString("ascii", 8, 64))) return "image/heic";
   return null;
+}
+const downloadImageExtensions = { "image/png": [".png"], "image/jpeg": [".jpg", ".jpeg"],
+  "image/gif": [".gif"], "image/webp": [".webp"], "image/heic": [".heic", ".heif"] };
+function downloadName(name, mime, original) {
+  const suffix = downloadImageExtensions[mime]?.[0] || (mime === "application/pdf" ? ".pdf" : "");
+  const value = typeof name === "string" ? name.toWellFormed() : "";
+  const safe = value.trim() && value.length <= 180 && !/[\\/\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(value) && ![".", ".."].includes(value)
+    ? value : `attachment${suffix}`;
+  if (original || !downloadImageExtensions[mime] || downloadImageExtensions[mime].includes(extname(safe).toLowerCase())) return safe;
+  // Older records may only retain a converted JPEG named after its HEIC input.
+  // A fallback must describe the bytes actually available, not the lost source.
+  const stem = safe.slice(0, safe.length - extname(safe).length);
+  return `${(stem || "image").slice(0, 180 - suffix.length).toWellFormed()}${suffix}`;
 }
 export async function inspectImage(path, checkPath) {
   const result = await exec("/usr/bin/sips", ["-g", "pixelWidth", "-g", "pixelHeight", path], { timeout: 10000, maxBuffer: 65536 });
@@ -374,6 +387,23 @@ export class Attachments {
         (preview && (bytes.length > this.maxPreviewBytes || imageType(bytes) !== representation.mime)))
       throw new AppError("附件已发生变化", 409);
     return { ...data, ...representation, bytes };
+  }
+  async readOriginal(threadId, id) {
+    const data = this.row(threadId, id);
+    const originalAvailable = typeof data.sourcePath === "string" && /^[a-f0-9]{64}$/.test(data.sourceSha256 || "") &&
+      Number.isSafeInteger(data.sourceSize) && data.sourceSize > 0 && data.sourceSize <= this.maxBytes;
+    const representation = originalAvailable
+      ? { path: data.sourcePath, size: data.sourceSize, sha256: data.sourceSha256 } : data;
+    // The original is bound to the same stored upload and conversation as its
+    // preview. No browser path or another upload directory may select bytes.
+    if (typeof representation.path !== "string" || dirname(resolve(representation.path)) !== join(this.root, id))
+      throw new AppError("附件路径无效", 403);
+    const bytes = await this.readFile(representation.path);
+    if (bytes.length !== representation.size || hash(bytes) !== representation.sha256) throw new AppError("附件已发生变化", 409);
+    const mime = data.kind === "image" ? imageType(bytes) : data.mime === "application/pdf" ? data.mime : "application/octet-stream";
+    if (!mime || data.kind === "image" && !originalAvailable && mime !== data.mime) throw new AppError("附件已发生变化", 409);
+    return { bytes, mime, size: bytes.length, sha256: representation.sha256,
+      name: downloadName(data.name, mime, originalAvailable), originalAvailable };
   }
   remove(threadId, id) {
     this.validateId(threadId, id);

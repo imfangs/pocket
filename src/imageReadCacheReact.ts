@@ -21,7 +21,7 @@ export function useImageReadUrl(proof: ImageReadProof, { lazy = false }: { lazy?
   const nearby = !lazy || proximity.key === sourceKey && proximity.visible;
   const [attempt, setAttempt] = useState({ key: sourceKey, number: 0 });
   const number = attempt.key === sourceKey ? attempt.number : 0, key = `${sourceKey}:${version}:${number}`;
-  const [state, setState] = useState<{ key: string; url?: string; error?: unknown; phase: "loading" | "ready" | "failed" }>({ key: "", phase: "loading" });
+  const [state, setState] = useState<{ key: string; url?: string; blob?: Blob; isCurrent?: () => boolean; error?: unknown; phase: "loading" | "ready" | "failed" }>({ key: "", phase: "loading" });
   const ref: RefCallback<HTMLElement> = useCallback(node => { setElement(node); }, []);
   useEffect(() => {
     if (!lazy) return;
@@ -44,12 +44,17 @@ export function useImageReadUrl(proof: ImageReadProof, { lazy = false }: { lazy?
         controller.signal.throwIfAborted();
         const loaded = await imageReadCache.acquire(supplied, { signal: controller.signal, force: number > 0 });
         if (controller.signal.aborted) { loaded.release(); return; }
-        lease = loaded; setState({ key, phase: "ready", url: loaded.url });
+        lease = loaded; setState({ key, phase: "ready", url: loaded.url, blob: loaded.blob, isCurrent: loaded.isCurrent });
       } catch (error) { if (!controller.signal.aborted) setState({ key, phase: "failed", error }); }
     })();
-    return () => { controller.abort(); lease?.release(); };
+    return () => {
+      controller.abort(); lease?.release();
+      setState(previous => previous.key === key ? { key: "", phase: "loading" } : previous);
+    };
   }, [key, nearby, supplied, number]);
   const retry = useCallback(() => setAttempt(previous => ({ key: sourceKey, number: previous.key === sourceKey ? previous.number + 1 : 1 })), [sourceKey]);
   return { ref, retry, requestKey: key, url: nearby && state.key === key ? state.url : undefined,
+    blob: nearby && state.key === key && state.phase === "ready" ? state.blob : undefined,
+    isCurrent: nearby && state.key === key && state.phase === "ready" ? state.isCurrent : undefined,
     phase: nearby && state.key === key ? state.phase : "loading" as const, error: state.key === key ? state.error : undefined };
 }

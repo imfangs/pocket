@@ -421,6 +421,19 @@ export function makeApp(options = {}) {
         if (method === "DELETE" && uploadId)
           return json(res, 200, desktop.attachments.remove(threadId, uploadId));
         if (method === "GET" && uploadId) {
+          if (url.searchParams.has("original")) {
+            if (url.searchParams.getAll("original").length !== 1 || url.searchParams.get("original") !== "1" ||
+                [...url.searchParams.keys()].some(key => key !== "original")) throw new AppError("附件原图参数无效", 400);
+            const data = await desktop.attachments.readOriginal(threadId, uploadId);
+            const encodedName = encodeURIComponent(data.name).replace(/['()*]/g, character => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
+            res.writeHead(200, {
+              "Content-Type": data.mime, "Content-Length": data.bytes.length,
+              "Content-Disposition": `attachment; filename*=UTF-8''${encodedName}`,
+              "X-Pocket-File-Sha256": data.sha256, "X-Pocket-Original-Available": data.originalAvailable ? "1" : "0",
+              "Cross-Origin-Resource-Policy": "same-origin", "Content-Security-Policy": "default-src 'none'; sandbox",
+            });
+            return res.end(data.bytes);
+          }
           if (url.searchParams.get("metadata") === "1")
             return json(res, 200, desktop.attachments.metadata(threadId, uploadId));
           const data = await desktop.attachments.read(threadId, uploadId, url.searchParams.get("preview") === "1");

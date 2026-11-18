@@ -10,9 +10,9 @@ import { readBridgeConfig } from '../server/bridge-config.mjs';
 const python = readBridgeConfig().python;
 const adapter = fileURLToPath(new URL('../bin', import.meta.url));
 const evaluate = input => {
-  const result = spawnSync(python, ['-c', `import json,sys\nsys.path.insert(0,sys.argv[1])\nfrom request_actions import request_view,prepare_response\nx=json.load(sys.stdin)\ns=x['state']\nt=x.get('turns',[])\nr=request_view(s['requests'][0],s,t) if x['operation']=='view' else prepare_response(s,t,x['key'],x.get('decision'),x.get('answers'),option_id=x.get('optionId'))\nprint(json.dumps(r,ensure_ascii=False))`, adapter],
-  { input: JSON.stringify(input), encoding: 'utf8' });
-  assert.equal(result.status, 0, result.stderr);
+  const result = spawnSync(python, ['-c', `import json,sys\nsys.path.insert(0,sys.argv[1])\nfrom request_actions import request_view,prepare_response\nx=json.loads(sys.stdin.readline())\ns=x['state']\nt=x.get('turns',[])\nr=request_view(s['requests'][0],s,t) if x['operation']=='view' else prepare_response(s,t,x['key'],x.get('decision'),x.get('answers'),option_id=x.get('optionId'))\nprint(json.dumps(r,ensure_ascii=False))`, adapter],
+  { input: JSON.stringify(input) + '\n', encoding: 'utf8', timeout: 10000, maxBuffer: 2 * 1024 * 1024 });
+  assert.equal(result.status, 0, result.error?.message || result.stderr);
   return JSON.parse(result.stdout);
 };
 const threadId = 'aaaaaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaaa';

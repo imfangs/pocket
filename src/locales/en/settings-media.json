@@ -161,6 +161,7 @@
   "关闭{{noun}}": "Close {{noun}}",
   "关闭": "Close",
   "{{noun}}缩放": "{{noun}} zoom",
+  "{{noun}}操作": "{{noun}} controls",
   "缩小{{noun}}": "Zoom out {{noun}}",
   "复位{{noun}}": "Reset {{noun}}",
   "复位": "Reset",
@@ -171,6 +172,7 @@
   "空文件": "Empty file",
   "预览文件：{{value0}}": "Preview file: {{value0}}",
   "正在下载": "Downloading",
+  "下载原图": "Download original image",
   "下载文件": "Download file",
   "下载中…": "Downloading…",
   "下载": "Download",
@@ -302,8 +304,8 @@
   "文件已更新，请刷新会话后重试。": "The file changed. Refresh the conversation and try again.",
   "文件读取未完成，请稍后重试。": "The file could not be loaded. Try again later.",
   "下载超时": "Download timed out",
-  "下载较慢，请稍后重试。": "The download is slow. Try again later.",
-  "下载未完成，请检查连接后重试。": "Download failed. Check your connection and retry.",
+  "下载较慢，请稍后重试。": "The download is taking too long. Try again.",
+  "下载未完成，请检查连接后重试。": "Download failed. Check your connection and try again.",
   "请选择电脑后继续。": "Choose a computer to continue.",
   "附件回执不匹配，请核对上传状态。": "This status does not match the attachment. Check upload status.",
   "附件大小与所选文件不一致，请核对上传状态。": "The upload size does not match the file. Check upload status.",
@@ -451,5 +453,10 @@
   "请先核对原消息的提交结果。": "Verify the original submission before continuing.",
   "附件暂未取回": "Attachments need recovery",
   "取回附件": "Recover files",
-  "发送已取消，附件暂未取回，请重试取消。": "Sending is cancelled. Retry to recover your attachments."
+  "发送已取消，附件暂未取回，请重试取消。": "Sending is cancelled. Retry to recover your attachments.",
+  "原图暂时无法读取，请重试。": "The original image is unavailable. Try again.",
+  "原图已移动或无法读取，请刷新会话后重试。": "The original image was moved or is unavailable. Refresh the conversation and try again.",
+  "原图已更新，请刷新会话后重试。": "The original image has changed. Refresh the conversation and try again.",
+  "图片超过20 MB，请在电脑上下载。": "This image is over 20 MB. Download it on your computer.",
+  "已下载当前图片格式。": "Downloaded the current image format."
 }
