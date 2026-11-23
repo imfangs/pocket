@@ -21,6 +21,7 @@ html[data-theme="dark"] { --boot-bg: #111318; --boot-ink: #edeef0; --boot-accent
 .boot-dots i:nth-child(2) { animation-delay: .16s; }
 .boot-dots i:nth-child(3) { animation-delay: .32s; }
 .boot-retry { position: absolute; bottom: max(40px, env(safe-area-inset-bottom)); min-height: 44px; box-sizing: border-box; padding: 12px 18px; color: var(--boot-muted); font-size: 13px; text-decoration: none; visibility: hidden; opacity: 0; animation: pocket-boot-retry .2s ease 10s forwards; }
+.boot-screen[data-startup-state="unavailable"] .boot-retry { animation: none; opacity: 1; visibility: visible; }
 .boot-screen noscript { max-width: 260px; color: var(--boot-muted); font-size: 13px; text-align: center; }
 @keyframes pocket-boot-pulse { 0%, 100% { opacity: .3; transform: translateY(0); } 50% { opacity: 1; transform: translateY(-2px); } }
 @keyframes pocket-boot-retry { to { opacity: 1; visibility: visible; } }

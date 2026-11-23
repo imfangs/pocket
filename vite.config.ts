@@ -7,6 +7,17 @@ import { readUsageAnalyticsConfig, resolveUsageAnalyticsPath } from "./bin/usage
 const root = fileURLToPath(new URL(".", import.meta.url));
 readUsageAnalyticsConfig(root);
 const version = frontendVersion(root);
+function bootShellStyles() {
+  return {
+    name: "pocket-boot-shell-styles",
+    // The shell must paint even when every subsequent asset is still pending.
+    // Keep one CSS source for development, builds and the public offline cache.
+    transformIndexHtml() {
+      return [{ tag: "style", attrs: { "data-pocket-boot": "" },
+        children: readFileSync(new URL("./public/startup.css", import.meta.url), "utf8"), injectTo: "head" as const }];
+    },
+  };
+}
 function pdfSupportAssets() {
   const assets = new Map<string, URL>();
   const collect = (directory: URL, output: string) => {
@@ -25,7 +36,7 @@ export default defineConfig({
     find: /^\.\.\/config\/usage-analytics\.example\.json$/,
     replacement: resolveUsageAnalyticsPath(root),
   }] },
-  plugins: [react(), versionManifest(version), {
+  plugins: [react(), bootShellStyles(), versionManifest(version), {
     name: "application-third-party-notices",
     apply: "build",
     generateBundle() {

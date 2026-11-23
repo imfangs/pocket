@@ -6,6 +6,7 @@ Start with the README, compatibility contract, and privacy/security boundaries. 
 
 | Area | Entry points and responsibility |
 | --- | --- |
+| Startup and access | `index.html`, `public/startup.css`, `src/startup.ts`, `src/AccessGate.tsx`; visible HTML shell, validated client profile and bounded first App import |
 | Application and navigation | `src/App.tsx`, `src/catalogReader.ts`, `src/useTaskOperations.ts`; computer/source identity, catalog reads, dialogs and navigation |
 | Conversation and submission | `src/Conversation.tsx`, `src/Outbox.tsx`, `src/submissionReceipt.ts`; preserve draft/request identity through direct send, queue, recovery and cancellation |
 | Reading and versions | `src/pocketReadState.ts`, `src/readObservation.ts`, `src/conversationFeed.ts`, `server/pocket-content.mjs`; displayed content, content versions, cached projections and read intent |
@@ -23,6 +24,12 @@ Use Node.js 26.x and the locked dependency graph. `npm run dev` binds Vite to lo
 Run focused tests for the behavior you change, `npm run build` for frontend changes, and `npm run test:browser` for interactions. `node .github/scripts/test-synthetic.mjs` selects the CI contracts that do not require an installed Codex desktop. Full `npm test` retains the installed-desktop suites and uses isolated homes plus the native-open blocking helper. Browser tests intercept requests at a synthetic origin and never forward unsupported endpoints to a real service; see the [browser suite](../tests/browser/README.md).
 
 Keep request IDs, owner/turn identity, version floors, input selection/IME and reading anchors intact. Unknown results are checked by their original receipt, not retried under a new ID. Test setup should use fixture data and temporary directories; changing an API's tests must not remove production identity or permission checks to make CI green.
+
+## Startup recovery
+
+The HTML boot screen uses styles inlined by Vite from `public/startup.css`, so it can paint before JavaScript, client configuration or application CSS responds. The CSS-free `src/startup.ts` entry loads the public profile, theme and language independently. Only a successfully loaded, present and normalized profile permits the main module to run; failed or missing configuration must never select a fallback computer. Keep the existing script CSP and use the already allowed inline styles.
+
+The shell retains its explicit Reopen link and current URL through pending resources. After authentication, the first lazy App import has a 20-second deadline and displays the existing reload screen on failure. A late import cannot mount App after that deadline. These are startup-only recovery paths: a mounted App retains its drafts and ownership, and network or version events never automatically reload it. Browser regressions in `tests/browser/startup.test.mjs` use intercepted resources and synthetic authentication to check paint, configuration failure, shell handoff and late-module behavior in Chromium and WebKit.
 
 ## Incremental type checking
 

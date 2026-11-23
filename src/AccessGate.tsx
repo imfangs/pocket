@@ -25,6 +25,7 @@ import { holdReload, useReloadGuard } from "./updateSafety";
 import { SettingsDialog } from "./Dialogs";
 import { bindMachineUnloadGuard, changeMachine, currentMachineId, needsPublicMachine } from "./machineScope";
 import { authorizeImageReadCache } from "./imageReadCache";
+import { withAppLoadDeadline } from "./appLoadDeadline";
 
 function AccessSettings() {
   useLocale();
@@ -52,7 +53,7 @@ function AppLoadFailure() {
 
 // Recover only a failed first import. An already loaded App keeps ownership
 // of its drafts, and no network or version event triggers a reload here.
-const App = lazy(() => import("./App").catch(() => ({ default: AppLoadFailure })));
+const App = lazy(() => withAppLoadDeadline(() => import("./App")).catch(() => ({ default: AppLoadFailure })));
 export default function AccessGate() {
   useLocale();
   const machine = currentMachineId();
