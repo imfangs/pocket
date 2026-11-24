@@ -10,6 +10,7 @@ import { ThreadModels } from "./thread-models.mjs";
 import { Attachments, messageFingerprint } from "./attachments.mjs";
 import { HistoryActionReconciler } from "./history-action-reconciliation.mjs";
 import { AttachmentUploadReservations } from "./attachment-uploads.mjs";
+import { createCoreControl } from './core-control.mjs';
 
 const compatibilityHints = {
   desktop_protocol_incompatible: "Mac 中的 Codex 接口与 Pocket 不兼容，暂时无法发送或压缩。草稿和待发消息已保留。",
@@ -34,11 +35,13 @@ export class DesktopService {
   constructor(
     store,
     codexHome,
-    request = desktopRequest,
+    request,
     readHistory = readPersistedHistory,
     { openThread, connectionTimeoutMs = 45000, connectionPollMs = 500, attachmentOptions } = {},
   ) {
-    Object.assign(this, { store, codexHome, request, readHistory });
+    const modern = request ? null : createCoreControl({ store, codexHome, config: readBridgeConfig() });
+    request ||= modern?.request || desktopRequest;
+    Object.assign(this, { store, codexHome, request, readHistory, modernControl: modern });
     Object.assign(this, { openThread, connectionTimeoutMs, connectionPollMs });
     this.connections = new Map();
     this.cache = new Map();

@@ -26,6 +26,10 @@ A working but unverified CLI version produces a warning; version-list membership
 
 Bridge helper snapshots carry provenance and SHA-256 hashes under `vendor/codex-bridge/`. After a Codex upgrade, check the actual protocol and relevant installed-desktop suites in addition to fixtures. A green synthetic CI run cannot certify a new desktop build.
 
+Reading and live control have separate capability requirements. A desktop installation that no longer exposes the compatible original-owner/follower IPC can still supply saved history, while live runtime observations, sending, stopping and other owner controls remain unavailable. A socket file's existence does not establish a listening control service. Successful CLI discovery, metadata operations, isolated installed-CLI tests, authentication or catalog reads do not establish live control of the original desktop conversation.
+
+Pocket reports an unavailable desktop connection and preserves the original requests. It does not replace the executor, redirect an existing conversation to another socket, or silently substitute a control interface with different prompt, permission or receipt semantics. Compatibility is determined by the actual capability and identity checks rather than desktop version-list membership.
+
 ## Known product limits
 
 - Pocket outbox and desktop queue are separate. An accepted submission is not proof that a model turn completed; unconfirmed results must be checked by the original request ID before replay.

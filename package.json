@@ -40,7 +40,8 @@
     "remark-gfm": "^4.0.1",
     "sonner": "^2.0.8",
     "standardwebhooks": "1.1.1",
-    "web-push": "^3.6.7"
+    "web-push": "^3.6.7",
+    "ws": "8.23.0"
   },
   "devDependencies": {
     "@types/node": "26.6.6",

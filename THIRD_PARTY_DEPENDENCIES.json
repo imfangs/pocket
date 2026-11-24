@@ -1,6 +1,6 @@
 {
-  "generatedOn": "2026-11-17",
-  "lockfileSha256": "3fc94ca0552949fffb1cbdf1b1068c1ad9343bc904aea857a080ff7d15115232",
+  "generatedOn": "2026-11-24",
+  "lockfileSha256": "0c9eed7e2fd9e86dea72d4a6cc836c17cef163f2d39a1bfc7594933ff0b5b45a",
   "packages": [
     {
       "path": "node_modules/@annotorious/annotorious",
@@ -11781,6 +11781,25 @@
       "licenseTexts": [
         {
           "sha256": "4ec3d4c66cd87f5c8d8ad911b10f99bf27cb00cdfcff82621956e379186b016b",
+          "evidence": {
+            "kind": "installed package; exact version checked",
+            "file": "LICENSE"
+          }
+        }
+      ]
+    },
+    {
+      "path": "node_modules/ws",
+      "name": "ws",
+      "version": "8.23.0",
+      "licenseDeclared": "MIT",
+      "dev": false,
+      "optional": false,
+      "source": "https://registry.npmjs.org/ws/-/ws-8.23.0.tgz",
+      "integrity": "sha512-wCkmX8QMOrKjgO8HW2WyDbTSGeqkocxgDzS9iR79rEAexty6/2qzilx3Ag8Tqf9ykop3irLKle0MtVn5qjVnoQ==",
+      "licenseTexts": [
+        {
+          "sha256": "2b29dcfe0d6471f7e8c92c5fb38c9f93edee10330937055440192f1832b1ecef",
           "evidence": {
             "kind": "installed package; exact version checked",
             "file": "LICENSE"

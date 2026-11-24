@@ -84,7 +84,10 @@ export function makeApp(options = {}) {
     options.readHistory,
     { openThread, connectionTimeoutMs: options.connectionTimeoutMs, connectionPollMs: options.connectionPollMs, attachmentOptions: options.attachments },
   );
-  const readState = new ReadStateService(store, codexHome, options.readState);
+  const modernControl = desktop.modernControl;
+  const unsupportedCoreControl = async () => ({ ok: false, sent: false, status: 'unavailable', code: 'core_operation_unsupported' });
+  const readState = new ReadStateService(store, codexHome, { ...options.readState,
+    ...(modernControl ? { write: unsupportedCoreControl } : {}) });
   const pocketContent = new PocketContentService(store, codexHome, options.pocketContent);
   const historyPages = options.historyPages || new HistoryPageReader(options.historyPageOptions);
   const feedback = createPocketFeedback({ store, desktop, machineId, config: options.feedbackConfig,
@@ -115,6 +118,7 @@ export function makeApp(options = {}) {
   lifecycle.modelPending = id => desktop.models.pending(id);
   desktop.onModelChanged = () => { try { sync(); } catch { /* Keep the last source snapshot on a read failure. */ } };
   const taskStatuses = new TaskStatusService({ codexHome, threads: () => store.catalog().threads,
+    ...(modernControl ? { read: modernControl.readStatuses } : {}),
     excluded: () => lifecycle.blocked, ...options.taskStatuses });
   lifecycle.onBlockedChange = () => taskStatuses.invalidate();
   const csrf = randomBytes(24).toString("hex");
@@ -345,6 +349,9 @@ export function makeApp(options = {}) {
         return json(res, 200, await taskStatuses.snapshot({ priorityThreadIds: url.searchParams.get("priorityThreadIds") }));
       if (method === "GET" && path === "/api/tasks/create-options")
         return json(res, 200, lifecycle.options());
+      if (modernControl && !['GET', 'HEAD'].includes(method) &&
+          /^\/api\/tasks\/[^/]+\/(?:model-settings|compact|stop|requests|questions|read-state)(?:\/|$)/.test(path))
+        throw Object.assign(new AppError('此原桌面控制能力尚未接入', 503), { code: 'core_operation_unsupported' });
       if (method === "POST" && path === "/api/tasks") {
         const result = lifecycle.startCreate(await body(req, 70000));
         return json(res, result.status === "pending" ? 202 : 200, result);
@@ -782,6 +789,7 @@ export function makeApp(options = {}) {
   const close = () => {
     clearInterval(interval);
     taskStatuses.stop();
+    modernControl?.close();
     lifecycle.stop();
     rename.stop();
     desktop.models.stop();

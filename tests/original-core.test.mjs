@@ -1,0 +1,233 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { OriginalCoreAdapter } from '../server/original-core.mjs';
+
+const threadId = 'aaaaaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaaa', messageId = 'bbbbbbbb-bbbb-7bbb-8bbb-bbbbbbbbbbbb';
+const activeId = 'dddddddd-dddd-7ddd-8ddd-dddddddddddd', startedId = 'cccccccc-cccc-7ccc-8ccc-cccccccccccc';
+const input = [{ type: 'text', text: 'Exact original query', text_elements: [] }];
+const settings = { model: 'fixture-model', modelProvider: 'openai', effort: 'high', cwd: '/synthetic/work',
+  approvalPolicy: 'never', approvalsReviewer: 'user', sandboxPolicy: { type: 'readOnly' }, activePermissionProfile: { id: ':read-only' }, collaborationMode: null };
+function fixture({ active = false, loaded = true, proof = true, drop = false, latest = null } = {}) {
+  const calls = [], echoes = [], attempts = new Map();
+  const thread = { id: threadId, sessionId: 'fixture-session', cwd: settings.cwd, model: settings.model, modelProvider: settings.modelProvider,
+    reasoningEffort: settings.effort, status: { type: active ? 'active' : loaded ? 'idle' : 'notLoaded', ...(active ? { activeFlags: [] } : {}) },
+    canAcceptDirectInput: true, ephemeral: false, parentThreadId: null, attachedToThreadId: null };
+  const binding = { verified: true, verifiedAt: Date.now(), socketPath: '/synthetic/control.sock', socketIdentity: 'fixture-inode',
+    peerPid: 42, peerUid: process.getuid(), peerStartedAt: 'fixture-core-start', appPid: 43, appUid: process.getuid(), appStartedAt: 'fixture-app-start',
+    desktopAttached: true, desktopConnectionId: 'fixture-app-connection', appVersion: 'fixture-app-version', userAgent: 'fixture-core-version',
+    codexHome: '/synthetic/codex', desktopLoadedThreadIds: [threadId], rpcEpoch: 'fixture-websocket-epoch' };
+  const rpc = { socketPath: binding.socketPath, socketIdentity: binding.socketIdentity, epoch: binding.rpcEpoch,
+    initialize: async () => ({ codexHome: binding.codexHome, userAgent: binding.userAgent, platformOs: 'macos', platformFamily: 'unix' }),
+    async request(method, params) {
+      calls.push({ method, params: structuredClone(params) });
+      if (method === 'thread/loaded/list') return { data: loaded ? [threadId] : [], nextCursor: null };
+      if (method === 'thread/read') return { thread: structuredClone(thread) };
+      if (method === 'thread/turns/list') return { data: active ? [{ id: activeId, status: 'inProgress', items: [] }] : latest ? [latest] : [], nextCursor: null };
+      if (method === 'thread/items/list') return { data: structuredClone(echoes), nextCursor: null };
+      if (method === 'turn/start' || method === 'turn/steer') {
+        echoes.push({ turnId: startedId, item: { type: 'userMessage', id: 'fixture-user-item', clientId: params.clientUserMessageId, content: params.input } });
+        if (drop) throw new Error('fixture_reply_lost');
+        return method === 'turn/steer' ? { turnId: activeId } : { turn: { id: startedId, status: 'inProgress', items: [] } };
+      }
+      throw Error('Unsupported fixture method ' + method);
+    },
+  };
+  const ledger = { durable: true, claim(id, identity) { const old = attempts.get(id); if (old) { assert.deepEqual(old.identity, identity); return false; } attempts.set(id, { identity }); return true; },
+    lookup: id => attempts.get(id), accepted(id, turnId) { attempts.get(id).turnId = turnId; } };
+  const options = { rpc, ledger, verifyOwner: proof ? async () => ({ ...binding, verifiedAt: Date.now() }) : undefined,
+    readSettings: async () => ({ threadId, source: 'official-thread-settings', observedAt: Date.now(), binding: 'fixture-app-connection',
+      rpcEpoch: binding.rpcEpoch, observationKind: 'fresh-original-app-settings', settings: structuredClone(settings) }) };
+  const adapter = new OriginalCoreAdapter(options);
+  return { adapter, options, calls, echoes, attempts, thread, binding };
+}
+const payload = { operation: 'send', threadId, requestId: messageId, text: input[0].text, codexHome: '/synthetic/codex', delivery: 'now' };
+
+test('an already-loaded original thread sends only the exact original UUID and text without settings overrides', async () => {
+  const f = fixture(); const result = await f.adapter.request(payload);
+  assert.equal(result.ok, true); assert.equal(result.status, 'accepted');
+  assert.deepEqual(f.calls.find(c => c.method === 'turn/start').params, { threadId, clientUserMessageId: messageId, input });
+  assert.equal(f.calls.some(c => /resume|start$/.test(c.method) && c.method !== 'turn/start'), false);
+});
+
+test('an active original thread steers with the authoritative expected turn instead of opening a turn', async () => {
+  const f = fixture({ active: true }); const result = await f.adapter.request(payload);
+  assert.equal(result.ok, true); assert.equal(result.turnId, activeId);
+  assert.deepEqual(f.calls.find(c => c.method === 'turn/steer').params, { threadId, clientUserMessageId: messageId, input, expectedTurnId: activeId });
+  assert.equal(f.calls.some(c => c.method === 'turn/start'), false);
+});
+
+test('an absent original-App proof or an unloaded target never resumes or executes', async () => {
+  for (const options of [{ proof: false }, { loaded: false }]) {
+    const f = fixture(options); const result = await f.adapter.request(payload);
+    assert.equal(result.ok, false); assert.equal(result.sent, false);
+    assert.equal(f.calls.some(c => c.method.startsWith('turn/') && !c.method.endsWith('/list') || c.method === 'thread/resume'), false);
+  }
+});
+
+test('a dropped write reply stays unknown and a second adapter reconciles the exact UUID without another write', async () => {
+  const f = fixture({ drop: true }); const result = await f.adapter.request(payload);
+  assert.equal(result.ok, false); assert.equal(result.sent, null); assert.equal(result.code, 'dispatch_unknown');
+  const next = new OriginalCoreAdapter(f.options); const reconciled = await next.request(payload);
+  assert.equal(reconciled.ok, true); assert.equal(reconciled.turnId, startedId);
+  assert.equal(f.calls.filter(c => c.method === 'turn/start').length, 1);
+});
+
+test('missing settings proof, changed model, blocked active flags and attachments fail before writing', async () => {
+  for (const mode of ['missing', 'model', 'blocked', 'attachment']) {
+    const f = fixture({ active: mode === 'blocked' });
+    if (mode === 'missing') f.adapter.readSettings = undefined;
+    if (mode === 'model') f.thread.model = 'foreign-model';
+    if (mode === 'blocked') f.thread.status.activeFlags = ['waitingOnApproval'];
+    const result = await f.adapter.request({ ...payload, ...(mode === 'attachment' ? { attachments: [{ id: 'unsupported' }] } : {}) });
+    assert.equal(result.ok, false); assert.equal(result.sent, false);
+    assert.equal(f.calls.some(c => ['turn/start', 'turn/steer', 'thread/resume'].includes(c.method)), false);
+  }
+});
+
+test('native duplicate UUID echoes, foreign content, and incomplete pagination remain unknown without another write', async () => {
+  for (const mode of ['duplicate', 'body', 'cursor']) {
+    const f = fixture({ drop: true }); assert.equal((await f.adapter.request(payload)).sent, null);
+    if (mode === 'duplicate') f.echoes.push({ ...structuredClone(f.echoes[0]), turnId: activeId });
+    if (mode === 'body') f.echoes[0].item.content[0].text = 'Foreign text for the same UUID';
+    if (mode === 'cursor') {
+      const original = f.options.rpc.request;
+      f.options.rpc.request = async (method, params) => method === 'thread/items/list'
+        ? { data: structuredClone(f.echoes), nextCursor: 'repeated' } : original.call(f.options.rpc, method, params);
+    }
+    const result = await f.adapter.request(payload);
+    assert.equal(result.sent, null); assert.equal(result.code, 'dispatch_unknown');
+    assert.equal(f.calls.filter(c => c.method === 'turn/start').length, 1);
+  }
+});
+
+test('legacy manual, automatic direct, queued automatic and interrupted-resume gates are retained', async () => {
+  const cases = [
+    { active: true, delivery: undefined, allowed: false },
+    { active: true, delivery: 'auto', allowed: false },
+    { active: true, delivery: 'now', allowed: true },
+    { active: true, delivery: 'auto-now', allowed: true },
+    { latest: { id: activeId, status: 'failed' }, delivery: 'auto', allowed: false },
+    { latest: { id: activeId, status: 'interrupted' }, delivery: 'auto-now', allowed: false },
+    { latest: { id: activeId, status: 'failed' }, delivery: undefined, allowed: true },
+    { latest: { id: activeId, status: 'completed' }, delivery: 'auto', allowed: true },
+    { latest: { id: activeId, status: 'interrupted' }, delivery: 'resume', resumeAfterTurnId: activeId, allowed: true },
+    { latest: { id: activeId, status: 'interrupted' }, delivery: 'resume', resumeAfterTurnId: startedId, allowed: false },
+  ];
+  for (const value of cases) {
+    const f = fixture(value); const result = await f.adapter.request({ ...payload, delivery: value.delivery, ...(value.resumeAfterTurnId ? { resumeAfterTurnId: value.resumeAfterTurnId } : {}) });
+    assert.equal(result.ok, value.allowed, JSON.stringify(value));
+    assert.equal(f.calls.filter(c => ['turn/start', 'turn/steer'].includes(c.method)).length, value.allowed ? 1 : 0);
+  }
+});
+
+test('peer PID/start/epoch, settings and model changes during preflight forbid writing', async () => {
+  for (const key of ['peerPid', 'peerStartedAt', 'rpcEpoch', 'model']) {
+    const f = fixture(); let count = 0; const original = f.options.verifyOwner;
+    f.adapter.verifyOwner = async value => {
+      const proof = await original(value);
+      if (++count === 3) {
+        if (key === 'model') f.thread.model = 'changed-model';
+        else f.binding[key] = key === 'peerPid' ? 100 : 'changed-instance';
+      }
+      return proof;
+    };
+    const result = await f.adapter.request(payload); assert.equal(result.sent, false, key);
+    assert.equal(f.calls.some(c => ['turn/start', 'turn/steer'].includes(c.method)), false);
+  }
+});
+
+test('an after-dispatch binding change stays unknown and never rolls back or replays the turn', async () => {
+  const f = fixture(); const original = f.options.rpc.request;
+  f.options.rpc.request = async (method, params) => {
+    const result = await original.call(f.options.rpc, method, params);
+    if (method === 'turn/start') f.binding.peerPid = 100;
+    return result;
+  };
+  const first = await f.adapter.request(payload); assert.equal(first.sent, null);
+  await f.adapter.request(payload); assert.equal(f.calls.filter(c => c.method === 'turn/start').length, 1);
+});
+
+test('history receipts come only from a matching durable request and complete official user content', async () => {
+  const f = fixture({ drop: true }); await f.adapter.request(payload);
+  f.echoes.push({ turnId: activeId, item: { type: 'userMessage', id: 'foreign-message', clientId: threadId, content: input } });
+  const result = await f.adapter.request({ operation: 'history', threadId, codexHome: payload.codexHome });
+  assert.equal(result.source, 'desktop');
+  assert.equal(result.messages.filter(m => m.clientMessageId === messageId).length, 1);
+  assert.equal(result.messages.find(m => m.id === 'foreign-message').clientMessageId, undefined);
+  f.echoes[0].item.content.push({ type: 'image', url: 'synthetic-unsupported' });
+  const incomplete = await f.adapter.request({ operation: 'history', threadId, codexHome: payload.codexHome });
+  assert.equal(incomplete.messages.find(m => m.id === 'fixture-user-item').clientMessageId, undefined);
+});
+
+test('live status maps approval/input waits and never treats a missing App-loaded target as idle', async () => {
+  for (const [flags, expected] of [[[], 'running'], [['waitingOnApproval'], 'waiting_approval'], [['waitingOnUserInput'], 'waiting_input']]) {
+    const f = fixture({ active: true }); f.thread.status.activeFlags = flags;
+    const result = await f.adapter.statuses({ codexHome: payload.codexHome, threadIds: [threadId] });
+    assert.equal(result.available, true); assert.equal(result.states[0].status, expected);
+  }
+  const f = fixture({ loaded: false }); const result = await f.adapter.statuses({ codexHome: payload.codexHome, threadIds: [threadId] });
+  assert.equal(result.available, false); assert.deepEqual(result.states, []);
+});
+
+test('every proof callback receives only read capability, never the writer or WebSocket', async () => {
+  const f = fixture(); const owner = f.options.verifyOwner, read = f.options.readSettings;
+  const check = rpc => {
+    assert.equal(rpc.ws, undefined); assert.equal(rpc.initialize, undefined); assert.equal(rpc.close, undefined);
+    assert.throws(() => rpc.request('turn/start', {}), /core_proof_mutation_forbidden/);
+    assert.throws(() => rpc.request('thread/resume', {}), /core_proof_mutation_forbidden/);
+  };
+  f.adapter.verifyOwner = async context => { check(context.rpc); return owner(context); };
+  f.adapter.readSettings = async context => { check(context.rpc); return read(context); };
+  assert.equal((await f.adapter.request(payload)).ok, true);
+});
+
+test('undefined or malformed permission values cannot become current permission evidence', async () => {
+  for (const [key, value] of [['sandboxPolicy', undefined], ['approvalsReviewer', undefined], ['sandboxPolicy', {}],
+    ['activePermissionProfile', undefined], ['collaborationMode', undefined], ['approvalPolicy', 'invented'], ['approvalsReviewer', 'invented']]) {
+    const f = fixture(); const original = f.options.readSettings;
+    f.adapter.readSettings = async context => { const result = await original(context); result.settings[key] = value; return result; };
+    assert.equal((await f.adapter.request(payload)).sent, false, key);
+    assert.equal(f.calls.some(c => c.method.startsWith('turn/')), false);
+  }
+});
+
+test('history with duplicate authoritative UUIDs cannot confirm either turn or expose hidden analysis', async () => {
+  const f = fixture({ drop: true }); await f.adapter.request(payload);
+  f.echoes.push({ ...structuredClone(f.echoes[0]), turnId: activeId },
+    { turnId: activeId, item: { type: 'agentMessage', id: 'hidden', text: 'PRIVATE_ANALYSIS', phase: 'analysis' } },
+    { turnId: activeId, item: { type: 'agentMessage', id: 'hidden-channel', text: 'PRIVATE_ANALYSIS', channel: 'analysis' } });
+  const result = await f.adapter.request({ operation: 'history', threadId, codexHome: payload.codexHome });
+  assert.equal(result.ok, true); assert.equal(result.messages.some(m => m.clientMessageId === messageId), false);
+  assert.equal(JSON.stringify(result).includes('PRIVATE_ANALYSIS'), false);
+});
+
+test('idle automatic queue readiness and failed/interrupted identities come from official turns', async () => {
+  for (const [status, ready] of [['completed', true], ['failed', false], ['interrupted', false]]) {
+    const f = fixture({ latest: { id: activeId, status } });
+    const result = await f.adapter.request({ operation: 'history', threadId, codexHome: payload.codexHome });
+    assert.equal(result.queueReady, ready); assert.equal(result.latestTurnId, activeId); assert.equal(result.latestTurnStatus, status);
+    assert.equal(result.canStop, false); assert.equal(result.canCompact, false);
+  }
+});
+
+test('official subAgent source and runtime advancing after the second snapshot cannot execute', async () => {
+  const child = fixture(); child.thread.source = { subAgent: { thread_spawn: {} } };
+  assert.equal((await child.adapter.request(payload)).sent, false);
+  const f = fixture(); const original = f.options.rpc.request;
+  f.options.rpc.request = async (method, params) => method === 'thread/turns/list'
+    ? { data: [{ id: activeId, status: 'inProgress', items: [] }] } : original.call(f.options.rpc, method, params);
+  assert.equal((await f.adapter.request(payload)).sent, false);
+  assert.equal(f.calls.some(c => ['turn/start', 'turn/steer'].includes(c.method)), false);
+});
+
+test('presentation-equivalent text with different input structure never settles an unknown original UUID', async () => {
+  for (const mode of ['elements', 'blocks']) {
+    const f = fixture({ drop: true }); await f.adapter.request(payload);
+    if (mode === 'elements') f.echoes[0].item.content[0].text_elements = [{ start: 0, end: 5, placeholder: 'fixture' }];
+    else f.echoes[0].item.content = [{ type: 'text', text: 'Exact original', text_elements: [] }, { type: 'text', text: 'query', text_elements: [] }];
+    assert.equal((await f.adapter.request(payload)).sent, null);
+    const history = await f.adapter.request({ operation: 'history', threadId, codexHome: payload.codexHome });
+    assert.equal(history.messages.some(message => message.clientMessageId === messageId), false);
+    assert.equal(f.calls.filter(c => c.method === 'turn/start').length, 1);
+  }
+});
