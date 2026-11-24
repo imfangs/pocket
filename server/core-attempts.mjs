@@ -8,7 +8,14 @@ export class CoreAttempts {
     const row = this.database.prepare('SELECT thread_id,fingerprint,turn_id FROM original_core_attempts WHERE id=?').get(id);
     return row ? { identity: { threadId: row.thread_id, fingerprint: row.fingerprint }, turnId: row.turn_id } : null;
   }
+  blocked(id) {
+    const table = this.database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatches'").get();
+    return !!table && !!this.database.prepare("SELECT 1 FROM dispatches WHERE id=? AND status IN('unknown','accepted')").get(id);
+  }
   claim(id, identity) {
+    // Legacy receipts predate this transport ledger. Its absence must never
+    // turn an already submitted Pocket request into a fresh Core execution.
+    if (this.blocked(id)) return false;
     this.database.prepare('INSERT OR IGNORE INTO original_core_attempts(id,thread_id,fingerprint,created_at) VALUES(?,?,?,?)').run(id, identity.threadId, identity.fingerprint, Date.now());
     const row = this.lookup(id);
     if (row.identity.threadId !== identity.threadId || row.identity.fingerprint !== identity.fingerprint) throw Object.assign(new Error('request_identity_mismatch'), { code: 'request_identity_mismatch' });

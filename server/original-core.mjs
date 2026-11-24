@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { coreReadFacade } from './core-rpc.mjs';
+import { readPersistedHistoryRecent } from './history-pages.mjs';
 
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
@@ -33,8 +34,8 @@ function validPermissions(value) {
 
 /** Inactive by default. Production must provide live original-App and settings proofs. */
 export class OriginalCoreAdapter {
-  constructor({ rpc, verifyOwner, readSettings, verifyInheritance, ledger }) {
-    Object.assign(this, { rpc, verifyOwner, readSettings, verifyInheritance, ledger });
+  constructor({ rpc, verifyOwner, readSettings, verifyInheritance, ledger, readHistory = readPersistedHistoryRecent }) {
+    Object.assign(this, { rpc, verifyOwner, readSettings, verifyInheritance, ledger, readHistory });
     this.reader = coreReadFacade(rpc);
     this.sending = new Set();
   }
@@ -105,20 +106,90 @@ export class OriginalCoreAdapter {
         model: thread.model, modelProvider: thread.modelProvider, reasoningEffort: thread.reasoningEffort }, settings: settingsProof?.settings,
         inheritance: inheritance ? { ...inheritance, observedAt: undefined } : undefined }) };
   }
-  async items(threadId) {
+  async items(threadId, { maxPages = 2 } = {}) {
     const items = []; let cursor; const seen = new Set();
-    for (let page = 0; page < 16; page++) {
+    for (let page = 0; page < maxPages; page++) {
       const result = await this.rpc.request('thread/items/list', { threadId, limit: 100, sortDirection: 'desc', ...(cursor ? { cursor } : {}) });
-      if (!object(result) || !Array.isArray(result.data)) throw fault('core_protocol_error');
+      if (!object(result) || !Array.isArray(result.data) || result.data.length > 100) throw fault('core_protocol_error');
       for (const row of result.data) {
         if (!object(row) || !safeTurn(row.turnId) || !object(row.item) || typeof row.item.id !== 'string') throw fault('core_protocol_error');
         items.push(row);
       }
-      if (!result.nextCursor) return items;
+      if (!result.nextCursor) return { rows: items, complete: true };
       if (typeof result.nextCursor !== 'string' || seen.has(result.nextCursor)) throw fault('core_read_incomplete');
       seen.add(result.nextCursor); cursor = result.nextCursor;
     }
-    throw fault('core_read_incomplete');
+    return { rows: items, complete: false };
+  }
+  messages(threadId, { rows, complete }) {
+    const echoCounts = new Map();
+    for (const { item } of rows) if (item.type === 'userMessage' && typeof item.clientId === 'string') echoCounts.set(item.clientId, (echoCounts.get(item.clientId) || 0) + 1);
+    return rows.slice().reverse().flatMap(({ item, turnId }) => {
+      if (item.type === 'userMessage' && Array.isArray(item.content)) {
+        const text = item.content.filter(input => input.type === 'text' && typeof input.text === 'string').map(input => input.text).join('\n');
+        const attempt = typeof item.clientId === 'string' ? this.ledger?.lookup(item.clientId) : null;
+        const exactInput = item.content.every(input => input.type === 'text' && typeof input.text === 'string') &&
+          digest(item.content) === digest([{ type: 'text', text, text_elements: [] }]);
+        // A short reading window cannot prove that an unknown UUID is unique
+        // in older history. A durable native turn acknowledgment can.
+        const correlated = this.ledger?.durable === true && exactInput && echoCounts.get(item.clientId) === 1 &&
+          attempt?.identity.threadId === threadId && attempt.identity.fingerprint === digest({ text }) &&
+          (attempt.turnId ? attempt.turnId === turnId : complete);
+        return text ? [{ id: item.id, turnId, role: 'user', text, ...(correlated ? { clientMessageId: item.clientId } : {}) }] : [];
+      }
+      return item.type === 'agentMessage' && item.phase !== 'analysis' && item.channel !== 'analysis' && typeof item.text === 'string' && item.text
+        ? [{ id: item.id, turnId, role: 'assistant', text: item.text, phase: item.phase }] : [];
+    });
+  }
+  async displayHistory(payload, window) {
+    const native = this.messages(payload.threadId, window);
+    let saved;
+    try { saved = await this.readHistory(payload.codexHome, payload.threadId); }
+    catch { /* Saved reading availability never changes execution authority. */ }
+    if (object(saved) && Array.isArray(saved.messages) && saved.messages.length) {
+      // Keep the established rich projection, stable IDs and signed rollout
+      // pagination. Saved text/metadata itself never grants a send receipt.
+      const countIds = messages => messages.reduce((counts, message) => counts.set(message.id, (counts.get(message.id) || 0) + 1), new Map());
+      const savedCounts = countIds(saved.messages), nativeCounts = countIds(native), byId = new Map(native.map(message => [message.id, message]));
+      const shared = (reading, current) => current && reading.id === current.id && reading.role === current.role &&
+        reading.turnId === current.turnId && savedCounts.get(reading.id) === 1 && nativeCounts.get(current.id) === 1;
+      const messages = saved.messages.map(message => {
+        const { clientMessageId: ignored, ...reading } = message;
+        const current = byId.get(reading.id);
+        if (!shared(reading, current)) return reading;
+        if (reading.role === 'user') return !reading.truncated && reading.text === current.text && current.clientMessageId
+          ? { ...reading, clientMessageId: current.clientMessageId } : reading;
+        // A slower native read must not shorten a newer persisted reply.
+        return current.text.startsWith(reading.text) ? { ...reading, text: current.text, phase: current.phase ?? reading.phase } : reading;
+      });
+      const savedIndices = new Map(saved.messages.map((message, index) => [message.id, index]));
+      const anchors = native.flatMap((message, index) => {
+        const savedIndex = savedIndices.get(message.id);
+        return savedIndex !== undefined && shared(saved.messages[savedIndex], message) ? [{ index, savedIndex }] : [];
+      });
+      // Only exact, monotonically ordered shared IDs establish a new tail.
+      // Similar text (notably repeated "continue") cannot guess its position.
+      const anchor = anchors.at(-1);
+      if (anchor?.savedIndex === saved.messages.length - 1 && anchors.every((entry, index) => !index || entry.savedIndex > anchors[index - 1].savedIndex)) {
+        const tail = native.slice(anchor.index + 1);
+        if (tail.every(message => !savedCounts.has(message.id) && nativeCounts.get(message.id) === 1)) messages.push(...tail);
+      }
+      return { ...saved, ...this.boundMessages(messages, saved.hasMore === true) };
+    }
+    return this.boundMessages(native, !window.complete);
+  }
+  boundMessages(reading, hasMore) {
+    let budget = 160000, clipped = reading.length > 80;
+    const messages = reading.slice(-80).reverse().map(message => {
+      const capped = message.text.slice(0, 24000), text = capped.slice(0, budget); budget -= text.length;
+      clipped ||= text.length < capped.length;
+      const { clientMessageId, ...display } = message;
+      const truncated = !!message.truncated || text.length < message.text.length;
+      return { ...display, text, ...(truncated ? { truncated: true } : {}),
+        ...(clientMessageId && !truncated ? { clientMessageId } : {}) };
+    }).filter(message => message.text || ['images', 'files', 'attachments', 'attachmentPaths']
+      .some(key => Array.isArray(message[key]) && message[key].length)).reverse();
+    return { messages, hasMore: hasMore || clipped };
   }
   writable(thread) {
     return typeof thread.model === 'string' && !!thread.model && typeof thread.modelProvider === 'string' && !!thread.modelProvider &&
@@ -169,23 +240,13 @@ export class OriginalCoreAdapter {
       if (existing && digest(existing.identity) !== digest(identity)) throw fault('request_identity_mismatch');
       knownAttempt = !!existing;
       if (existing?.turnId) return { ok: true, status: 'accepted', turnId: existing.turnId };
-      const first = await this.snapshot(payload, { settings: payload.operation === 'send' });
-      const rows = await this.items(payload.threadId);
+      if (payload.operation === 'send' && !existing && this.ledger?.blocked?.(payload.requestId))
+        return { ok: false, sent: null, code: 'dispatch_unknown' };
+      const first = await this.snapshot(payload, { settings: payload.operation === 'send' && !existing });
+      const window = await this.items(payload.threadId, { maxPages: existing ? 16 : 2 });
+      const rows = window.rows;
       if (payload.operation === 'history') {
-        const echoCounts = new Map();
-        for (const { item } of rows) if (item.type === 'userMessage' && typeof item.clientId === 'string') echoCounts.set(item.clientId, (echoCounts.get(item.clientId) || 0) + 1);
-        const messages = rows.slice().reverse().flatMap(({ item, turnId }) => {
-          if (item.type === 'userMessage' && Array.isArray(item.content)) {
-            const text = item.content.filter(input => input.type === 'text' && typeof input.text === 'string').map(input => input.text).join('\n');
-            const attempt = typeof item.clientId === 'string' ? this.ledger?.lookup(item.clientId) : null;
-            const completeText = item.content.every(input => input.type === 'text' && typeof input.text === 'string');
-            const exactInput = completeText && digest(item.content) === digest([{ type: 'text', text, text_elements: [] }]);
-            const correlated = exactInput && echoCounts.get(item.clientId) === 1 && attempt?.identity.threadId === payload.threadId && attempt.identity.fingerprint === digest({ text });
-            return [{ id: item.id, turnId, role: 'user', text, ...(correlated ? { clientMessageId: item.clientId } : {}) }];
-          }
-          return item.type === 'agentMessage' && item.phase !== 'analysis' && item.channel !== 'analysis' && typeof item.text === 'string'
-            ? [{ id: item.id, turnId, role: 'assistant', text: item.text, phase: item.phase }] : [];
-        });
+        const display = await this.displayHistory(payload, window);
         const after = await this.snapshot(payload);
         if (after.owner.fingerprint !== first.owner.fingerprint) throw fault('original_core_changed');
         const turns = await this.rpc.request('thread/turns/list', { threadId: payload.threadId, limit: 10, sortDirection: 'desc' });
@@ -194,7 +255,7 @@ export class OriginalCoreAdapter {
         let canSend = false;
         try { const proven = await this.snapshot(payload, { settings: true }); canSend = this.writable(proven.thread); }
         catch { /* Read capability does not manufacture a missing write proof. */ }
-        return { ok: true, source: 'desktop', resumeState: 'resumed', runtime: after.thread.status.type, messages, checkedAt: Date.now(),
+        return { ...display, ok: true, source: 'desktop', resumeState: 'resumed', runtime: after.thread.status.type, checkedAt: Date.now(),
           canSend, canAttemptSend: canSend, canStop: false, canCompact: false, canAttemptCompact: false,
           queueReady: canSend && after.thread.status.type === 'idle' && (!latest || latest.status === 'completed'),
           ...(latest ? { latestTurnId: latest.id, latestTurnStatus: latest.status } : {}),
@@ -202,8 +263,14 @@ export class OriginalCoreAdapter {
       }
       if (!this.ledger?.durable || typeof this.ledger.claim !== 'function') throw fault('core_receipt_ledger_unverified');
       const echoed = this.echo(rows, payload);
-      if (echoed) { if (existing) this.ledger.accepted(payload.requestId, echoed); return { ok: true, status: 'accepted', turnId: echoed }; }
+      if (existing && echoed && window.complete) {
+        const after = await this.snapshot(payload);
+        if (after.owner.fingerprint !== first.owner.fingerprint || after.thread.sessionId !== first.thread.sessionId) throw fault('original_core_changed');
+        this.ledger.accepted(payload.requestId, echoed);
+        return { ok: true, status: 'accepted', turnId: echoed };
+      }
       if (existing) return { ok: false, sent: null, code: 'dispatch_unknown' };
+      if (echoed) throw fault('core_receipt_conflict');
       if (!this.writable(first.thread)) throw fault('thread_not_ready');
       const second = await this.snapshot(payload, { settings: true });
       if (second.fingerprint !== first.fingerprint || !this.writable(second.thread) || second.thread.status.type !== first.thread.status.type) throw fault('thread_changed');

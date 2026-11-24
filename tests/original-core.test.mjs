@@ -23,7 +23,7 @@ function fixture({ active = false, loaded = true, proof = true, drop = false, la
       if (method === 'thread/loaded/list') return { data: loaded ? [threadId] : [], nextCursor: null };
       if (method === 'thread/read') return { thread: structuredClone(thread) };
       if (method === 'thread/turns/list') return { data: active ? [{ id: activeId, status: 'inProgress', items: [] }] : latest ? [latest] : [], nextCursor: null };
-      if (method === 'thread/items/list') return { data: structuredClone(echoes), nextCursor: null };
+      if (method === 'thread/items/list') return { data: structuredClone(echoes).reverse(), nextCursor: null };
       if (method === 'turn/start' || method === 'turn/steer') {
         echoes.push({ turnId: startedId, item: { type: 'userMessage', id: 'fixture-user-item', clientId: params.clientUserMessageId, content: params.input } });
         if (drop) throw new Error('fixture_reply_lost');
@@ -35,6 +35,7 @@ function fixture({ active = false, loaded = true, proof = true, drop = false, la
   const ledger = { durable: true, claim(id, identity) { const old = attempts.get(id); if (old) { assert.deepEqual(old.identity, identity); return false; } attempts.set(id, { identity }); return true; },
     lookup: id => attempts.get(id), accepted(id, turnId) { attempts.get(id).turnId = turnId; } };
   const options = { rpc, ledger, verifyOwner: proof ? async () => ({ ...binding, verifiedAt: Date.now() }) : undefined,
+    readHistory: async () => null,
     readSettings: async () => ({ threadId, source: 'official-thread-settings', observedAt: Date.now(), binding: 'fixture-app-connection',
       rpcEpoch: binding.rpcEpoch, observationKind: 'fresh-original-app-settings', settings: structuredClone(settings) }) };
   const adapter = new OriginalCoreAdapter(options);
@@ -230,4 +231,139 @@ test('presentation-equivalent text with different input structure never settles 
     assert.equal(history.messages.some(message => message.clientMessageId === messageId), false);
     assert.equal(f.calls.filter(c => c.method === 'turn/start').length, 1);
   }
+});
+
+function longHistory(f, { includeEcho = false } = {}) {
+  const original = f.options.rpc.request;
+  f.options.rpc.request = async (method, params) => {
+    if (method !== 'thread/items/list') return original.call(f.options.rpc, method, params);
+    f.calls.push({ method, params: structuredClone(params) });
+    const page = params.cursor ? Number(params.cursor.split('-').at(-1)) : 0;
+    return { data: Array.from({ length: 100 }, (_, index) => includeEcho && page === 0 && index === 0 && f.echoes.length
+      ? structuredClone(f.echoes[0]) : { turnId: activeId, item: { id: `tool-${page}-${index}`, type: 'commandExecution' } }), nextCursor: `older-${page + 1}` };
+  };
+}
+
+test('long native history reads a recent window and preserves the existing rich saved projection', async () => {
+  const f = fixture(); longHistory(f);
+  const messages = [{ id: 'saved-user', role: 'user', turnId: activeId, text: 'Opening request', timestamp: 1,
+    attachmentPaths: [{ path: '/synthetic/work/image.png', kind: 'image', name: 'image.png' }] },
+    { id: 'saved-progress', role: 'assistant', turnId: activeId, phase: 'commentary', text: 'Progress', timestamp: 2 },
+    { id: 'saved-delegation', role: 'user', turnId: activeId, origin: 'codex_delegation', text: 'Derived starting request' }];
+  const timing = { turnId: activeId, durationMs: 4 };
+  f.adapter.readHistory = async () => ({ source: 'rollout', messages, hasMore: true, turnTiming: timing });
+  const result = await f.adapter.request({ operation: 'history', threadId, codexHome: payload.codexHome });
+  assert.equal(result.ok, true); assert.equal(result.source, 'desktop'); assert.equal(result.canSend, true);
+  assert.deepEqual(result.messages, messages); assert.deepEqual(result.turnTiming, timing); assert.equal(result.hasMore, true);
+  assert.ok(f.calls.filter(call => call.method === 'thread/items/list').length <= 2);
+  assert.equal(f.calls.some(call => ['turn/start', 'turn/steer', 'thread/resume'].includes(call.method)), false);
+});
+
+test('a fresh durable submission does not enumerate unrelated old history before sending once', async () => {
+  const f = fixture(); longHistory(f);
+  assert.equal((await f.adapter.request(payload)).ok, true);
+  assert.equal(f.calls.filter(call => call.method === 'turn/start').length, 1);
+  assert.ok(f.calls.filter(call => call.method === 'thread/items/list').length <= 2);
+  assert.equal(f.attempts.get(messageId).turnId, startedId);
+});
+
+test('a truncated history window cannot settle an unknown UUID even when its echo is visible', async () => {
+  const f = fixture({ drop: true }); await f.adapter.request(payload); longHistory(f, { includeEcho: true });
+  const result = await f.adapter.request(payload);
+  assert.equal(result.sent, null); assert.equal(result.code, 'dispatch_unknown');
+  const history = await f.adapter.request({ operation: 'history', threadId, codexHome: payload.codexHome });
+  assert.equal(history.ok, true); assert.equal(history.hasMore, true);
+  assert.equal(history.messages.some(message => message.clientMessageId === messageId), false);
+  assert.equal(f.calls.filter(call => call.method === 'turn/start').length, 1);
+});
+
+test('a bounded history maps a native echo only to an already confirmed matching durable turn', async () => {
+  const f = fixture(); await f.adapter.request(payload); longHistory(f, { includeEcho: true });
+  f.adapter.readHistory = async () => ({ source: 'rollout', hasMore: true,
+    messages: [{ id: 'fixture-user-item', role: 'user', turnId: startedId, text: input[0].text, timestamp: 3 }] });
+  const history = await f.adapter.request({ operation: 'history', threadId, codexHome: payload.codexHome });
+  assert.equal(history.ok, true); assert.equal(history.messages[0].id, 'fixture-user-item');
+  assert.equal(history.messages[0].clientMessageId, messageId);
+  f.echoes[0].turnId = activeId;
+  const mismatched = await f.adapter.request({ operation: 'history', threadId, codexHome: payload.codexHome });
+  assert.equal(mismatched.messages.some(message => message.clientMessageId === messageId), false);
+});
+
+test('saved text and client IDs never confer a send receipt without matching official evidence', async () => {
+  const f = fixture(); longHistory(f);
+  f.adapter.readHistory = async () => ({ source: 'rollout', hasMore: false,
+    messages: [{ id: 'saved-query', role: 'user', turnId: startedId, text: input[0].text, clientMessageId: messageId }] });
+  const history = await f.adapter.request({ operation: 'history', threadId, codexHome: payload.codexHome });
+  assert.equal(history.ok, true); assert.equal(history.hasMore, false);
+  assert.equal(history.messages[0].clientMessageId, undefined);
+  assert.equal(f.attempts.size, 0); assert.equal(f.calls.some(call => ['turn/start', 'turn/steer'].includes(call.method)), false);
+});
+
+test('an empty saved projection cannot hide an already visible native query or reply', async () => {
+  const f = fixture(); await f.adapter.request(payload);
+  f.echoes.push({ turnId: startedId, item: { id: 'native-reply', type: 'agentMessage', text: 'Latest response', phase: 'final' } });
+  f.adapter.readHistory = async () => ({ source: 'rollout', messages: [], hasMore: false });
+  const history = await f.adapter.request({ operation: 'history', threadId, codexHome: payload.codexHome });
+  assert.deepEqual(history.messages.map(message => message.id), ['fixture-user-item', 'native-reply']);
+  assert.equal(history.messages.find(message => message.role === 'user').clientMessageId, messageId);
+});
+
+test('an exact native anchor updates a growing reply and appends new progress while keeping rich saved metadata', async () => {
+  const f = fixture();
+  f.echoes.push({ turnId: activeId, item: { id: 'shared-reply', type: 'agentMessage', text: 'Growing reply continues', phase: 'commentary' } },
+    { turnId: activeId, item: { id: 'new-reply', type: 'agentMessage', text: 'New progress', phase: 'commentary' } });
+  f.adapter.readHistory = async () => ({ source: 'rollout', hasMore: true, messages: [
+    { id: 'saved-query', role: 'user', turnId: activeId, text: 'Opening request', attachments: [{ name: 'image.png' }] },
+    { id: 'shared-reply', role: 'assistant', turnId: activeId, text: 'Growing reply', timestamp: 5, phase: 'commentary' }] });
+  const history = await f.adapter.request({ operation: 'history', threadId, codexHome: payload.codexHome });
+  assert.deepEqual(history.messages.map(message => message.id), ['saved-query', 'shared-reply', 'new-reply']);
+  assert.equal(history.messages[1].text, 'Growing reply continues'); assert.equal(history.messages[1].timestamp, 5);
+  assert.deepEqual(history.messages[0].attachments, [{ name: 'image.png' }]); assert.equal(history.hasMore, true);
+});
+
+test('repeated text without an exact ID never transfers a newer send receipt to an older bubble', async () => {
+  const f = fixture(); await f.adapter.request(payload);
+  f.echoes.unshift({ turnId: startedId, item: { id: 'older-query', type: 'userMessage', content: input } });
+  f.adapter.readHistory = async () => ({ source: 'rollout', hasMore: false,
+    messages: [{ id: 'older-query', role: 'user', turnId: startedId, text: input[0].text }] });
+  const history = await f.adapter.request({ operation: 'history', threadId, codexHome: payload.codexHome });
+  assert.equal(history.messages.find(message => message.id === 'older-query').clientMessageId, undefined);
+  assert.equal(history.messages.find(message => message.id === 'fixture-user-item').clientMessageId, messageId);
+});
+
+test('a persisted newer tail and full reply cannot be shortened or reordered by a slower native snapshot', async () => {
+  const f = fixture();
+  f.echoes.push({ turnId: activeId, item: { id: 'shared-reply', type: 'agentMessage', text: 'Full' } },
+    { turnId: activeId, item: { id: 'unanchored-native', type: 'agentMessage', text: 'Cannot guess order' } });
+  const saved = [{ id: 'shared-reply', turnId: activeId, role: 'assistant', text: 'Full newer reply' },
+    { id: 'newer-saved', turnId: activeId, role: 'assistant', text: 'Already persisted latest' }];
+  f.adapter.readHistory = async () => ({ source: 'rollout', hasMore: false, messages: saved });
+  const history = await f.adapter.request({ operation: 'history', threadId, codexHome: payload.codexHome });
+  assert.deepEqual(history.messages, saved);
+});
+
+test('complete history cannot replace an already acknowledged turn identity with a different native echo', async () => {
+  const f = fixture(); await f.adapter.request(payload);
+  f.echoes[0].turnId = activeId;
+  const history = await f.adapter.request({ operation: 'history', threadId, codexHome: payload.codexHome });
+  assert.equal(history.ok, true); assert.equal(history.messages.some(message => message.clientMessageId === messageId), false);
+  assert.equal(f.attempts.get(messageId).turnId, startedId);
+});
+
+test('saved media-only messages survive the rich reading window', async () => {
+  const f = fixture();
+  const messages = [{ id: 'image-only', role: 'user', text: '', timestamp: 6,
+    attachmentPaths: [{ path: '/synthetic/work/image.png', kind: 'image', name: 'image.png' }] },
+    { id: 'generated-image', role: 'assistant', text: '', images: [{ id: 'fixture-image', url: '/synthetic/image' }] }];
+  f.adapter.readHistory = async () => ({ source: 'rollout', messages, hasMore: false });
+  const history = await f.adapter.request({ operation: 'history', threadId, codexHome: payload.codexHome });
+  assert.deepEqual(history.messages, messages); assert.equal(history.hasMore, false);
+});
+
+test('single-message display clipping is distinct from an earlier-history boundary', async () => {
+  const f = fixture();
+  f.echoes.push({ turnId: activeId, item: { id: 'large-reply', type: 'agentMessage', text: 'x'.repeat(25000) } });
+  const history = await f.adapter.request({ operation: 'history', threadId, codexHome: payload.codexHome });
+  assert.equal(history.messages[0].text.length, 24000); assert.equal(history.messages[0].truncated, true);
+  assert.equal(history.hasMore, false);
 });

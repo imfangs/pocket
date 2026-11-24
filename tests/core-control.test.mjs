@@ -85,3 +85,16 @@ test('explicit modern configuration never falls back when original-App proof or 
     assert.equal(createCoreControl({ store: {}, codexHome: h.home, config: {} }), null);
   } finally { database.close(); }
 });
+
+test('integrated Core dispatch preserves legacy unknown or accepted IDs before any native request', async t => {
+  const h = await fixture(t);
+  h.database.exec('CREATE TABLE dispatches(id TEXT PRIMARY KEY,thread_id TEXT NOT NULL,status TEXT NOT NULL)');
+  for (const status of ['unknown', 'accepted']) {
+    const id = status === 'unknown' ? requestId : turnId;
+    h.database.prepare('INSERT INTO dispatches VALUES(?,?,?)').run(id, threadId, status);
+    const result = await h.bridge.request({ operation: 'send', threadId, requestId: id, text: 'Exact original query', codexHome: h.home, delivery: 'now' });
+    assert.equal(result.sent, null); assert.equal(result.code, 'dispatch_unknown');
+  }
+  assert.equal(h.calls.length, 0);
+  assert.equal(h.database.prepare('SELECT count(*) AS count FROM original_core_attempts').get().count, 0);
+});
