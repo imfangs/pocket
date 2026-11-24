@@ -11,7 +11,7 @@ import { normalizeRelayConfig } from '../relay/config.mjs';
 import { makeApp } from '../server/index.mjs';
 import { normalizeDeploymentConfig } from '../server/deployment-config.mjs';
 import { setupPocket, readPocketConfig } from '../bin/pocket-config.mjs';
-import { packageRelay } from '../bin/package-relay.mjs';
+import { archiveRelayPackage, packageRelay } from '../bin/package-relay.mjs';
 import { execFileSync } from 'node:child_process';
 import { buildWorkerSource } from '../bin/prepare-pages.mjs';
 
@@ -254,4 +254,10 @@ test('a dependency-free gateway package validates without exposing Pages Worker 
   const report = JSON.parse(execFileSync(process.execPath, [join(out, 'bin/pocket-relay.mjs'), 'validate', '--config', privateConfig], { encoding: 'utf8' }));
   assert.equal(report.ok, true); assert.equal(report.nativeExecutor, false);
   assert.throws(() => readFileSync(join(out, 'public/_worker.js')), /ENOENT/); assert.throws(() => readFileSync(join(out, 'public/_routes.json')), /ENOENT/);
+  const archive = join(directory, 'gateway.tar.gz'), archived = archiveRelayPackage(out, archive);
+  assert.equal(archived.appleDoubleMembers, 0);
+  const members = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' });
+  assert.doesNotMatch(members, /(?:^|\/)\._|__MACOSX/m);
+  writeFileSync(join(out, '._unwanted'), 'synthetic metadata');
+  assert.throws(() => archiveRelayPackage(out, join(directory, 'bad.tar.gz')), /unsupported metadata/);
 });
