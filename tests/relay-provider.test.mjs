@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { once } from 'node:events';
 import { gzipSync, gunzipSync } from 'node:zlib';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { makeRelay } from '../relay/server.mjs';
@@ -24,7 +24,7 @@ function publicBuild(t) {
   writeFileSync(join(dist, 'pocket-version.json'), JSON.stringify({ id: 'c'.repeat(64), assets: ['/assets/app-AbCdEf12.js'] }));
   writeFileSync(join(dist, '_headers'), readFileSync(new URL('../public/_headers', import.meta.url)));
   writeFileSync(join(dist, 'assets/app-AbCdEf12.js'), 'export const publicAsset=true;');
-  writeFileSync(join(dist, 'assets/pdf.worker-AbCdEf12.mjs'), 'export const pdfWorker=true;');
+  writeFileSync(join(dist, 'assets/pdf.worker.min-AbCdEf12.mjs'), 'export const pdfWorker=true;');
   writeFileSync(join(dist, 'html-preview-shell.html'), '<h1>isolated preview</h1>');
   writeFileSync(join(dist, 'sw.js'), '// public shell');
   writeFileSync(join(dist, '_worker.js'), 'PRIVATE_WORKER'); writeFileSync(join(dist, '_routes.json'), 'PRIVATE_ROUTES');
@@ -172,7 +172,7 @@ test('only public static build files are served with exact cache/security and is
   const js = await h.request('/assets/app-AbCdEf12.js'); assert.equal(js.headers['cache-control'], 'public, max-age=31536000, immutable'); assert.equal(js.headers['x-content-type-options'], 'nosniff');
   assert.equal((await h.request('/assets/app-AbCdEf12.js?v=1')).headers['cache-control'], 'no-store');
   assert.equal((await h.request('/pocket-version.json')).headers['cache-control'], 'no-store');
-  const mjs = await h.request('/assets/pdf.worker-AbCdEf12.mjs'); assert.equal(mjs.status, 200); assert.match(mjs.headers['content-type'], /javascript/); assert.equal(mjs.headers['cache-control'], 'no-store');
+  const mjs = await h.request('/assets/pdf.worker.min-AbCdEf12.mjs'); assert.equal(mjs.status, 200); assert.match(mjs.headers['content-type'], /javascript/); assert.equal(mjs.headers['cache-control'], 'no-store');
   const profile = (await h.request('/client-config.js')).bytes.toString(); assert.match(profile, /pocket.example.com/); assert.doesNotMatch(profile, /127\.0\.0\.1|upstreams/);
   assert.match((await h.request('/html-preview-shell')).headers['content-security-policy'], /sandbox allow-scripts/);
   assert.equal((await h.request('/sw.js')).headers['service-worker-allowed'], '/');
@@ -248,7 +248,18 @@ test('Cloudflare and Node wrappers share exact routing/cookie contracts over rea
 
 test('a dependency-free gateway package validates without exposing Pages Worker artifacts or loading native code', t => {
   const dist = publicBuild(t), directory = mkdtempSync(join(tmpdir(), 'pocket-package-')); t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const out = join(directory, 'gateway'); packageRelay({ directory: out, dist });
+  const out = join(directory, 'gateway');
+  assert.throws(() => packageRelay({ directory: out, dist }), /private or unsupported/);
+  assert.equal(existsSync(out), false, 'A rejected private fixture cannot leave a usable partial package');
+  unlinkSync(join(dist, 'private.json'));
+  mkdirSync(join(dist, 'icons'));
+  for (const path of ['.env', 'access.json', 'private.key', 'data.sqlite', 'service.log', 'assets/private.js', 'private-notices.txt', 'icons/private.svg']) {
+    writeFileSync(join(dist, path), 'PRIVATE_CONFIG');
+    assert.throws(() => packageRelay({ directory: out, dist }), /private or unsupported/); assert.equal(existsSync(out), false); unlinkSync(join(dist, path));
+  }
+  writeFileSync(join(dist, 'client-config.js'), 'globalThis.POCKET_CLIENT_CONFIG = {"schemaVersion":1,"defaultMachine":"local","machines":[{"id":"local","label":"My Mac"}],"publicOrigin":null,"localToken":"PRIVATE_CONFIG"};\n');
+  assert.throws(() => packageRelay({ directory: out, dist }), /Invalid Pocket client/); assert.equal(existsSync(out), false); unlinkSync(join(dist, 'client-config.js'));
+  packageRelay({ directory: out, dist });
   const privateConfig = join(directory, 'private.json'); writeFileSync(privateConfig, JSON.stringify({ schemaVersion: 1, port: 4398, dist: join(out, 'public'),
     client: { schemaVersion: 1, defaultMachine: 'one', machines: [{ id: 'one', label: 'One' }], publicOrigin: secondary }, upstreams: { one: 'http://127.0.0.1:24001' } }));
   const report = JSON.parse(execFileSync(process.execPath, [join(out, 'bin/pocket-relay.mjs'), 'validate', '--config', privateConfig], { encoding: 'utf8' }));
@@ -256,8 +267,15 @@ test('a dependency-free gateway package validates without exposing Pages Worker 
   assert.throws(() => readFileSync(join(out, 'public/_worker.js')), /ENOENT/); assert.throws(() => readFileSync(join(out, 'public/_routes.json')), /ENOENT/);
   const archive = join(directory, 'gateway.tar.gz'), archived = archiveRelayPackage(out, archive);
   assert.equal(archived.appleDoubleMembers, 0);
+  assert.deepEqual(archived.paxKeys, []); assert.equal(archived.extendedAttributesIncluded, false);
   const members = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' });
   assert.doesNotMatch(members, /(?:^|\/)\._|__MACOSX/m);
+  assert.doesNotMatch(members, /private\.json|access\.json|\.env|private\.key|data\.sqlite|service\.log/);
+  const manifestPath = join(out, 'public/pocket-version.json'), savedManifest = readFileSync(manifestPath);
+  unlinkSync(manifestPath); writeFileSync(join(out, 'private.key'), 'PRIVATE_CONFIG');
+  assert.throws(() => archiveRelayPackage(out, join(directory, 'missing-manifest.tar.gz')), /ENOENT/);
+  assert.equal(existsSync(join(directory, 'missing-manifest.tar.gz')), false);
+  unlinkSync(join(out, 'private.key')); writeFileSync(manifestPath, savedManifest);
   writeFileSync(join(out, '._unwanted'), 'synthetic metadata');
   assert.throws(() => archiveRelayPackage(out, join(directory, 'bad.tar.gz')), /unsupported metadata/);
 });

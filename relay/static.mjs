@@ -5,9 +5,8 @@ import { readPublicBuildAssetPolicy } from '../bin/prepare-pages.mjs';
 import { serializeClientConfig } from '../shared/client-config.mjs';
 import { publicAssetRequest, publicAssetResponseHeaders } from '../shared/public-asset-cache.mjs';
 import { htmlPreviewShellPath, htmlPreviewShellAlias, interactiveHtmlPolicy } from '../shared/html-runtime-policy.mjs';
+import { isPublicBuildPath } from '../shared/public-build-paths.mjs';
 
-const topLevel = new Set(['index.html', 'offline.html', 'client-config.js', 'theme.js', 'language.js', 'startup.css',
-  'sw.js', 'manifest.webmanifest', 'pocket-version.json', 'html-preview-runtime.js', 'html-preview-shell.html']);
 const types = { '.html': 'text/html; charset=utf-8', '.js': 'application/javascript; charset=utf-8', '.mjs': 'application/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml', '.png': 'image/png',
   '.txt': 'text/plain; charset=utf-8', '.wasm': 'application/wasm', '.woff': 'font/woff', '.woff2': 'font/woff2',
@@ -25,10 +24,7 @@ export function createPublicStatic(config) {
     else {
       const relative = path === '/' ? 'index.html' : path === htmlPreviewShellAlias ? htmlPreviewShellPath.slice(1) : path.slice(1);
       const parts = relative.split('/');
-      if (/%|\\|\0/.test(relative) || parts.some(part => !part || part.startsWith('.')) ||
-          relative.startsWith('_') || !types[extname(relative)] ||
-          !(topLevel.has(relative) || /^[a-z0-9.-]+(?:-LICENSE|-notices|-licenses)\.txt$/i.test(relative) ||
-            ['assets', 'icons'].includes(parts[0]) && !['.json', '.html'].includes(extname(relative))))
+      if (!isPublicBuildPath(relative, paths))
         return new Response(null, { status: 404, headers });
       const file = resolve(root, relative);
       try {
@@ -39,7 +35,7 @@ export function createPublicStatic(config) {
         stream = () => Readable.toWeb(createReadStream(file));
       } catch { return new Response(null, { status: 404, headers }); }
     }
-    headers.set('Content-Type', types[extension]); headers.set('Content-Length', String(size));
+    headers.set('Content-Type', types[extension] || 'text/plain; charset=utf-8'); headers.set('Content-Length', String(size));
     if ([htmlPreviewShellPath, htmlPreviewShellAlias].includes(path)) {
       if (url.search) return new Response(null, { status: 400, headers });
       headers.set('Content-Security-Policy', interactiveHtmlPolicy); headers.delete('X-Frame-Options');
