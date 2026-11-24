@@ -212,6 +212,8 @@ export function makeApp(options = {}) {
       // A private, validated registration admits exactly its transport origin,
       // never the entire Quick Tunnel hostname suffix or an arbitrary header.
       const publicOrigins = new Set(connection.publicOrigin ? [connection.publicOrigin] : []);
+      for (const alias of deployment.additionalPublicOrigins) publicOrigins.add(alias);
+      const declaredHosts = new Set([deployment.publicOrigin, ...deployment.additionalPublicOrigins].filter(Boolean).map(value => new URL(value).hostname));
       if (deployment.publicOrigin && storedConnection.connected === true && storedConnection.publicOrigin) {
         const transport = new URL(storedConnection.publicOrigin);
         if (transport.protocol === "https:" && /^[a-z0-9-]+\.trycloudflare\.com$/.test(transport.hostname) &&
@@ -226,7 +228,7 @@ export function makeApp(options = {}) {
         throw new AppError("无效的转发协议", 403);
       const origin = new URL(`${forwarded || "http"}://${host}`).origin;
       const directLoopback = ["127.0.0.1", "localhost", "[::1]"].includes(base.hostname) && loopbackSocket(req) && !forwarded && !req.headers["cf-connecting-ip"];
-      if (deployment.publicOrigin && publicHosts.has(base.hostname) &&
+      if ((declaredHosts.has(base.hostname) || deployment.publicOrigin && publicHosts.has(base.hostname)) &&
           !directLoopback && !publicOrigins.has(origin)) throw new AppError("不允许的入口协议或端口", 403);
       const protectedRequest =
         url.pathname.startsWith("/api/") || url.pathname === "/client-config.js" ||
@@ -309,7 +311,8 @@ export function makeApp(options = {}) {
       if (method === "GET" && path === "/api/deployment/status") {
         const recorded = auth.config().passwordPolicyMinimum;
         return json(res, 200, { schemaVersion: 1, configured: deployment.configured, machineId,
-          publicOriginConfigured: !!deployment.publicOrigin, allowedHostCount: hosts.size,
+          publicOriginConfigured: !!deployment.publicOrigin, publicEntryConfigured: !!deployment.publicOrigin || deployment.additionalPublicOrigins.length > 0,
+          additionalPublicOriginCount: deployment.additionalPublicOrigins.length, allowedHostCount: hosts.size,
           authentication: { minimumPassphraseLength: auth.minimumPassphraseLength,
             storedPolicyRecorded: recorded !== undefined, storedPolicyMeetsMinimum: recorded === undefined ? null : recorded >= auth.minimumPassphraseLength },
           readiness: { storage: true, source: sourceReady, sourceCheckedAt, desktop: "not_checked", publicEntry: "not_checked" } });

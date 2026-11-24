@@ -55,7 +55,7 @@ npm start
 
 在 Mac 打开 [127.0.0.1:4397](http://127.0.0.1:4397)，读取启动输出指向的口令文件并登录。
 
-手机通过自有 HTTPS 反代或 Tailnet 入口连接。设置与后台运行见[安装指南](docs/SELF_HOSTING.zh-CN.md)，也可[交给 Agent 搭建](docs/SELF_HOSTING.zh-CN.md#让-agent-帮你搭建)。已有安装先看[升级指南](docs/UPGRADING.md)。
+手机通过自有 HTTPS 反代或 Tailnet 入口连接，也可选Cloudflare中继或自有Linux服务器网关，保持原Mac执行。设置与后台运行见[安装指南](docs/SELF_HOSTING.zh-CN.md)，也可[交给 Agent 搭建](docs/SELF_HOSTING.zh-CN.md#让-agent-帮你搭建)。已有安装先看[升级指南](docs/UPGRADING.md)。
 
 ## 文档
 

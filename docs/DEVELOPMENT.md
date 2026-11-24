@@ -13,6 +13,7 @@ Start with the README, compatibility contract, and privacy/security boundaries. 
 | Source and storage | `server/source.mjs`, `server/source-scope.mjs`, `server/history.mjs`, `server/store.mjs`; read Codex sources without changing them, maintain Pocket's own private database |
 | Original desktop control | `server/desktop.mjs`, `server/lifecycle.mjs`, `server/bridge-config.mjs`, `bin/desktop-bridge.py`, `vendor/codex-bridge/`; existing owner/turn/model permissions and persistent receipts |
 | HTTP and optional relay | `server/index.mjs`, `server/deployment-config.mjs`, `edge/worker.mjs`, `bin/tunnel.mjs`; loopback, authentication, Host/Origin/CSRF and registered computer routing |
+| Self-hosted gateway | `relay/`, `shared/relay-policy.mjs`, `bin/pocket-relay.mjs`; public build serving and raw same-origin private-loopback streams without a cloud executor or data store |
 | Files and rendering | `server/attachments.mjs`, `server/message-images.mjs`, `src/MessageMarkdown.tsx`, `src/ImageViewer.tsx`; registered file capabilities and bounded rendering |
 | Setup and service | `bin/pocket.mjs`, `bin/pocket-config.mjs`, `bin/pocket-service.mjs`; private configuration, diagnostics, and owned service lifecycle |
 | Distribution | `bin/package-source.mjs`, `bin/source-privacy.mjs`, `bin/dependency-notices.mjs`; source allowlist, private-value checks and dependency notices |
@@ -34,6 +35,12 @@ The shell retains its explicit Reopen link and current URL through pending resou
 Pages preparation validates the actual version manifest's unique, existing content-hashed JS/CSS files and routes only those exact paths through the Worker. A complete 200 with the matching MIME can receive a single public one-year immutable policy; query variants, ranges, redirects, HTML fallbacks and sensitive response headers cannot. The Worker copies the build's exact global security policy because `_headers` does not apply to its responses. Only its eligible internal ASSETS request drops conditional validators to migrate an old zero-age cache through a checked 200; the browser request, update probes and API conditions remain unchanged. HTML, configuration, version, Service Worker, fixed-name support assets and private data keep their existing routes.
 
 The HTTP-cache regression uses a task-local server and isolated persistent Chromium/WebKit test profiles without Playwright route interception or Service Workers. It compares two separate navigations and resource GET counters, including explicit fresh version checks, then removes the profiles. Intercepted fixtures disable the HTTP cache; the installed WebKit's ephemeral contexts also omitted these cached responses. Neither can establish a warm-cache result, and the test does not establish physical iPhone/PWA process-restart behavior.
+
+## Entry providers and parallel origins
+
+`shared/relay-policy.mjs` shares machine paths, approved headers, cookie names, response identity and timeout classes between Cloudflare and the Node gateway. Pages preparation inlines pure helpers to retain a standalone Worker. Cloudflare keeps its KV/registration/Quick Tunnel rules and the legacy default-machine identity tolerance; the new Node private mapping requires an exact machine response. Node uses raw HTTP(S) streams to preserve compressed bytes/headers, cancels departing reads and keeps forwarded writes uncertain on lost replies without replaying them.
+
+Mac `additionalPublicOrigins` is a private deployment-policy field; it never changes the primary/client origin or public profile. Every declared alias has exact HTTPS/port admission and same-request Host/Origin checks, including alias-only legacy deployments. Retain registered Cloudflare transport compatibility and reject forwarded local bearer. Test with isolated Mac homes and fake cloud targets; live API/config/service switching belongs to the installation owner, with its original data and unknown receipts preserved.
 
 ## Incremental type checking
 

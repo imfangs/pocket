@@ -1,5 +1,7 @@
 # Pocket
 
+Keep the original Mac execution while choosing either the Cloudflare relay or your own Linux server gateway. The [self-hosting guide](docs/SELF_HOSTING.md#self-hosted-linux-gateway) covers public static assets, private per-Mac loopback targets, verified SSH/frp transport and parallel HTTPS entry aliases.
+
 [简体中文](README.md) · English
 
 > **Your Codex, in your pocket.**

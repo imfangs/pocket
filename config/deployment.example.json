@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "publicOrigin": "https://pocket.example.com",
+  "additionalPublicOrigins": ["https://phone.example.com"],
+  "machineId": "desktop",
+  "minimumPassphraseLength": 12
+}

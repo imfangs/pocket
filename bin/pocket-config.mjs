@@ -32,13 +32,14 @@ export function writePrivateJson(path, value, replace = false) {
   writeFileSync(temporary, JSON.stringify(value, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
   renameSync(temporary, path); chmodSync(path, 0o600);
 }
-export function setupPocket({ path = defaultConfigPath, port = 4397, dataDir, codexHome, publicOrigin, label = 'My Mac', machineId = 'local' } = {}) {
+export function setupPocket({ path = defaultConfigPath, port = 4397, dataDir, codexHome, publicOrigin, additionalPublicOrigins, label = 'My Mac', machineId = 'local' } = {}) {
   path = resolve(path);
   if (existsSync(path)) return { path, created: false, ...readPocketConfig(path) };
   const bridgePath = join(dirname(path), 'bridge.json');
   const client = normalizeClientConfig({ ...defaultClientConfig, defaultMachine: machineId, machines: [{ id: machineId, label }], publicOrigin: publicOrigin || null });
   const deployment = { schemaVersion: 1, machineId, minimumPassphraseLength: 12,
-    ...(client.publicOrigin ? { publicOrigin: client.publicOrigin } : {}) };
+    ...(client.publicOrigin ? { publicOrigin: client.publicOrigin } : {}),
+    ...(additionalPublicOrigins === undefined ? {} : { additionalPublicOrigins }) };
   const value = normalizePocketConfig({ schemaVersion: 1, port, dataDir: dataDir || join(homedir(),'Library/Application Support/CodexNavigator'),
     codexHome: codexHome || join(homedir(),'.codex'), client, deployment, bridgeConfig: bridgePath });
   if (!existsSync(bridgePath)) writePrivateJson(bridgePath, readBridgeConfig());

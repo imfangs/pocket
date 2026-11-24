@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "port": 4398,
+  "dist": "/srv/pocket/public",
+  "client": {
+    "schemaVersion": 1,
+    "defaultMachine": "desktop",
+    "machines": [{"id": "desktop", "label": "Desktop"}, {"id": "studio", "label": "Studio"}],
+    "publicOrigin": "https://pocket.example.com"
+  },
+  "upstreams": {
+    "desktop": "http://127.0.0.1:24001",
+    "studio": "http://127.0.0.1:24002"
+  }
+}

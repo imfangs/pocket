@@ -18,6 +18,10 @@ function argumentsOf(args) {
     if (!args[i].startsWith('--')) { positional.push(args[i]); continue; }
     const key=args[i].slice(2);
     if (key==='apply') { values.apply=true; continue; }
+    if (key==='additional-public-origin') {
+      if (!args[i+1] || args[i+1].startsWith('--')) throw new Error('Invalid Pocket CLI option');
+      (values[key] ||= []).push(args[++i]); continue;
+    }
     if (!['config','port','data-dir','codex-home','public-origin','machine-id','label'].includes(key) || !args[i+1] || args[i+1].startsWith('--')) throw new Error('Invalid Pocket CLI option');
     values[key]=args[++i];
   }
@@ -51,7 +55,10 @@ export async function doctor(path) {
     } catch { /* Report a capability gap rather than guessing a future schema. */ } finally { db?.close(); }
   }
   report.checks.sourceSchema=sourceSchema;
-  report.deployment={machineId:value.client.defaultMachine,publicOriginConfigured:!!value.client.publicOrigin,minimumPassphraseLength:normalizeDeploymentConfig(value.deployment).minimumPassphraseLength};
+  const policy = normalizeDeploymentConfig(value.deployment);
+  report.deployment={machineId:value.client.defaultMachine,publicOriginConfigured:!!value.client.publicOrigin,
+    publicEntryConfigured:!!policy.publicOrigin || policy.additionalPublicOrigins.length > 0,
+    additionalPublicOriginCount:policy.additionalPublicOrigins.length,minimumPassphraseLength:policy.minimumPassphraseLength};
   report.version=JSON.parse(readFileSync(fileURLToPath(new URL('../package.json',import.meta.url)),'utf8')).version;
   report.control='not_checked'; report.mobileConnection='not_checked';
   report.ok=report.runtime.macOS && report.runtime.supportedNode && pythonOK && modulesOK && report.checks.desktopApp && sourceSchema && report.checks.builtFrontend;
@@ -62,7 +69,7 @@ export async function main(args=process.argv.slice(2)) {
   const path=values.config ? resolve(values.config) : undefined;
   if (command==='help') { console.log('Pocket: setup | doctor | start | service install/uninstall/status. Use --config /absolute/path/config.json.'); return; }
   if (command==='setup') {
-    const result=setupPocket({ path,port:values.port===undefined?4397:Number(values.port),dataDir:values['data-dir'],codexHome:values['codex-home'],publicOrigin:values['public-origin'],machineId:values['machine-id'],label:values.label });
+    const result=setupPocket({ path,port:values.port===undefined?4397:Number(values.port),dataDir:values['data-dir'],codexHome:values['codex-home'],publicOrigin:values['public-origin'],additionalPublicOrigins:values['additional-public-origin'],machineId:values['machine-id'],label:values.label });
     console.log(JSON.stringify({ok:true,created:result.created,configFile:result.path,next:'npm run build && npm start'})); return;
   }
   if (command==='doctor') { const result=await doctor(path); console.log(JSON.stringify(result)); if(!result.ok) process.exitCode=1; return; }

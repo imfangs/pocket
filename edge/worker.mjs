@@ -1,4 +1,6 @@
 import { htmlPreviewShellPath, htmlPreviewShellAlias, interactiveHtmlPolicy } from "../shared/html-runtime-policy.mjs";
+import { relayRoute, relayRequestHeaders, selectedRelayCookie, relayResponseCookies, validRelayClientVersion, relayTimeoutMs, relayFailureCode, relayMachineMatches, relayStatusAllowed } from "../shared/relay-policy.mjs";
+import { publicAssetRequest, publicAssetResponseHeaders } from "../shared/public-asset-cache.mjs";
 
 const defaultMachine = "local";
 const publicEntryOrigin = null;
@@ -6,34 +8,19 @@ const publicBuildAssetPolicy = { paths: [], headers: {} };
 const publicBuildAssetPaths = new Set(publicBuildAssetPolicy.paths);
 
 export async function servePublicBuildAsset(request, env) {
-  const url = new URL(request.url);
-  const eligible = publicBuildAssetPaths.has(url.pathname) && !url.search &&
-    ['GET', 'HEAD'].includes(request.method) && !request.headers.has('Range') && !request.headers.has('If-Range');
-  const forwardedHeaders = new Headers(request.headers);
   // Migrate a cached max-age=0 response through a verifiable full 200. Keep
   // the browser's original request, fresh-check flags and API ETags unchanged.
-  if (eligible) { forwardedHeaders.delete('If-None-Match'); forwardedHeaders.delete('If-Modified-Since'); }
-  const response = await env.ASSETS.fetch(new Request(request, { headers: forwardedHeaders, redirect: 'manual' }));
-  const headers = new Headers(response.headers);
-  const mime = headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
-  const correctType = url.pathname.endsWith('.css') ? mime === 'text/css'
-    : ['text/javascript', 'application/javascript', 'text/ecmascript', 'application/ecmascript'].includes(mime);
-  const sensitiveCache = /(?:^|,)\s*(?:private|no-store)(?:\s*(?:=|,|$))/i.test(headers.get('Cache-Control') || '');
-  const sensitiveVary = (headers.get('Vary') || '').split(',').some(name =>
-    ['*', 'cookie', 'authorization'].includes(name.trim().toLowerCase()));
-  const immutable = eligible && response.status === 200 && correctType && !response.redirected &&
-    !headers.has('Location') && !headers.has('Content-Range') && !headers.has('Set-Cookie') && !sensitiveCache && !sensitiveVary;
+  const internal = publicAssetRequest(request, publicBuildAssetPaths);
+  const response = await env.ASSETS.fetch(internal.request);
   // _headers does not apply to Worker responses. Preserve its exact global
   // security policy in addition to all upstream representation/Vary headers.
-  for (const [name, value] of Object.entries(publicBuildAssetPolicy.headers)) headers.set(name, value);
-  headers.set('Cache-Control', immutable ? 'public, max-age=31536000, immutable' : 'no-store');
+  const headers = publicAssetResponseHeaders(request, response, internal.eligible, publicBuildAssetPolicy.headers);
   return new Response(request.method === 'HEAD' ? null : response.body, {
     status: response.status, statusText: response.statusText, headers,
   });
 }
 const validMachine = (id) => typeof id === "string" && /^[a-z][a-z0-9-]{0,31}$/.test(id);
 const validVerifier = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
-const machineCookie = (id) => id === defaultMachine ? "navigator_session" : `navigator_session_${id}`;
 const json = (status, data, machineId = defaultMachine) =>
   new Response(JSON.stringify(data), {
     status,
@@ -67,10 +54,7 @@ function matchesVerifier(digest, expected) {
   return difference === 0;
 }
 function selectedCookie(request, machineId) {
-  const name = machineCookie(machineId);
-  const cookie = request.headers.get("Cookie")?.split(";").map((part) => part.trim())
-    .find((part) => part.startsWith(`${name}=`));
-  return cookie === undefined ? null : `navigator_session=${cookie.slice(name.length + 1)}`;
+  return selectedRelayCookie(request.headers.get("Cookie"), machineId, defaultMachine);
 }
 function responseHeaders(response, machineId) {
   const headers = new Headers(response.headers);
@@ -79,10 +63,7 @@ function responseHeaders(response, machineId) {
   const cookies = typeof response.headers.getSetCookie === "function"
     ? response.headers.getSetCookie() : response.headers.getAll("Set-Cookie");
   headers.delete("Set-Cookie");
-  for (const cookie of cookies) {
-    if (cookie.startsWith("navigator_session="))
-      headers.append("Set-Cookie", machineCookie(machineId) + cookie.slice("navigator_session".length));
-  }
+  for (const cookie of relayResponseCookies(cookies, machineId, defaultMachine)) headers.append("Set-Cookie", cookie);
   headers.set("Cache-Control", "no-store");
   headers.set("X-Navigator-Relay", "stable-v1");
   headers.set("X-Pocket-Machine", machineId);
@@ -213,20 +194,18 @@ export default {
       // if a platform-normalized alias reaches it; aliases never gain cache.
       return publicBuildAssetPaths.size ? servePublicBuildAsset(request, env) : env.ASSETS.fetch(request);
     }
-    const explicit = url.pathname === "/api/machines" || url.pathname.startsWith("/api/machines/");
-    const route = explicit ? url.pathname.match(/^\/api\/machines\/([^/]+)(\/.*)$/) : null;
-    const machineId = explicit ? route?.[1] || url.pathname.split("/")[3] || "invalid" : defaultMachine;
+    const policy = relayRoute(url.pathname, request.method, defaultMachine);
+    const { explicit, machineId } = policy;
     const error = (status, message, code = "relay_not_forwarded") => json(status, { error: message, code }, machineId);
     const configuredEntry = env.NAVIGATOR_PUBLIC_ORIGIN || publicEntryOrigin;
     if (configuredEntry ? url.origin !== configuredEntry : !url.hostname.endsWith(".pages.dev"))
       return error(403, "不允许的入口");
     if (url.pathname === "/api/relay/register")
       return registerConnection(request, env, url);
-    if (explicit && (!route || !validMachine(machineId))) return error(400, "Mac 路径无效");
+    if (!policy.valid) return error(400, "Mac 路径无效");
     const config = machineConfig(env, machineId);
     if (config.error) return error(config.status, config.error);
-    const pathname = explicit ? `/api${route[2]}` : url.pathname;
-    const feedbackHook = request.method === "POST" && /^\/api\/feedback\/(?:webhook|relay\/[a-z][a-z0-9-]{0,31}|relay-status\/[a-z][a-z0-9-]{0,31})$/.test(pathname);
+    const { pathname, feedbackHook } = policy;
     const origin = request.headers.get("Origin");
     if (
       (origin && origin !== url.origin) ||
@@ -259,34 +238,19 @@ export default {
       const headers = new Headers();
       // The deployed Worker is a standalone copied file. Keep this narrow
       // route allowlist aligned with shared/read-response.mjs (covered by QA).
-      const conditionalRead = request.method === "GET" && (pathname === "/api/catalog" ||
-        /^\/api\/tasks\/[a-f0-9-]{36}\/(?:transcript|history)$/i.test(pathname));
-      const conditionalSync = request.method === "POST" && pathname === "/api/sync";
-      const videoRead = ["GET", "HEAD"].includes(request.method) && (url.searchParams.get("video") === "1" &&
-        /^\/api\/tasks\/[a-f0-9-]{36}\/files\/[a-f0-9]{64}$/i.test(pathname) ||
-        /^\/api\/tasks\/[a-f0-9-]{36}\/files\/[a-f0-9]{64}\/audio$/i.test(pathname));
-      for (const key of [
-        "Content-Type",
-        ...(feedbackHook ? ["webhook-id", "webhook-timestamp", "webhook-signature"] : ["X-Navigator-Token"]),
-        "Accept",
-        ...(conditionalRead ? ["If-None-Match"] : []),
-        ...(conditionalSync ? ["X-Pocket-Read-Version"] : []),
-        ...(videoRead ? ["Range", "If-Range"] : []),
-      ])
+      const videoRead = policy.videoRead && (url.searchParams.get("video") === "1" || pathname.endsWith('/audio'));
+      for (const key of relayRequestHeaders(policy, { video: videoRead }))
         if (request.headers.has(key))
           headers.set(key, request.headers.get(key));
       // Optional diagnostic metadata, never an authentication or compatibility gate.
       const clientVersion = request.headers.get("X-Pocket-Client-Version");
-      if (!feedbackHook && clientVersion && /^[A-Za-z0-9][A-Za-z0-9._+-]{0,159}$/.test(clientVersion))
+      if (!feedbackHook && validRelayClientVersion(clientVersion))
         headers.set("X-Pocket-Client-Version", clientVersion);
       const cookie = feedbackHook ? null : selectedCookie(request, machineId);
       if (cookie !== null) headers.set("Cookie", cookie);
       if (origin) headers.set("Origin", upstream.origin);
       const target = new URL(pathname + url.search, upstream.origin);
-      const uploading = request.method === "PUT" &&
-        /^\/api\/tasks\/[a-f0-9-]{36}\/attachments\/[a-f0-9-]{36}$/i.test(pathname);
-      const readingHistoryPage = request.method === "GET" && /^\/api\/tasks\/[a-f0-9-]{36}\/transcript-page$/i.test(pathname);
-      const timeout = videoRead ? null : AbortSignal.timeout(uploading ? 180000 : readingHistoryPage ? 45000 : 20000);
+      const timeout = videoRead ? null : AbortSignal.timeout(relayTimeoutMs(policy));
       // A reader leaving the page withdraws its own GET. Writes keep their
       // original outcome/timeout contract: disconnect is never non-delivery.
       const readSignal = ["GET", "HEAD"].includes(request.method) && request.signal;
@@ -303,21 +267,18 @@ export default {
       };
       const response = videoRead ? await fetchVideo(target, upstreamOptions, request.signal) : await fetch(target, upstreamOptions);
       const upstreamMachine = response.headers.get("X-Pocket-Machine");
-      if (upstreamMachine !== machineId && (machineId !== defaultMachine || upstreamMachine !== null)) {
+      if (!relayMachineMatches(upstreamMachine, machineId, { allowLegacyDefault: true, defaultMachine })) {
         if (videoRead) await response.body?.cancel().catch(() => {});
         return error(503, "Mac 连接身份不匹配，请重新连接", "relay_unavailable");
       }
-      if (
-        response.status >= 500 ||
-        (response.status >= 300 && response.status < 400 && !(conditionalRead && response.status === 304))
-      ) {
+      if (!relayStatusAllowed(response.status, policy)) {
         if (videoRead) await response.body?.cancel().catch(() => {});
         return error(503, "Mac 暂时不可达，请稍后重试", "relay_unavailable");
       }
       return new Response(response.body, { status: response.status, statusText: response.statusText,
         headers: responseHeaders(response, machineId) });
     } catch {
-      return error(503, "暂时无法连接 Mac，请稍后重试", forwarded ? "relay_unavailable" : "relay_not_forwarded");
+      return error(503, "暂时无法连接 Mac，请稍后重试", relayFailureCode(forwarded));
     }
   },
 };

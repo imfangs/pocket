@@ -138,6 +138,34 @@ POCKET_CONFIG="$PWD/.local/pocket/config.json" node bin/access.mjs set --stdin
 
 ## 高级中继与既有私有配置
 
+### 自有 Linux 服务器网关
+
+Cloudflare 与自有服务器是独立入口 provider。服务器只托管公共构建并经每台 Mac 的私有 loopback 端口转发同源 API；Codex、模型、会话数据库与执行者继续在原 Mac。网关只需 Node.js 26 内置模块，不在 Linux 安装 npm 依赖、SQLite、Python 或 Codex。
+
+```sh
+npm run build
+node bin/package-relay.mjs --dist /absolute/public-build --out /absolute/new/relay-package
+node bin/pocket-relay.mjs validate --config /absolute/private/relay.json
+node bin/pocket-relay.mjs start --config /absolute/private/relay.json
+```
+
+按 `config/relay-server.example.json` 设置 HTTPS origin、公开机器标签与每机私有 literal loopback 目标，实际配置放公共目录与 Git 外。Node 仅绑定127.0.0.1，由你已有的可信 TLS 反代终止 HTTPS并覆盖Host/X-Forwarded-Proto；清除外来Forwarded/CDN身份，不把local bearer或浏览器Authorization送到Mac。每台Mac响应machine ID严格匹配，Cookie/CSRF/反馈签名/条件读取/回执/压缩原字节与Range渐进流保持。静态只读经过验证的public dist，复用精确hash JS/CSS缓存与安全头；不暴露Pages Worker/routes、私有配置或穿越路径，不落请求/响应正文日志。
+
+成熟SSH反向隧道可先复用。每机独立受限key/account、独立仅loopback数据端口：
+
+```sh
+ssh -NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
+  -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes \
+  -i /absolute/private/machine-key \
+  -R 127.0.0.1:24001:127.0.0.1:4397 tunnel-user@relay.example.com
+```
+
+先经可信渠道核host-key。服务器保GatewayPorts=no，对该账户仅允许remote forwarding，PermitListen只给分配的loopback端口，禁shell/PTY/agent/X11；key行可用 `restrict,port-forwarding,permitlisten="127.0.0.1:24001"`，转发方向仍由sshd账户策略限制，不复用管理员全权限key。frp可作为替代：固定版本与校验过的artifact，启用并强制TLS、验证服务端证书（useSystemCa/trustedCA），每机独立token/listener和单一loopback data port，不公开admin或skip TLS。重连服务保留原Mac API，不创建替代executor。反代Caddy示例与更多细节见[英文同节](SELF_HOSTING.md#self-hosted-linux-gateway)。
+
+并行保留旧入口时，升级Mac API后仅在私人deployment策略添加 `additionalPublicOrigins`（最多8个去重bare HTTPS origin）；primary/client origin、数据与认证保持，legacy aliases-only也可用。刻意保留仍需的本地allowedHosts与活动CF登记。每个别名仍按精确HTTPS/port与本次Host对应Origin校验，primary Host配secondary Origin的POST拒绝；不以allowedHosts绕过HTTPS。新公网口令12字符下限，旧口令/session不强改。新origin拥有独立Cookie/IDB/SW，需要独立登录与验手机。新安装setup可重复传 `--additional-public-origin https://phone.example.com`；已有配置仍不被setup覆盖。
+
+先用隔离双fakeMac验证，再验实际隧道、TLS、匿名401、机器身份和认证只读链路。真实域名、云账户/接入条件、证书与付款留在私人部署，由实际授权推进；只有真实手机—服务器—Mac测量才能证明提速，保原provider回退。
+
 直接 HTTPS 是最短自部署路径。Cloudflare 中继属于可选高级适配器，你需要自己的 Pages 项目、KV、登记凭据、公共客户端 profile 和域名。日常使用优先稳定命名隧道或私有反代；Quick Tunnel 没有可用性保证。
 
 `POCKET_CLIENT_CONFIG=/absolute/public-profile.json npm run build:pages` 使用经校验的公共 profile 构建。旧 Quick Tunnel 连接器使用基于 `config/relay.example.json` 的自有 `NAVIGATOR_RELAY_CONFIG`、`NAVIGATOR_MACHINE_ID`，并从 PATH 找到 cloudflared 或通过 `CLOUDFLARED` 指定。`NAVIGATOR_API_ORIGIN` 可选择另一个裸 loopback HTTP 端口。登记秘密留在私人存储；提供源码不代表已有托管中继服务。
@@ -159,6 +187,8 @@ POCKET_CONFIG="$PWD/.local/pocket/config.json" node bin/access.mjs set --stdin
 先验证本机 /api/health、未登录 /api/catalog 返回401及登录后列表/正文读取。口令只在本机使用，对话和日志只给文件位置。如有我的既有 HTTPS 授权，完成同源反代和手机登录；保持 loopback 与认证、Host、Origin、CSRF 校验。真实发送只用我授权的测试会话，未知结果先查原回执，不能换编号重发。
 
 需要后台服务时先停止前台进程，再用 node bin/pocket.mjs service install --apply，回读 service status；停止并卸载自有后台服务用 service uninstall --apply，数据保留。最后报告版本、入口、配置/数据/口令文件位置、已验证与未验证项，以及停止、备份和恢复方式。
+
+如果我选择自有Linux入口，读取网关节，冻结公共构建并配置私有loopback机器映射和成熟受验证SSH/frp连接。保原provider与Mac执行/数据；升级后只加明确HTTPS别名、不改primary/client身份，拒交叉Origin与转发local bearer。先隔离验证双机、压缩/流/取消/未知回执，再验实际HTTPS只读；不自动采购、更改其他站点或发送真实任务。
 ```
 
 </details>

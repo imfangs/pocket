@@ -34,19 +34,23 @@ function publicOrigin(value) {
 // The old default remains for existing installations; explicit files are fail-closed.
 export function normalizeDeploymentConfig(value) {
   if (value === undefined) return Object.freeze({ configured: false, publicOrigin: null,
-    allowedHosts: Object.freeze(legacyHosts), machineId: null, minimumPassphraseLength: 4 });
+    additionalPublicOrigins: Object.freeze([]), allowedHosts: Object.freeze(legacyHosts), machineId: null, minimumPassphraseLength: 4 });
   if (!value || typeof value !== "object" || Array.isArray(value) || value.schemaVersion !== 1 ||
-      Object.keys(value).some(key => !["schemaVersion", "publicOrigin", "allowedHosts", "machineId", "minimumPassphraseLength"].includes(key))) fail();
+      Object.keys(value).some(key => !["schemaVersion", "publicOrigin", "additionalPublicOrigins", "allowedHosts", "machineId", "minimumPassphraseLength"].includes(key))) fail();
   const origin = value.publicOrigin === undefined ? null : publicOrigin(value.publicOrigin);
+  const aliases = value.additionalPublicOrigins === undefined ? [] : value.additionalPublicOrigins;
+  if (!Array.isArray(aliases) || aliases.length > 8) fail();
+  const additionalPublicOrigins = [...new Set(aliases.map(publicOrigin))].filter(alias => alias !== origin);
   const machineId = value.machineId === undefined ? null : value.machineId;
   if (machineId !== null && (typeof machineId !== "string" || !machinePattern.test(machineId))) fail();
   const supplied = value.allowedHosts === undefined ? [] : value.allowedHosts;
   if (!Array.isArray(supplied) || supplied.length > 32) fail();
-  const minimum = value.minimumPassphraseLength === undefined ? (origin ? 12 : 4) : value.minimumPassphraseLength;
-  if (!Number.isInteger(minimum) || minimum < (origin ? 12 : 4) || minimum > 128) fail();
-  const hosts = [...loopbackHosts, ...supplied.map(hostname), ...(origin ? [new URL(origin).hostname] : [])];
+  const publicPolicy = origin || additionalPublicOrigins.length > 0;
+  const minimum = value.minimumPassphraseLength === undefined ? (publicPolicy ? 12 : 4) : value.minimumPassphraseLength;
+  if (!Number.isInteger(minimum) || minimum < (publicPolicy ? 12 : 4) || minimum > 128) fail();
+  const hosts = [...loopbackHosts, ...supplied.map(hostname), ...[origin, ...additionalPublicOrigins].filter(Boolean).map(value => new URL(value).hostname)];
   return Object.freeze({ configured: true, publicOrigin: origin, allowedHosts: Object.freeze([...new Set(hosts)]),
-    machineId, minimumPassphraseLength: minimum });
+    additionalPublicOrigins: Object.freeze(additionalPublicOrigins), machineId, minimumPassphraseLength: minimum });
 }
 
 export function readDeploymentConfig(path = process.env.NAVIGATOR_DEPLOYMENT_CONFIG) {

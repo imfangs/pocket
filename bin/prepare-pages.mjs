@@ -60,7 +60,13 @@ export function buildWorkerSource(profile=defaultClientConfig, assetPolicy={path
   if (!source.includes(policyImport)) throw new Error('Worker HTML policy contract changed');
   const assetPolicyDeclaration = 'const publicBuildAssetPolicy = { paths: [], headers: {} };';
   if (!source.includes(assetPolicyDeclaration)) throw new Error('Worker public asset policy contract changed');
-  return source.replace(policyImport, `const htmlPreviewShellPath = ${JSON.stringify(htmlPreviewShellPath)};\nconst htmlPreviewShellAlias = ${JSON.stringify(htmlPreviewShellAlias)};\nconst interactiveHtmlPolicy = ${JSON.stringify(interactiveHtmlPolicy)};`)
+  let compiled = source;
+  for (const module of ['relay-policy', 'public-asset-cache']) {
+    const importLine = new RegExp('^import \\{[^\\n]+\\} from "\\.\\./shared/' + module + '\\.mjs";\\n', 'm');
+    if (!importLine.test(compiled)) throw new Error('Worker shared policy contract changed');
+    compiled = compiled.replace(importLine, readFileSync(new URL('../shared/' + module + '.mjs', import.meta.url), 'utf8').replace(/^export /gm, '') + '\n');
+  }
+  return compiled.replace(policyImport, `const htmlPreviewShellPath = ${JSON.stringify(htmlPreviewShellPath)};\nconst htmlPreviewShellAlias = ${JSON.stringify(htmlPreviewShellAlias)};\nconst interactiveHtmlPolicy = ${JSON.stringify(interactiveHtmlPolicy)};`)
     .replace(assetPolicyDeclaration, `const publicBuildAssetPolicy = ${JSON.stringify(assetPolicy)};`)
     .replace('const defaultMachine = "local";',`const defaultMachine = ${JSON.stringify(profile.defaultMachine)};`)
     .replace('const publicEntryOrigin = null;',`const publicEntryOrigin = ${JSON.stringify(profile.publicOrigin)};`);
