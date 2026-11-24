@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -97,15 +97,20 @@ test('canonical .html redirection remains an internal same-origin shell read', a
   }
 });
 
-test('prepared Worker is standalone, has the exact shared policy and routes only the isolated shell additionally', async t => {
+test('prepared Worker is standalone and retains the isolated shell beside exact public build routes', async t => {
   const source = buildWorkerSource(); assert.doesNotMatch(source, /import .*html-runtime-policy/);
   assert.ok(source.includes(JSON.stringify(interactiveHtmlPolicy)));
   const compiled = (await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'))).default;
   const reply = await compiled.fetch(new Request(origin + htmlPreviewShellPath), { ASSETS: { fetch: async () => new Response('bootstrap', { headers: { 'Content-Security-Policy': strict } }) } });
   assert.equal(reply.headers.get('content-security-policy'), interactiveHtmlPolicy);
   const folder = mkdtempSync(join(tmpdir(), 'pocket-html-worker-')); t.after(() => rmSync(folder, { recursive: true, force: true }));
+  mkdirSync(join(folder, 'assets'));
+  writeFileSync(join(folder, 'assets/boot-AbCdEf12.js'), 'export const ready = true;');
+  writeFileSync(join(folder, 'pocket-version.json'), JSON.stringify({ id: 'a'.repeat(64), assets: ['/assets/boot-AbCdEf12.js'] }));
+  writeFileSync(join(folder, 'index.html'), '<meta name="pocket-build" content="' + 'a'.repeat(64) + '">');
+  writeFileSync(join(folder, '_headers'), readFileSync(new URL('../public/_headers', import.meta.url)));
   preparePages({ directory: folder });
-  assert.deepEqual(JSON.parse(readFileSync(join(folder, '_routes.json'))), { version: 1, include: ['/api/*', htmlPreviewShellPath, htmlPreviewShellAlias], exclude: [] });
+  assert.deepEqual(JSON.parse(readFileSync(join(folder, '_routes.json'))), { version: 1, include: ['/api/*', htmlPreviewShellPath, htmlPreviewShellAlias, '/assets/boot-AbCdEf12.js'], exclude: [] });
 });
 
 test('Node static shell and its alias share the isolated policy while app, runtime assets and authenticated APIs remain strict', async t => {

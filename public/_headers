@@ -1,3 +1,5 @@
+# Worker-routed build assets copy this security policy and validate the exact
+# manifest JS/CSS response before enabling immutable caching.
 /*
   Referrer-Policy: no-referrer
   X-Content-Type-Options: nosniff

@@ -2,6 +2,35 @@ import { htmlPreviewShellPath, htmlPreviewShellAlias, interactiveHtmlPolicy } fr
 
 const defaultMachine = "local";
 const publicEntryOrigin = null;
+const publicBuildAssetPolicy = { paths: [], headers: {} };
+const publicBuildAssetPaths = new Set(publicBuildAssetPolicy.paths);
+
+export async function servePublicBuildAsset(request, env) {
+  const url = new URL(request.url);
+  const eligible = publicBuildAssetPaths.has(url.pathname) && !url.search &&
+    ['GET', 'HEAD'].includes(request.method) && !request.headers.has('Range') && !request.headers.has('If-Range');
+  const forwardedHeaders = new Headers(request.headers);
+  // Migrate a cached max-age=0 response through a verifiable full 200. Keep
+  // the browser's original request, fresh-check flags and API ETags unchanged.
+  if (eligible) { forwardedHeaders.delete('If-None-Match'); forwardedHeaders.delete('If-Modified-Since'); }
+  const response = await env.ASSETS.fetch(new Request(request, { headers: forwardedHeaders, redirect: 'manual' }));
+  const headers = new Headers(response.headers);
+  const mime = headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
+  const correctType = url.pathname.endsWith('.css') ? mime === 'text/css'
+    : ['text/javascript', 'application/javascript', 'text/ecmascript', 'application/ecmascript'].includes(mime);
+  const sensitiveCache = /(?:^|,)\s*(?:private|no-store)(?:\s*(?:=|,|$))/i.test(headers.get('Cache-Control') || '');
+  const sensitiveVary = (headers.get('Vary') || '').split(',').some(name =>
+    ['*', 'cookie', 'authorization'].includes(name.trim().toLowerCase()));
+  const immutable = eligible && response.status === 200 && correctType && !response.redirected &&
+    !headers.has('Location') && !headers.has('Content-Range') && !headers.has('Set-Cookie') && !sensitiveCache && !sensitiveVary;
+  // _headers does not apply to Worker responses. Preserve its exact global
+  // security policy in addition to all upstream representation/Vary headers.
+  for (const [name, value] of Object.entries(publicBuildAssetPolicy.headers)) headers.set(name, value);
+  headers.set('Cache-Control', immutable ? 'public, max-age=31536000, immutable' : 'no-store');
+  return new Response(request.method === 'HEAD' ? null : response.body, {
+    status: response.status, statusText: response.statusText, headers,
+  });
+}
 const validMachine = (id) => typeof id === "string" && /^[a-z][a-z0-9-]{0,31}$/.test(id);
 const validVerifier = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 const machineCookie = (id) => id === defaultMachine ? "navigator_session" : `navigator_session_${id}`;
@@ -179,7 +208,11 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if ([htmlPreviewShellPath, htmlPreviewShellAlias].includes(url.pathname)) return serveHtmlPreviewShell(request, env);
-    if (!url.pathname.startsWith("/api/")) return env.ASSETS.fetch(request);
+    if (!url.pathname.startsWith("/api/")) {
+      // Only exact manifest routes activate this prepared Worker. Fail closed
+      // if a platform-normalized alias reaches it; aliases never gain cache.
+      return publicBuildAssetPaths.size ? servePublicBuildAsset(request, env) : env.ASSETS.fetch(request);
+    }
     const explicit = url.pathname === "/api/machines" || url.pathname.startsWith("/api/machines/");
     const route = explicit ? url.pathname.match(/^\/api\/machines\/([^/]+)(\/.*)$/) : null;
     const machineId = explicit ? route?.[1] || url.pathname.split("/")[3] || "invalid" : defaultMachine;
