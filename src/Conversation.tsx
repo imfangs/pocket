@@ -10,6 +10,9 @@ import QuestionPrompts from "./QuestionPrompts";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ArchiveRestore, ArrowDown, ChevronDown, RefreshCw, Send, LoaderCircle } from "lucide-react";
 import { api } from "./api";
+import { useCodexQueue } from "./codexQueue";
+import { CodexQueueReceipts } from "./CodexQueueReceipts";
+import { captureDraft } from "./draftTransaction";
 import { readableRequestError } from "./requestError";
 import "./conversation-recovery.css";
 import "./message-region-focus.css";
@@ -122,6 +125,7 @@ export default function Conversation({
   const [attachmentError, setAttachmentError] = useState("");
   const [attachmentRecoveryError, setAttachmentRecoveryError] = useState("");
   const [recoveringAttachments, setRecoveringAttachments] = useState(false);
+  const checkingNativeDraft = useRef(false);
   // Only a known cancelled-queue recovery or capacity limit needs the larger
   // attachment area. A failed draft-list GET does not prove any files exist.
   const [attachmentRecoveryNeeded, setAttachmentRecoveryNeeded] = useState(false);
@@ -396,6 +400,11 @@ export default function Conversation({
     };
   }, []);
   const targetAvailable = !thread.archived && !thread.missing && !managementBlocked;
+  const codexQueue = useCodexQueue(thread.id, runScope, history?.codexQueueSupported === true, online);
+  const newCodexText = codexQueue.available && targetAvailable && !thread.sourceExcluded && !thread.separator &&
+    !draft.requestId && !attachments.length && !!draft.text.trim();
+  const uncertainSameText = newCodexText && codexQueue.items.some(row => row.text === draft.text.trim() &&
+    (codexQueue.busy.has(row.requestId) || row.status === "pending" || row.status === "unknown"));
   useEffect(() => {
     if (!targetAvailable) return;
     let active = true;
@@ -706,8 +715,18 @@ export default function Conversation({
   };
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (sending || (!draft.requestId && ((!draft.text.trim() && !attachments.length) || attachments.length > MAX_ATTACHMENTS ||
+    if (sending || checkingNativeDraft.current || codexQueue.preparing || (!draft.requestId && ((!draft.text.trim() && !attachments.length) || attachments.length > MAX_ATTACHMENTS ||
       attachments.some(item => item.status === "removing" || item.deletePending)))) return;
+    if (!draft.requestId && !attachments.length && codexQueue.items.some(row => row.status === "unknown" || row.status === "pending")) {
+      const original = captureDraft(drafts, thread.id);
+      const generation = readViewGeneration.current;
+      checkingNativeDraft.current = true;
+      try {
+        const existing = await codexQueue.matchUnknown(draft.text.trim());
+        if (!original.current() || generation !== readViewGeneration.current || runScopeRef.current !== runScope) return;
+        if (existing) { await codexQueue.check(existing); return; }
+      } finally { checkingNativeDraft.current = false; }
+    }
     earlierWindow.leave();
     const release = holdReload();
     setSending(true);
@@ -982,6 +1001,7 @@ export default function Conversation({
           disabled={loading || !!historyError || !targetAvailable || !history?.canSend} drafts={drafts} refresh={load} presentationStore={questionStore} />}
         <SubmittedQueryCards items={visibleSubmissions} inlineTargets={earlier.active ? emptyQueryTargets : queryTargets} connecting={connecting || history?.source !== "desktop"} paused={!!history?.queuePaused}
           disabled={!online || managementBlocked} suppressNetworkErrors={!!historyError || connectionFailed || !online} check={checkSubmitted} dismiss={requestId => uploadSubmissions.dismiss(thread.id, requestId)} restore={restoreSubmitted} uploadActions={uploadActions} />
+        <CodexQueueReceipts {...codexQueue} messages={shownMessages} online={online} />
         {activityTurn && activityAvailable && <ConversationActivity key={activityKey} turnId={activityTurn} working={working}
           feedbackAt={activityFeedbackAt} authorityAt={activityAuthorityAt} refresh={load}
           onLayoutChange={prepareActivityLayout} onAuthorityChange={receiveRunAuthority} />}
@@ -1094,6 +1114,17 @@ export default function Conversation({
           </button>
           <ContextStatus threadId={thread.id} history={compatibilityCode && history ? { ...history, canCompact: false, canAttemptCompact: false } : history}
             compact={composer.compact} disabled={!online || thread.archived || thread.missing || managementBlocked} refresh={load} onInteractionChange={setContextInteraction} />
+          {newCodexText && <Button type="button" className="codex-queue-action" variant="soft"
+            disabled={composer.composing || sending || restoring || codexQueue.preparing}
+            onMouseDown={event => { if (event.button === 0 && !composer.composing) event.preventDefault(); }}
+            onClick={() => {
+              if (composer.composing || sending || restoring || codexQueue.preparing) return;
+              const original = captureDraft(drafts, thread.id);
+              const generation = readViewGeneration.current;
+              const owns = () => original.current() && generation === readViewGeneration.current && runScopeRef.current === runScope;
+              earlierWindow.leave(); nearBottom.current = true;
+              void codexQueue.add(draft.text, owns, () => { if (owns()) updateDraft({ text: "" }); });
+            }}>{uncertainSameText ? t("核对 Codex 入队") : t("加入 Codex 队列")}</Button>}
           <Button
             className="primary"
             type={restoreOnlyAction || connectionOnlyAction ? "button" : "submit"}
@@ -1106,14 +1137,14 @@ export default function Conversation({
             }}
             onClick={restoreOnlyAction ? () => { void restore(); } : retryConnection ? () => { void inputConnection.current?.request(true); } : undefined}
             disabled={
-              restoreOnlyAction ? !online || thread.missing || managementBlocked || restoring || sending : connectionOnlyAction ? !online || connecting || preconnectBlocked : sending || restoring ||
+              restoreOnlyAction ? !online || thread.missing || managementBlocked || restoring || sending : connectionOnlyAction ? !online || connecting || preconnectBlocked : sending || restoring || codexQueue.preparing || uncertainSameText ||
               !online ||
               (!draft.requestId && (!hasComposerContent || attachments.length > MAX_ATTACHMENTS || attachments.some(item => item.status === "removing" || item.deletePending) ||
                 (enqueue ? !canQueue : !targetAvailable || !history?.canSend)))
             }
           >
             {restoring || connectionOnlyAction && connecting ? <AppIcon icon={LoaderCircle} kind="action" className="composer-connection-spinner" aria-hidden="true" /> : restoreOnlyAction ? <AppIcon icon={ArchiveRestore} kind="action" aria-hidden="true" /> : connectionOnlyAction ? <AppIcon icon={RefreshCw} kind="action" aria-hidden="true" /> : <AppIcon icon={Send} kind="action" />}
-            {restoreOnlyAction ? restoring ? t("取消归档中…") : t("取消归档") : connectionOnlyAction ? connecting ? t("连接中…") : t("重试连接") : sending ? t("提交中…") : draft.requestId ? t("核对发送状态") : managementBlocked ? t("暂不可发送") : sendAndConnect ? t("发送") : enqueue ? t("加入队列") : t("发送")}
+            {restoreOnlyAction ? restoring ? t("取消归档中…") : t("取消归档") : connectionOnlyAction ? connecting ? t("连接中…") : t("重试连接") : sending ? t("提交中…") : draft.requestId ? t("核对发送状态") : managementBlocked ? t("暂不可发送") : newCodexText && enqueue ? t("留在 Pocket 待发") : sendAndConnect ? t("发送") : enqueue ? t("加入队列") : t("发送")}
           </Button>
         </div>
       </form>

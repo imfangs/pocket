@@ -44,6 +44,7 @@ export type History = {
   runtime: string;
   canSend: boolean;
   canQueue?: boolean;
+  codexQueueSupported?: boolean;
   canAttemptSend?: boolean;
   hint: string;
   hasMore?: boolean;

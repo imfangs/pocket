@@ -32,6 +32,8 @@ Pocket reports an unavailable desktop connection and preserves the original requ
 
 ## Known product limits
 
+On a Mac with the optional official Codex text queue enabled, **Add to Codex queue** sends a new text message to the original conversation's native queue. The desktop picks it up when that conversation is loaded and ready. A busy conversation waits for its current turn to finish. A cold or interrupted conversation can require opening or continuing it in the desktop app. Pocket reports the native queue receipt separately from the matching user item in a turn. Live status, steering, stopping, approvals and attachments retain their own capability requirements. The bundled CLI used for the queue integration was `0.171.0-alpha.13`.
+
 - Pocket outbox and desktop queue are separate. An accepted submission is not proof that a model turn completed; unconfirmed results must be checked by the original request ID before replay.
 - Pocket reading watermarks are browser/origin, machine and source scoped. Native read-state writeback is not stable; cross-phone read synchronization is unavailable. Clearing site data or reinstalling the PWA loses browser state.
 - Rename, creation, approvals, questions, stop and model-setting controls depend on the original desktop's available capabilities. Pocket does not advertise cross-model switching.

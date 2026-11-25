@@ -6,7 +6,8 @@ import { createHarness, engines, ids, refresh } from './fixture.mjs';
 import { runScenario } from './scenario.mjs';
 const results = [];
 after(() => {
-  const path = resolve(process.env.POCKET_SUBMISSION_READ_REPORT || '.local/qa/activity-and-send-2026-11-15/ui/receipt-browser.json');
+  if (!process.env.POCKET_SUBMISSION_READ_REPORT) return;
+  const path = resolve(process.env.POCKET_SUBMISSION_READ_REPORT);
   mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, JSON.stringify({ scenarios: results }, null, 2));
 });
 

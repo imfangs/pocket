@@ -11,6 +11,7 @@ import { NavigatorStore, AppError } from "./store.mjs";
 import { readCodexSource } from "./source.mjs";
 import { AccessControl, readConnection } from "./auth.mjs";
 import { DesktopService } from "./desktop.mjs";
+import { OfficialQueue } from "./official-queue.mjs";
 import { ReadStateService } from "./read-state.mjs";
 import { PocketContentService, POCKET_CONTENT } from "./pocket-content.mjs";
 import { HistoryPageReader } from "./history.mjs";
@@ -85,6 +86,7 @@ export function makeApp(options = {}) {
     { openThread, connectionTimeoutMs: options.connectionTimeoutMs, connectionPollMs: options.connectionPollMs, attachmentOptions: options.attachments },
   );
   const modernControl = desktop.modernControl;
+  const officialQueue = new OfficialQueue(store, desktop, codexHome, options.officialQueue);
   const unsupportedCoreControl = async () => ({ ok: false, sent: false, status: 'unavailable', code: 'core_operation_unsupported' });
   const readState = new ReadStateService(store, codexHome, { ...options.readState,
     ...(modernControl ? { write: unsupportedCoreControl } : {}) });
@@ -474,6 +476,11 @@ export function makeApp(options = {}) {
       const taskConnection = path.match(/^\/api\/tasks\/([a-f0-9-]{36})\/connection$/i);
       if (taskConnection && method === "GET")
         return json(res, 200, desktop.connection(taskConnection[1]));
+      const codexQueue = path.match(/^\/api\/tasks\/([a-f0-9-]{36})\/codex-queue(?:\/([a-f0-9-]{36}))?$/i);
+      if (codexQueue && method === "GET")
+        return json(res, 200, codexQueue[2] ? await officialQueue.check(codexQueue[1], codexQueue[2]) : await officialQueue.list(codexQueue[1]));
+      if (codexQueue && !codexQueue[2] && method === "POST")
+        return json(res, 200, await officialQueue.add(codexQueue[1], await body(req, 70000)));
       const threadAutomations = path.match(/^\/api\/tasks\/([a-f0-9-]{36})\/automations$/i);
       if (threadAutomations && method === "GET") {
         store.thread(threadAutomations[1]);
@@ -486,7 +493,8 @@ export function makeApp(options = {}) {
         notifications.watch(history[1], data);
         res.setHeader("Server-Timing", `desktop_history;dur=${(performance.now() - start).toFixed(1)}`);
         const thread = store.thread(history[1]);
-        return sendCatalog(res, files.attach(thread, images.attach(thread, data)), req.headers["accept-encoding"], { path, method, machineId, headers: req.headers });
+        const result = officialQueue.advertised(thread.id) ? { ...data, codexQueueSupported: true } : data;
+        return sendCatalog(res, files.attach(thread, images.attach(thread, result)), req.headers["accept-encoding"], { path, method, machineId, headers: req.headers });
       }
       const historyPage = path.match(/^\/api\/tasks\/([a-f0-9-]{36})\/transcript-page$/i);
       if (historyPage && method === "GET") {

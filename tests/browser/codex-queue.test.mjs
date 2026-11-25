@@ -1,0 +1,101 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHarness, engines, ids, refresh } from './fixture.mjs';
+
+const formInput = page => page.getByRole('textbox', { name: '发送消息', exact: true });
+const queueAction = page => page.getByRole('button', { name: '加入 Codex 队列', exact: true });
+const disconnected = { source: 'rollout', runtime: 'unavailable', canSend: false, canAttemptSend: false,
+  connection: { status: 'failed', code: 'desktop_disconnected', checkedAt: Date.now() } };
+
+for (const engine of engines) {
+  test(`${engine}: a new text uses the native queue once and checks its receipt after a lost reply`, { timeout: 40000 }, async t => {
+    const h = await createHarness(engine, { width: 375 }); t.after(() => h.close());
+    // First visit an older service: the control cannot be inferred from saved history.
+    h.patchHistory(ids.regular, disconnected);
+    const page = await h.open(); await page.getByText('已有的合成回复', { exact: true }).waitFor();
+    const requests = [], reads = []; let row, status = 'native_queued', available = true;
+    const text = 'Only the original Codex queue should receive this';
+    await page.route('**/codex-queue**', async route => {
+      const req = route.request(), path = new URL(req.url()).pathname;
+      const json = (value, code = 200) => route.fulfill({ status: code, contentType: 'application/json', body: JSON.stringify(value) });
+      if (req.method() === 'POST') {
+        const input = req.postDataJSON(); requests.push(input);
+        row = { ...input, status: 'native_queued' };
+        return route.abort('failed'); // The backend persisted the original request; the browser lost the response.
+      }
+      if (path.endsWith('/codex-queue')) return json({ available, items: row ? [row] : [] });
+      reads.push(path.split('/').at(-1));
+      if (status === 'missing') return json({ error: 'No receipt' }, 404);
+      row = { ...row, status, ...(status === 'accepted' ? { turnId: 'a7100000-0000-4000-8000-000000000007', text: '' } : {}) };
+      return json(row);
+    });
+    const input = formInput(page);
+    await input.fill(text); assert.equal(await queueAction(page).count(), 0);
+    h.patchHistory(ids.regular, { ...disconnected, codexQueueSupported: true }); await refresh(page);
+    const action = queueAction(page); await action.waitFor();
+    await input.dispatchEvent('compositionstart'); assert.equal(await action.isDisabled(), true);
+    await input.dispatchEvent('compositionend'); await action.click();
+    await page.getByText('Codex 队列回执待核对', { exact: true }).waitFor();
+    assert.equal(await input.inputValue(), text, 'An unconfirmed request keeps its original draft');
+    assert.equal(requests.length, 1);
+    assert.deepEqual(Object.keys(requests[0]).sort(), ['requestId','text']);
+    assert.equal(requests[0].text, text); assert.match(requests[0].requestId, /^[a-f0-9-]{36}$/);
+    const id = requests[0].requestId;
+    const card = page.locator(`[data-codex-request="${id}"]`);
+    await input.fill('An independent new draft');
+    await card.getByRole('button', { name: '核对状态' }).click();
+    await card.getByText('已加入 Codex 队列，等待桌面接收').waitFor();
+    assert.equal(await input.inputValue(), 'An independent new draft');
+    status = 'missing';
+    await card.getByRole('button', { name: '核对状态' }).click();
+    await card.getByText('暂未查到新的回执，可以稍后再核对。').waitFor();
+    assert.equal(await card.getByText('原会话已接收').count(), 0);
+    await input.fill('');
+    available = false; // Receipts remain checkable with admission closed and across a page reload.
+    await page.reload(); await card.getByText('已加入 Codex 队列，等待桌面接收').waitFor();
+    await input.fill('Fresh text while disabled'); assert.equal(await queueAction(page).count(), 0);
+    status = 'accepted'; await card.getByRole('button', { name: '核对状态' }).click();
+    await card.getByText('原会话已接收').waitFor();
+    await input.fill(''); await page.reload();
+    await page.getByText('已有的合成回复', { exact: true }).waitFor();
+    assert.equal(await card.count(), 0, 'Reopening does not render old accepted receipts as extra conversation history');
+    assert.equal(requests.length, 1); assert.ok(reads.length >= 3 && reads.every(value => value === id));
+    assert.equal(h.calls.filter(call => call.method === 'POST' && (call.action === 'messages' || call.action.startsWith('outbox/'))).length, 0);
+    assert.deepEqual(h.errors, []); assert.deepEqual(h.unexpected, []);
+  });
+
+  test(`${engine}: a missing receipt keeps the first UUID after reopening and equal text can be submitted again after acceptance`, { timeout: 45000 }, async t => {
+    const h = await createHarness(engine); t.after(() => h.close());
+    const page = await h.open(), input = formInput(page);
+    const text = 'Synthetic missing original', posts = [], checks = [];
+    let claim = null, deliver = false;
+    await page.route('**/codex-queue**', async route => {
+      const req = route.request(), path = new URL(req.url()).pathname;
+      const reply = (body, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+      if (req.method() === 'POST') {
+        const row = req.postDataJSON(); posts.push(row.requestId);
+        if (!claim) { claim = row; return route.abort('failed'); }
+        return reply({ ...row, status: 'native_queued' });
+      }
+      if (path.endsWith('/codex-queue')) return reply({ available: true, items: [] });
+      checks.push(path.split('/').at(-1));
+      return deliver ? reply({ ...claim, status: 'accepted', turnId: 'a7100000-0000-4000-8000-000000000007', text: '' }) : reply({ error: 'No receipt' }, 404);
+    });
+    h.patchHistory(ids.regular, { ...disconnected, codexQueueSupported: true }); await refresh(page);
+    await input.fill(text); await queueAction(page).click();
+    await page.getByText('Codex 队列回执待核对', { exact: true }).waitFor();
+    assert.equal(await input.inputValue(), text);
+    // The user intentionally edits the ordinary draft before reloading.
+    await input.fill(''); await page.reload();
+    const card = page.locator(`[data-codex-request="${posts[0]}"]`);
+    await card.waitFor(); await input.fill(text); await queueAction(page).click();
+    await card.getByText('暂未查到新的回执，可以稍后再核对。').waitFor();
+    assert.equal(posts.length, 1); assert.ok(checks.every(id => id === posts[0]));
+    deliver = true;
+    await card.getByText('原会话已接收').waitFor({ timeout: 25000 }); // Bounded read-only automatic reconciliation.
+    await queueAction(page).click(); await page.getByText('已加入 Codex 队列，等待桌面接收').waitFor();
+    assert.equal(posts.length, 2); assert.notEqual(posts[1], posts[0]);
+    assert.equal(await input.inputValue(), '');
+    assert.deepEqual(h.errors, []); assert.deepEqual(h.unexpected, []);
+  });
+}

@@ -565,7 +565,11 @@ export class DesktopService {
   transaction(action) {
     this.store.db.exec("BEGIN IMMEDIATE");
     try { const result = action(); this.store.db.exec("COMMIT"); return result; }
-    catch (error) { this.store.db.exec("ROLLBACK"); throw error; }
+    catch (error) {
+      this.store.db.exec("ROLLBACK");
+      if (error.message === 'official_queue_id_reserved') throw new AppError("此请求编号已用于 Codex 队列", 409);
+      throw error;
+    }
   }
   queued(id, requestId, revision, allowed = ["queued", "rejected"]) {
     this.store.thread(id);
