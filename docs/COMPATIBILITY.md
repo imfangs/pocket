@@ -43,6 +43,10 @@ On a Mac with the official Codex text queue enabled, **Send** can deliver new pl
 
 ## What has and has not been validated
 
+On macOS 27.2.1 arm64, a 390px WebKit client and a temporary Pocket API exercised the official desktop 26.1120.50957 (build 30866) with bundled CLI `0.171.0-alpha.13.2`. An input submitted during a live turn ran in the next turn of the original conversation. A separate message successfully used the desktop's read-only thread tool to return that conversation's ID and title. These checks used an already running desktop and the native queue. Real-time steering through an enhanced launcher and behavior after relaunch still require their own tests.
+
+Archiving the test conversation exposed a receipt edge case on this build. The official queue list rejected reads after archive, while the official message history still identified the accepted input and its turn. Pocket can show an unknown receipt in that case. Retain the original request ID when reconciling it.
+
 Synthetic tests and Chromium/WebKit browser checks cover controlled fixtures. Installed-desktop suites exercise the configured App/CLI and IPC contracts on an isolated compatible Mac. Existing personal deployments provide installation-specific evidence; none of these establishes universal compatibility.
 
 Independent first installation on a new Mac, Intel native acceptance, physical-phone keyboard/IME, home-screen PWA, lock-screen notification recovery, long-running weak-network behavior and a complete data-preserving upgrade/rollback still need separate verification. Report the source/build, OS, desktop, interpreter, browser/device and action tested when adding evidence. Use authorized test conversations and preserve unknown-result safety.
