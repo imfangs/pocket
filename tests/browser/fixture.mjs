@@ -140,6 +140,7 @@ export async function createHarness(engine, { history = false, width = 390, visi
       else if (thread && method === 'GET' && action === 'automations') data = { available: true, stale: false, timeZone: 'Asia/Shanghai', automations: [] };
       else if (thread && method === 'GET' && action === 'model-settings') data = { threadId: thread.id, source: 'saved', current: { model: 'gpt-6-astra', effort: 'ultra' }, revision: null, models: [], canChange: false, checkedAt: Date.now() };
       else if (thread && method === 'GET' && action === 'connection') data = { status: 'connected', checkedAt: Date.now() };
+      else if (thread && method === 'GET' && action === 'codex-queue') { status = 404; data = { error: 'Older synthetic Mac API' }; }
       else if (thread && method === 'POST' && action === 'hidden') {
         const input = request.postDataJSON();
         assert.deepEqual(Object.keys(input).sort(), ['hidden', 'scope']); assert.equal(typeof input.hidden, 'boolean');
@@ -179,6 +180,7 @@ export async function createHarness(engine, { history = false, width = 390, visi
     return {
       calls, errors, unexpected, build: manifest.id,
       addInitScript: (script, argument) => context.addInitScript(script, argument),
+      route: (pattern, handler) => context.route(pattern, handler),
       count: action => calls.filter(call => call.action === action).length,
       metadata(threadId = ids.regular, machine = clientConfiguration.defaultMachine) { return { ...projectThread(state(threadId, machine), machine), runtime: state(threadId, machine).runtime }; },
       seedThread(threadId, { title, messages }, machine = clientConfiguration.defaultMachine) {

@@ -42,7 +42,13 @@ export function setupPocket({ path = defaultConfigPath, port = 4397, dataDir, co
     ...(additionalPublicOrigins === undefined ? {} : { additionalPublicOrigins }) };
   const value = normalizePocketConfig({ schemaVersion: 1, port, dataDir: dataDir || join(homedir(),'Library/Application Support/CodexNavigator'),
     codexHome: codexHome || join(homedir(),'.codex'), client, deployment, bridgeConfig: bridgePath });
-  if (!existsSync(bridgePath)) writePrivateJson(bridgePath, readBridgeConfig());
+  if (!existsSync(bridgePath)) {
+    const bridge = readBridgeConfig();
+    // A fresh setup may precede Desktop installation. Leave discovery enabled
+    // instead of pinning a nonexistent conventional installation path.
+    if (!process.env.NAVIGATOR_BRIDGE_CONFIG && bridge.appPath === '/Applications/Codex.app' && !existsSync(bridge.appPath)) delete bridge.appPath;
+    writePrivateJson(bridgePath, bridge);
+  }
   writePrivateJson(path, value);
   return { path, created: true, value };
 }

@@ -21,7 +21,7 @@ import type { Thread } from "./types";
 import ConversationMessage from "./ConversationMessage";
 import ConversationActivity from "./ConversationActivity";
 import { conversationIsWorking } from "./conversationWorking";
-import { observeConversationRuntime, conversationRuntimeFeedback, conversationRuntimeIsCurrent, type RuntimeObservation } from "./conversationRuntimeActivity";
+import { observeConversationRuntime, conversationRuntimeFeedback, conversationRuntimeIsCurrent, runtimeObservationFreshMs, type RuntimeObservation } from "./conversationRuntimeActivity";
 import ProgressDisclosure from "./ProgressDisclosure";
 import { isMessageReadingProtected, useProgressMessages } from "./useProgressMessages";
 import { rememberHistory, rememberTranscript, startConnectionFeed, startConversationFeed, startTranscriptFeed } from "./conversationFeed";
@@ -93,6 +93,7 @@ export default function Conversation({
   onRestore,
   onActivity,
   onNativeListObservation,
+  onMacOpenCapability,
   managementBlocked = false,
   managementHint,
 }: {
@@ -108,6 +109,7 @@ export default function Conversation({
   onRestore?: () => Promise<void>;
   onActivity?: () => void;
   onNativeListObservation?: (threadId: string, history: History, requestedAt: number) => void;
+  onMacOpenCapability?: (available: boolean) => void;
   managementBlocked?: boolean;
   managementHint?: string;
 }) {
@@ -155,6 +157,7 @@ export default function Conversation({
   const [cachedPreview, setCachedPreview] = useState<SavedTranscript | null>(null);
   const receivedHistory = useRef(!!history), receivedTranscript = useRef(!!transcript);
   const networkObserved = useRef({ history: false, transcript: false });
+  const liveSample = useRef<{ scope: string; nativeAt: number; receivedAt: number } | null>(null);
   const previewReadingTouched = useRef(false);
   const activityEpoch = useRef(0);
   const runScope = `${currentMachineId() ?? "local"}:${readingScope ?? "unscoped"}:${thread.id}`;
@@ -400,11 +403,12 @@ export default function Conversation({
     };
   }, []);
   const targetAvailable = !thread.archived && !thread.missing && !managementBlocked;
-  const codexQueue = useCodexQueue(thread.id, runScope, history?.codexQueueSupported === true, online);
-  const newCodexText = codexQueue.available && targetAvailable && !thread.sourceExcluded && !thread.separator &&
-    !draft.requestId && !attachments.length && !!draft.text.trim();
-  const uncertainSameText = newCodexText && codexQueue.items.some(row => row.text === draft.text.trim() &&
-    (codexQueue.busy.has(row.requestId) || row.status === "pending" || row.status === "unknown"));
+  const eligibleQueueTarget = targetAvailable && !thread.sourceExcluded && !thread.separator;
+  const codexQueue = useCodexQueue(thread.id, runScope, eligibleQueueTarget || history?.codexQueueSupported === true, online);
+  const newPlainText = eligibleQueueTarget && !draft.requestId && !attachments.length && !!draft.text.trim();
+  const canDeliverText = eligibleQueueTarget && codexQueue.available;
+  const canOpenOnMac = online && eligibleQueueTarget && codexQueue.canSendAndOpen;
+  useEffect(() => { onMacOpenCapability?.(canOpenOnMac); }, [onMacOpenCapability, canOpenOnMac]);
   useEffect(() => {
     if (!targetAvailable) return;
     let active = true;
@@ -425,6 +429,15 @@ export default function Conversation({
   const connectionHint = managementHint || (thread.archived ? hasRestoreAction ? undefined : "已归档，取消归档后可继续对话。"
     : !targetAvailable ? "会话暂不可用" : history?.source === "desktop" ? desktopHint : undefined);
   const connectionFailed = !!connectionError || staleConnection || observedConnection.status === "failed";
+  const freshDesktop = () => online && activityObserved && !showingDiskPreview && !connecting && !connectionFailed &&
+    !compatibilityCode && !historyError && history?.source === "desktop" && history.canSend &&
+    liveSample.current?.scope === runScope && performance.now() - liveSample.current.receivedAt <= runtimeObservationFreshMs;
+  const useDeliveryQueue = newPlainText && !freshDesktop();
+  const nativePrimary = useDeliveryQueue && canDeliverText;
+  const discoveringDelivery = useDeliveryQueue && !canDeliverText && codexQueue.discovery === "checking";
+  const pocketOnly = useDeliveryQueue && !canDeliverText && !discoveringDelivery;
+  const uncertainSameText = newPlainText && codexQueue.items.some(row => !!row.text && row.text === draft.text.trim() &&
+    (codexQueue.busy.has(row.requestId) || row.status === "pending" || row.status === "unknown"));
   const working = conversationIsWorking(history, { observed: activityObserved,
     online, available: targetAvailable && !compatibilityCode && !showingDiskPreview && !earlier.active,
     connectionPending: connecting || connectionFailed, readFailed: !!historyError,
@@ -463,7 +476,7 @@ export default function Conversation({
       else liveReadingAnchor.restore();
     });
   }, [earlierWindow.isActive, liveReadingAnchor, progress.readingProtected]);
-  const connectionLabel = !online ? "离线" : connecting ? "连接中…"
+  const connectionLabel = !online ? "离线" : canDeliverText && !freshDesktop() ? "可发送到 Codex" : connecting ? "连接中…"
     : compatibilityCode ? connectionFailureHint(compatibilityCode)
     : connectionFailed ? connectionFailureHint(connectionFailureCode)
     : observedConnection.status === "connected" ? "同步中…" : "未连接";
@@ -474,7 +487,7 @@ export default function Conversation({
     : history?.compaction?.active ? "" : runUnconfirmed ? "状态待核对" : statuses[history?.runtime || ""] || "";
   // Queue storage only needs the Mac API; a stale desktop read is not a reason
   // to reject the user's next instruction. Dispatch still checks fresh state.
-  const enqueue = shouldEnqueueNewMessage(autoDirect, history, !!compatibilityCode || !!historyError);
+  const enqueue = shouldEnqueueNewMessage(autoDirect, history, !!compatibilityCode || !!historyError || useDeliveryQueue);
   const sendAndConnect = !compatibilityCode && enqueue && history?.runtime !== "active" && !history?.outbox?.length && history?.source !== "desktop";
   const composer = useReadingComposer({ hasContent: shownMessages.length > 0 || hasReadableFailure, hasDraft: draft.text.length > 0,
     hasAttachments: attachments.length > 0 || !!attachmentError || attachmentRecoveryNeeded,
@@ -594,6 +607,8 @@ export default function Conversation({
         setActivityObserved(readingActivityEpoch === activityEpoch.current);
         if (readingActivityEpoch === activityEpoch.current && readingRunScope === runScopeRef.current && data.source === "desktop") {
           const receivedScope = readingRunScope, receivedEpoch = readingActivityEpoch, receivedAt = performance.now();
+          if (data.canSend && (liveSample.current?.scope !== receivedScope || liveSample.current.nativeAt !== data.checkedAt))
+            liveSample.current = { scope: receivedScope, nativeAt: data.checkedAt, receivedAt };
           setRunObservation(previous => receivedScope === runScopeRef.current && receivedEpoch === activityEpoch.current
             ? observeConversationRuntime(data, { scope: receivedScope, receivedAt, previous }) : previous);
         }
@@ -713,10 +728,11 @@ export default function Conversation({
       );
     } // Pending/unknown feedback belongs to the original submission card.
   };
-  const submit = async (e: React.FormEvent) => {
+  const submit = async (e: React.SyntheticEvent, saveInPocket = false) => {
     e.preventDefault();
-    if (sending || checkingNativeDraft.current || codexQueue.preparing || (!draft.requestId && ((!draft.text.trim() && !attachments.length) || attachments.length > MAX_ATTACHMENTS ||
+    if (!online || sending || composer.composing || checkingNativeDraft.current || codexQueue.preparing || (!draft.requestId && ((!draft.text.trim() && !attachments.length) || attachments.length > MAX_ATTACHMENTS ||
       attachments.some(item => item.status === "removing" || item.deletePending)))) return;
+    if (!draft.requestId && !targetAvailable) return;
     if (!draft.requestId && !attachments.length && codexQueue.items.some(row => row.status === "unknown" || row.status === "pending")) {
       const original = captureDraft(drafts, thread.id);
       const generation = readViewGeneration.current;
@@ -726,6 +742,14 @@ export default function Conversation({
         if (!original.current() || generation !== readViewGeneration.current || runScopeRef.current !== runScope) return;
         if (existing) { await codexQueue.check(existing); return; }
       } finally { checkingNativeDraft.current = false; }
+    }
+    if (newPlainText && !freshDesktop() && !saveInPocket) {
+      if (!canDeliverText) return;
+      const original = captureDraft(drafts, thread.id), generation = readViewGeneration.current;
+      const owns = () => original.current() && generation === readViewGeneration.current && runScopeRef.current === runScope;
+      earlierWindow.leave(); nearBottom.current = true;
+      await codexQueue.add(draft.text, owns, () => { if (owns()) updateDraft({ text: "" }); });
+      return;
     }
     earlierWindow.leave();
     const release = holdReload();
@@ -848,6 +872,8 @@ export default function Conversation({
     catch (failure) { if (generation === readViewGeneration.current) setError((failure as Error).message || "取消归档未完成，请重试。"); }
     finally { restorePending.current = false; release(); if (generation === readViewGeneration.current) setRestoring(false); }
   };
+  const deferImplicitOpen = !attachments.length && !draft.requestId &&
+    (canDeliverText || eligibleQueueTarget && codexQueue.discovery === "checking");
   const preconnectBlocked = !!thread.sourceExcluded || thread.separator || !!draft.requestId || sending || restoring || !!compatibilityCode || history?.canAttemptSend === false || !!history?.pendingRequests?.length ||
     !!history?.compaction?.active || !!history?.queuePaused ||
     ["pending", "accepted", "unknown"].includes(history?.compactionRequest?.status ?? "") ||
@@ -857,9 +883,9 @@ export default function Conversation({
   const hasComposerContent = !!draft.text.trim() || attachments.length > 0;
   const restoreOnlyAction = hasRestoreAction;
   const retryConnection = showConnectionState && connectionFailed && !compatibilityCode && !hasComposerContent && !draft.requestId && !preconnectBlocked;
-  const connectionOnlyAction = !hasComposerContent && !draft.requestId && (retryConnection || connecting);
+  const connectionOnlyAction = !canDeliverText && !hasComposerContent && !draft.requestId && (retryConnection || connecting);
   const connectionContext = useRef<{ connect: () => Promise<void>; available: () => boolean }>({ connect, available: () => false });
-  connectionContext.current = { connect, available: () => online && targetAvailable && !preconnectBlocked && (!connecting || passiveConnection.current) &&
+  connectionContext.current = { connect, available: () => online && targetAvailable && !deferImplicitOpen && !preconnectBlocked && (!connecting || passiveConnection.current) &&
     (history?.source !== "desktop" || !!historyError) && (observedConnection.status !== "connected" || staleConnection) &&
     document.visibilityState !== "hidden" && !!composer.ref.current?.isConnected &&
     !composer.ref.current.closest('[inert], [aria-hidden="true"]') && !document.querySelector("[data-reading-overlay]") };
@@ -888,13 +914,13 @@ export default function Conversation({
     return () => { dispose(); if (stopDwell.current === dispose) stopDwell.current = null; };
   }, [thread.id]);
   const recoveryVisible = online && !compatibilityCode && !thread.archived && !managementBlocked
-    && !!(historyError || connectionError || connectionFailed);
+    && !!(historyError || !canDeliverText && (connectionError || connectionFailed));
   const recoveryMessage = readableRequestError(historyError || connectionError || connectionLabel);
   const emptyReadState = hasReadableFailure ? null : emptyConversationState({ online, loading, transcriptLoading, historyFailed: !!historyError,
     messageCount: shownMessages.length, submissionCount: visibleSubmissions.length, outboxCount: shownOutbox.length });
   const emptyReadRecovery = recoveryVisible && !!historyError && !loading && !transcriptLoading
     && !shownMessages.length && !visibleSubmissions.length && !shownOutbox.length && !hasReadableFailure;
-  const inlineRecovery = recoveryVisible && !emptyReadRecovery && (!connectionOnlyAction || composer.compact);
+  const inlineRecovery = recoveryVisible && !emptyReadRecovery && (!canDeliverText || !shownMessages.length) && (!connectionOnlyAction || composer.compact);
   const inlineAttachmentRecovery = online && targetAvailable && !inlineRecovery && !emptyReadRecovery &&
     !!attachmentRecoveryError && !attachmentRecoveryNeeded;
   const recoverConnection = async () => {
@@ -902,18 +928,30 @@ export default function Conversation({
     const generation = readViewGeneration.current;
     setRetryingHistory(true);
     try {
+      codexQueue.refresh();
       await Promise.all([load(), attachmentRecoveryError ? recoverAttachments() : undefined]);
     } finally {
       if (generation === readViewGeneration.current) setRetryingHistory(false);
     }
   };
-  const inlineConnectionLabel = !online ? "离线" : connecting ? "连接中" : compatibilityCode ? "暂不可连接"
+  const inlineConnectionLabel = !online ? "离线" : canDeliverText && !freshDesktop() ? "可发送到 Codex" : connecting ? "连接中" : compatibilityCode ? "暂不可连接"
     : connectionFailed ? "连接失败" : observedConnection.status === "connected" ? "同步中" : "未连接";
   const messageOccurrences = new Map<string, number>();
   const messageKey = (message: Message) => {
     const occurrence = messageOccurrences.get(message.id) ?? 0;
     messageOccurrences.set(message.id, occurrence + 1);
     return renderMessageKey(message, occurrence);
+  };
+  const primaryLabel = () => {
+    if (restoreOnlyAction) return restoring ? t("取消归档中…") : t("取消归档");
+    if (connectionOnlyAction) return connecting ? t("连接中…") : t("重试连接");
+    if (sending || codexQueue.preparing) return t("提交中…");
+    if (draft.requestId || uncertainSameText) return t("核对发送状态");
+    if (managementBlocked) return t("暂不可发送");
+    if (discoveringDelivery) return t("正在检查发送方式…");
+    if (pocketOnly) return t("留在 Pocket 待发");
+    if (nativePrimary || sendAndConnect || !hasComposerContent && canDeliverText) return t("发送");
+    return enqueue ? t("加入队列") : t("发送");
   };
   return (
     <section ref={conversationRoot} className="conversation" aria-label={t("会话历史与发送")}>
@@ -1001,7 +1039,7 @@ export default function Conversation({
           disabled={loading || !!historyError || !targetAvailable || !history?.canSend} drafts={drafts} refresh={load} presentationStore={questionStore} />}
         <SubmittedQueryCards items={visibleSubmissions} inlineTargets={earlier.active ? emptyQueryTargets : queryTargets} connecting={connecting || history?.source !== "desktop"} paused={!!history?.queuePaused}
           disabled={!online || managementBlocked} suppressNetworkErrors={!!historyError || connectionFailed || !online} check={checkSubmitted} dismiss={requestId => uploadSubmissions.dismiss(thread.id, requestId)} restore={restoreSubmitted} uploadActions={uploadActions} />
-        <CodexQueueReceipts {...codexQueue} messages={shownMessages} online={online} />
+        <CodexQueueReceipts {...codexQueue} messages={shownMessages} online={online} canOpenOnMac={canOpenOnMac} />
         {activityTurn && activityAvailable && <ConversationActivity key={activityKey} turnId={activityTurn} working={working}
           feedbackAt={activityFeedbackAt} authorityAt={activityAuthorityAt} refresh={load}
           onLayoutChange={prepareActivityLayout} onAuthorityChange={receiveRunAuthority} />}
@@ -1073,6 +1111,14 @@ export default function Conversation({
           onFocus={() => usage.focus(thread.id)}
           onChange={(e) => updateDraft({ text: e.target.value })}
           onInput={(e) => updateDraft({ text: e.currentTarget.value })}
+          onKeyDown={event => {
+            if (event.key !== "Enter" || event.shiftKey || event.altKey || event.nativeEvent.isComposing ||
+              event.nativeEvent.keyCode === 229 || composer.composing || !newPlainText) return;
+            // When delivery is unavailable, keeping a draft in Pocket requires pressing that named action.
+            if (pocketOnly || discoveringDelivery || !online) return;
+            event.preventDefault();
+            if (!event.repeat) event.currentTarget.form?.requestSubmit();
+          }}
           onPaste={event => {
             const files = [...event.clipboardData.items].filter(item => item.kind === "file" && item.type.startsWith("image/")).flatMap(item => { const file = item.getAsFile(); return file ? [file] : []; });
             if (files.length) { event.preventDefault(); if (targetAvailable && !draft.requestId) addFiles(files); }
@@ -1099,13 +1145,16 @@ export default function Conversation({
         </button>}
         {!emptyReadRecovery && !inlineRecovery && !inlineAttachmentRecovery && (showConnectionState || !online) &&
           !(online && connecting && connectionOnlyAction && !composer.compact) && <span className="composer-inline-state" role="status" title={t(connectionLabel)} aria-label={t(connectionLabel)}
-          data-state={!online || connectionFailed || compatibilityCode ? "warning" : connecting ? "connecting" : "idle"}>
-          {connecting && <AppIcon icon={LoaderCircle} kind="auxiliary" className="composer-connection-spinner" aria-hidden="true" />}
+          data-state={!online || !canDeliverText && (connectionFailed || compatibilityCode) ? "warning" : connecting && !canDeliverText ? "connecting" : "idle"}>
+          {connecting && !canDeliverText && <AppIcon icon={LoaderCircle} kind="auxiliary" className="composer-connection-spinner" aria-hidden="true" />}
           <span>{t(inlineConnectionLabel)}</span>
         </span>}
         {!recoveryVisible && !inlineAttachmentRecovery && !showConnectionState && online && !historyError && history?.runtime === "active" && !history.compaction?.active && !history.pendingRequests?.length && <span className="composer-inline-state composer-inline-runtime" role="status" data-state="running">{t("运行中")}</span>}
         </div>
         </div>
+        {nativePrimary && <small className="composer-delivery-hint" data-composer-reading-control="">
+          {codexQueue.canSendAndOpen ? t("可能在所选 Mac 打开此会话，忙时排队。") : t("通过 Codex 队列发送，等待原会话取件。")}
+        </small>}
         <div className="composer-actions">
           <AttachmentPicker disabled={!targetAvailable || !!draft.requestId || attachments.length >= MAX_ATTACHMENTS} onFiles={addFiles} onPickingChange={composer.setPicking} preserveFocus />
           <button type="button" className="composer-collapse icon-button" aria-label={t("收起输入")} title={t("收起输入")}
@@ -1114,20 +1163,13 @@ export default function Conversation({
           </button>
           <ContextStatus threadId={thread.id} history={compatibilityCode && history ? { ...history, canCompact: false, canAttemptCompact: false } : history}
             compact={composer.compact} disabled={!online || thread.archived || thread.missing || managementBlocked} refresh={load} onInteractionChange={setContextInteraction} />
-          {newCodexText && <Button type="button" className="codex-queue-action" variant="soft"
-            disabled={composer.composing || sending || restoring || codexQueue.preparing}
+          {pocketOnly && codexQueue.discovery !== "unsupported" && <Button type="button" variant="soft"
+            disabled={!online || sending || restoring || codexQueue.preparing}
             onMouseDown={event => { if (event.button === 0 && !composer.composing) event.preventDefault(); }}
-            onClick={() => {
-              if (composer.composing || sending || restoring || codexQueue.preparing) return;
-              const original = captureDraft(drafts, thread.id);
-              const generation = readViewGeneration.current;
-              const owns = () => original.current() && generation === readViewGeneration.current && runScopeRef.current === runScope;
-              earlierWindow.leave(); nearBottom.current = true;
-              void codexQueue.add(draft.text, owns, () => { if (owns()) updateDraft({ text: "" }); });
-            }}>{uncertainSameText ? t("核对 Codex 入队") : t("加入 Codex 队列")}</Button>}
+            className="composer-retry-delivery" onClick={codexQueue.refresh}>{t("重试发送连接")}</Button>}
           <Button
             className="primary"
-            type={restoreOnlyAction || connectionOnlyAction ? "button" : "submit"}
+            type={restoreOnlyAction || connectionOnlyAction || pocketOnly && !uncertainSameText ? "button" : "submit"}
             onMouseDown={event => {
               // Keep an active editor through the tap's synthetic mouse phase.
               // Cancelling touch pointerdown instead would swallow WebKit clicks.
@@ -1135,16 +1177,17 @@ export default function Conversation({
               if (event.button === 0 && !composer.composing && !restoreOnlyAction && !connectionOnlyAction && !draft.requestId &&
                   input && document.activeElement === input) event.preventDefault();
             }}
-            onClick={restoreOnlyAction ? () => { void restore(); } : retryConnection ? () => { void inputConnection.current?.request(true); } : undefined}
+            onClick={restoreOnlyAction ? () => { void restore(); } : connectionOnlyAction && retryConnection ? () => { void connect(); }
+              : pocketOnly && !uncertainSameText ? event => { void submit(event, true); } : undefined}
             disabled={
-              restoreOnlyAction ? !online || thread.missing || managementBlocked || restoring || sending : connectionOnlyAction ? !online || connecting || preconnectBlocked : sending || restoring || codexQueue.preparing || uncertainSameText ||
+              restoreOnlyAction ? !online || thread.missing || managementBlocked || restoring || sending : connectionOnlyAction ? !online || connecting || preconnectBlocked : sending || restoring || codexQueue.preparing || discoveringDelivery || composer.composing ||
               !online ||
               (!draft.requestId && (!hasComposerContent || attachments.length > MAX_ATTACHMENTS || attachments.some(item => item.status === "removing" || item.deletePending) ||
-                (enqueue ? !canQueue : !targetAvailable || !history?.canSend)))
+                (!nativePrimary && !uncertainSameText && (enqueue ? !canQueue : !targetAvailable || !history?.canSend))))
             }
           >
             {restoring || connectionOnlyAction && connecting ? <AppIcon icon={LoaderCircle} kind="action" className="composer-connection-spinner" aria-hidden="true" /> : restoreOnlyAction ? <AppIcon icon={ArchiveRestore} kind="action" aria-hidden="true" /> : connectionOnlyAction ? <AppIcon icon={RefreshCw} kind="action" aria-hidden="true" /> : <AppIcon icon={Send} kind="action" />}
-            {restoreOnlyAction ? restoring ? t("取消归档中…") : t("取消归档") : connectionOnlyAction ? connecting ? t("连接中…") : t("重试连接") : sending ? t("提交中…") : draft.requestId ? t("核对发送状态") : managementBlocked ? t("暂不可发送") : newCodexText && enqueue ? t("留在 Pocket 待发") : sendAndConnect ? t("发送") : enqueue ? t("加入队列") : t("发送")}
+            {primaryLabel()}
           </Button>
         </div>
       </form>

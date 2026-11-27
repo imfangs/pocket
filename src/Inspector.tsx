@@ -3,7 +3,7 @@ import { t, useLocale, formatDate } from "./i18n";
 import { IconButton } from "./ui/IconButton";
 import { Button } from "./ui/Button";
 import { Archive, ArchiveRestore, ArrowUpRight, ChevronDown, ChevronLeft, Clipboard, GitBranch, Pencil, X } from "lucide-react";
-import { useEffect, useState, useRef, useLayoutEffect } from "react";
+import { useCallback, useEffect, useState, useRef, useLayoutEffect } from "react";
 import type { Thread } from "./types";
 import Conversation from "./Conversation";
 import type { QueryDraft } from "./queryDraft";
@@ -61,7 +61,11 @@ export default function Inspector(p: Props) {
   const [actionBusy, setActionBusy] = useState(false), [error, setError] = useState("");
   const [modelBusy, setModelBusy] = useState(false);
   const [copied, setCopied] = useState(false);
-  const showMacOpen = isMacBrowser(typeof navigator === "undefined" ? undefined : navigator);
+  const [openOnlyScope, setOpenOnlyScope] = useState<string | null>(null);
+  const scope = JSON.stringify([currentMachineId(), p.readingScope, p.thread.id]);
+  const reportMacOpen = useCallback((available: boolean) => setOpenOnlyScope(available ? scope : null), [scope]);
+  const openOnly = openOnlyScope === scope;
+  const showMacOpen = openOnly || isMacBrowser(typeof navigator === "undefined" ? undefined : navigator);
   const managementBlocked = activeOperation(p.operation);
   overlayOpen.current = infoOpen || renaming;
   useLayoutEffect(() => { close.current = p.onClose; }, [p.onClose]);
@@ -106,6 +110,7 @@ export default function Inspector(p: Props) {
           historyCache={p.historyCache} onActivity={p.onActivity} managementBlocked={managementBlocked}
           readingCache={p.readingCache} readingScope={p.readingScope} readTranscript={p.readTranscript} holdPrefetch={p.holdPrefetch}
           onNativeListObservation={p.onNativeListObservation}
+          onMacOpenCapability={reportMacOpen}
           managementHint={managementBlocked && p.operation ? operationText(p.operation) : undefined}
           onConnect={options => p.onOpen(p.thread, options)} onRestore={() => p.onArchive(p.thread, false)} />
       </div>
@@ -122,7 +127,7 @@ export default function Inspector(p: Props) {
               {p.thread.archived ? <AppIcon icon={ArchiveRestore} kind="auxiliary" aria-hidden="true" /> : <AppIcon icon={Archive} kind="auxiliary" aria-hidden="true" />}{p.thread.archived ? t("取消归档") : t("归档会话")}
             </Button>
             {showMacOpen && <Button variant="soft" color="gray" type="button" className="secondary" disabled={actionBusy || modelBusy || p.thread.missing || managementBlocked}
-              onClick={() => void runAction(async () => { await p.onOpen(p.thread); setInfoOpen(false); })}>{t("在 Mac 打开")}<AppIcon icon={ArrowUpRight} kind="auxiliary" aria-hidden="true" /></Button>}
+              onClick={() => void runAction(async () => { await p.onOpen(p.thread, openOnly ? {intent:"open-only"} : undefined); setInfoOpen(false); })}>{t("在 Mac 打开")}<AppIcon icon={ArrowUpRight} kind="auxiliary" aria-hidden="true" /></Button>}
           </div>
           {p.thread.missing ? <p className="field-help">{t("会话暂不可用，请刷新。")}</p>
             : p.thread.archived ? <p className="field-help">{t("取消归档后可继续对话或重命名。")}</p> : null}

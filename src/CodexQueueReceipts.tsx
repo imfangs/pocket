@@ -8,9 +8,10 @@ const labels = {
   unknown: "Codex 队列回执待核对", accepted: "原会话已接收", rejected: "未加入 Codex 队列",
 } as const;
 const feedbackMs = 10000;
-export function CodexQueueReceipts({ items, messages, busy, failedChecks, settledAt, online, check }: {
+export function CodexQueueReceipts({ items, messages, busy, failedChecks, settledAt, online, canOpenOnMac, check }: {
   items: readonly CodexQueueReceipt[]; messages: readonly Message[]; busy: ReadonlySet<string>;
-  failedChecks: ReadonlySet<string>; settledAt: ReadonlyMap<string, number>; online: boolean; check: (item: CodexQueueReceipt) => Promise<void>;
+  failedChecks: ReadonlySet<string>; settledAt: ReadonlyMap<string, number>; online: boolean; canOpenOnMac: boolean;
+  check: (item: CodexQueueReceipt) => Promise<void>;
 }) {
   const [, expire] = useState(0);
   const now = Date.now(), expiry = Math.min(...[...settledAt.values()].map(at => at + feedbackMs).filter(at => at > now));
@@ -35,6 +36,9 @@ export function CodexQueueReceipts({ items, messages, busy, failedChecks, settle
         {item.status !== "accepted" && item.status !== "rejected" && <button type="button" disabled={!online || busy.has(item.requestId)}
           onClick={() => { void check(item); }}>{t("核对状态")}</button>}
       </div>
+      {item.status === "native_queued" && item.openStatus && ["unknown", "skipped", "not_attempted"].includes(item.openStatus) &&
+        <small>{canOpenOnMac ? t("点会话标题，在「会话信息」中选「在 Mac 打开」。无需重发。")
+          : t("尚未确认打开。可在所选 Mac 打开原会话取件，无需重发。")}</small>}
       {failedChecks.has(item.requestId) && <small role="status">{t("暂未查到新的回执，可以稍后再核对。")}</small>}
     </div>)}
     {rejected.length > 0 && <details className="codex-queue-receipt"><summary>{t("未入队的消息（{{count}}）", { count: rejected.length })}</summary>

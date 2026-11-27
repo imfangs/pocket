@@ -9,6 +9,10 @@ const notify=(page,id,machine='ged')=>page.evaluate(({id,machine})=>{
 const catalog=(h,extra=[])=>({threads:[h.metadata(ids.regular),h.metadata(ids.empty),...extra],groups:[],projects:[{id:'fixture',name:'合成项目',paths:['/synthetic'],order:0,separator:false}],sourceInfo:{syncedAt:Date.now(),scope:'synthetic',pocketRead:{available:true,scope:'smoke-ged'}},sourceError:null,csrfToken:'synthetic-token'});
 const routeUnknown=async(page,h)=>{
  const template={...h.metadata(ids.empty),id:c,title:'Synthetic notification target',pocketContent:{known:true,scope:'smoke-ged',revision:1,version:'1'.repeat(64),messageId:'unknown-u'}};
+ await page.route(/\/api\/(?:machines\/ged\/)?tasks\/a7100000-0000-4000-8000-000000000003\/codex-queue$/,async r=>{
+  if(r.request().method()!=='GET')return r.fallback();
+  await r.fulfill({status:404,contentType:'application/json',headers:{'X-Pocket-Machine':'ged'},body:'{"error":"Older synthetic Mac API"}'});
+ });
  await page.route(/\/api\/(?:machines\/ged\/)?tasks\/a7100000-0000-4000-8000-000000000003\/(?:history|transcript|attachments|connection)$/,async r=>{
   const action=new URL(r.request().url()).pathname.split('/').at(-1);let data=action==='attachments'?{attachments:[]}:action==='connection'?{status:'connected',checkedAt:Date.now()}:{source:action==='history'?'desktop':'rollout',resumeState:'resumed',runtime:'idle',canSend:action==='history',canQueue:true,canAttemptSend:true,messages:[],outbox:[],pendingRequests:[],asyncQuestions:[],checkedAt:Date.now(),pocketContent:template.pocketContent};
   await r.fulfill({status:200,contentType:'application/json',headers:{'X-Pocket-Machine':'ged'},body:JSON.stringify(data)});

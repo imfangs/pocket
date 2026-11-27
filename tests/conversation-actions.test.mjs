@@ -32,17 +32,17 @@ function render(override={},thread={}) {
  return { html, queue:globalThis[probeKey].outbox,
   buttons:[...html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)].map(m=>({text:m[2].replace(/<[^>]*>/g,'').trim(),disabled:/\bdisabled(?:=|\s|$)/.test(m[1])})) };
 }
-test('temporary desktop history fallback does not disable storing or explicitly trying a queued message',()=>{
+test('saved history keeps existing outbox actions while new delivery is being checked',()=>{
  const ui=render();
- assert.equal(ui.buttons.find(b=>b.text==='加入队列')?.disabled,false);
+ assert.equal(ui.buttons.find(b=>b.text==='正在检查发送方式…')?.disabled,true);
  assert.equal(ui.queue.allowSend,true);
  assert.equal(ui.queue.disabled,false);
  assert.equal(ui.queue.items[0].status,'queued');
  assert.match(ui.html,/data-query-id="q"/);
 });
-test('known approval blockers still prohibit immediate send, but allow storing the next query',()=>{
+test('pending approval blocks direct dispatch and preserves the existing queued message during discovery',()=>{
  const ui=render({source:'desktop',runtime:'active',canAttemptSend:false,pendingRequests:[{key:'k',kind:'command',command:'echo test',cwd:'/sample',choices:['cancel']}]});
- assert.equal(ui.buttons.find(b=>b.text==='加入队列')?.disabled,false);
+ assert.equal(ui.buttons.find(b=>b.text==='正在检查发送方式…')?.disabled,true);
  assert.equal(ui.queue.allowSend,false);
  assert.equal(ui.queue.items[0].status,'queued');
 });

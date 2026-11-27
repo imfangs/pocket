@@ -42,7 +42,7 @@ export class OfficialQueue {
     if (!this.hasLedger) return;
     db.exec(`CREATE TABLE IF NOT EXISTS official_queue_items(
       id TEXT PRIMARY KEY COLLATE NOCASE, thread_id TEXT NOT NULL, text TEXT NOT NULL, text_hash TEXT, baseline TEXT,
-      status TEXT NOT NULL, queue_id TEXT, turn_id TEXT, revision INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+      status TEXT NOT NULL, queue_id TEXT, turn_id TEXT, open_status TEXT, revision INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS official_queue_threads ON official_queue_items(thread_id,created_at DESC);
       CREATE TRIGGER IF NOT EXISTS official_queue_guard_legacy BEFORE INSERT ON dispatches
       WHEN EXISTS(SELECT 1 FROM official_queue_items WHERE id=NEW.id)
@@ -51,6 +51,7 @@ export class OfficialQueue {
       const columns = new Set(db.prepare('PRAGMA table_info(official_queue_items)').all().map(col => col.name));
       if (!columns.has('text_hash')) db.exec('ALTER TABLE official_queue_items ADD COLUMN text_hash TEXT');
       if (!columns.has('baseline')) db.exec('ALTER TABLE official_queue_items ADD COLUMN baseline TEXT');
+      if (!columns.has('open_status')) db.exec('ALTER TABLE official_queue_items ADD COLUMN open_status TEXT');
       const migrate = db.prepare(`UPDATE official_queue_items SET text_hash=?,
         text=CASE WHEN status IN ('accepted','rejected') THEN '' ELSE text END WHERE id=?`);
       for (const row of db.prepare('SELECT id,text FROM official_queue_items WHERE text_hash IS NULL').all()) {
@@ -74,8 +75,8 @@ export class OfficialQueue {
     this.probes.set(id, { result, expires: Date.now() + 30000 });
     return result;
   }
-  requireWritable(id) {
-    this.desktop.requireDispatchReady(id, { automatic: true });
+  requireWritable(id, { ownsSending = false } = {}) {
+    this.desktop.requireDispatchReady(id, { automatic: true, ownsSending });
     const thread = this.store.thread(id);
     if (thread.sourceExcluded || thread.separator || this.desktop.renamePending?.(id))
       throw new AppError('此会话暂时无法接收排队消息', 409);
@@ -86,18 +87,24 @@ export class OfficialQueue {
   receipt(row) {
     // A persisted claim with no running local add may have reached Codex before a restart.
     const status = row.status === 'pending' && !this.adding.has(row.id) ? 'unknown' : row.status;
-    return { requestId: row.id, text: row.text, status, ...(row.turn_id ? { turnId: row.turn_id } : {}) };
+    return { requestId: row.id, text: row.text, status, ...(row.turn_id ? { turnId: row.turn_id } : {}),
+      ...(row.open_status ? { openStatus: row.open_status } : {}) };
   }
   async list(id) {
     this.store.thread(id);
     const rows = this.hasLedger ? this.store.db.prepare(`SELECT * FROM official_queue_items WHERE thread_id=?
       ORDER BY created_at DESC,rowid DESC LIMIT 50`).all(id) : [];
-    let writable = true;
-    try { this.requireWritable(id); } catch (error) {
+    let available = false;
+    try {
+      this.requireWritable(id);
+      available = await this.capable(id);
+      if (available) this.requireWritable(id);
+    } catch (error) {
       if (error.status !== 409) throw error;
-      writable = false;
+      available = false;
     }
-    return { available: writable && await this.capable(id), items: rows.map(row => this.receipt(row)) };
+    return { available, ...(available && typeof this.desktop.openThread === 'function' ? { canSendAndOpen:true } : {}),
+      items: rows.map(row => this.receipt(row)) };
   }
   update(row, result, fromAdd) {
     let status = 'unknown', turn = null, queueId = null;
@@ -121,7 +128,12 @@ export class OfficialQueue {
     // text. Subsequent reads have only the fingerprint and native identities.
     return terminal(receipt.status) ? { ...receipt, text: row.text } : receipt;
   }
-  async add(id, input) {
+  send(id, input) {
+    if (!input || input.intent !== 'queue-and-open') throw new AppError('请选择有效的发送方式', 400);
+    const { intent, ...message } = input;
+    return this.add(id, message, { openAfterQueue:true });
+  }
+  async add(id, input, { openAfterQueue = false } = {}) {
     this.store.thread(id);
     if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !['requestId','text'].includes(key)) ||
         typeof input.requestId !== 'string' || !uuid.test(input.requestId) ||
@@ -137,6 +149,8 @@ export class OfficialQueue {
     const row = existing();
     if (row) return this.receipt(row);
     this.requireWritable(id);
+    if (openAfterQueue && typeof this.desktop.openThread !== 'function')
+      throw new AppError('此 Mac 当前无法打开目标会话，消息尚未提交', 409);
     const capable = await this.capable(id);
     const duringProbe = existing();
     if (duringProbe) return this.receipt(duringProbe);
@@ -157,8 +171,8 @@ export class OfficialQueue {
       if (db.prepare('SELECT 1 FROM dispatches WHERE id=? COLLATE NOCASE').get(requestId)) throw conflict();
       if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='original_core_attempts'").get() &&
           db.prepare('SELECT 1 FROM original_core_attempts WHERE id=? COLLATE NOCASE').get(requestId)) throw conflict();
-      db.prepare("INSERT INTO official_queue_items(id,thread_id,text,text_hash,baseline,status,created_at) VALUES(?,?,?,?,?,'pending',?)")
-        .run(requestId,id,text,hash,JSON.stringify(snapshot.baseline),Date.now());
+      db.prepare("INSERT INTO official_queue_items(id,thread_id,text,text_hash,baseline,status,open_status,created_at) VALUES(?,?,?,?,?,'pending',?,?)")
+        .run(requestId,id,text,hash,JSON.stringify(snapshot.baseline),openAfterQueue ? 'not_attempted' : null,Date.now());
       return null;
     });
     if (previous) return this.receipt(previous);
@@ -167,11 +181,39 @@ export class OfficialQueue {
     try {
       const claimed = this.row(requestId);
       const result = await this.request('add', id, { requestId, text });
-      return this.update(claimed, result, true);
+      const receipt = this.update(claimed, result, true);
+      if (openAfterQueue && result?.state === 'native_queued' && typeof result.queueId === 'string' &&
+          uuid.test(result.queueId) && receipt.status === 'native_queued')
+        return await this.openNewlyQueued(claimed, result.queueId);
+      return receipt;
     } finally {
       this.adding.delete(requestId);
       this.desktop.sending.delete(id);
     }
+  }
+  async openNewlyQueued(row, queueId) {
+    // Only the request which created the durable queue claim can get here.
+    // Record the attempt before calling macOS. A crash must never replay it.
+    const db = this.store.db;
+    try {
+      this.requireWritable(row.thread_id, { ownsSending:true });
+    } catch (error) {
+      if (error.status !== 404 && error.status !== 409) throw error;
+      db.prepare("UPDATE official_queue_items SET open_status='skipped' WHERE id=? AND open_status='not_attempted'").run(row.id);
+      return this.receipt(this.row(row.id));
+    }
+    const attempt = db.prepare("UPDATE official_queue_items SET open_status='unknown' WHERE id=? AND queue_id=? AND open_status='not_attempted' AND status='native_queued'").run(row.id, queueId);
+    if (attempt.changes) {
+      try {
+        await this.desktop.openThread(row.thread_id);
+      } catch {
+        // The queue receipt is independent of Launch Services. A lost open
+        // result leaves manual opening available without repeating the send.
+        return this.receipt(this.row(row.id));
+      }
+      db.prepare("UPDATE official_queue_items SET open_status='requested' WHERE id=? AND open_status='unknown'").run(row.id);
+    }
+    return this.receipt(this.row(row.id));
   }
   async check(id, requestId) {
     this.store.thread(id);

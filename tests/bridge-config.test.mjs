@@ -65,7 +65,7 @@ test('configured executable names are resolved on PATH without consulting FBT', 
   assert.deepEqual(node, py);
   assert.ok(isAbsolute(node.python) && existsSync(node.python));
   assert.equal(node.ipcModuleDirectory, modules); assert.equal(node.metadataModuleDirectory, modules);
-  assert.ok(node.appPath.endsWith('Codex.app'));
+  assert.match(node.appPath, /\/(?:Codex|ChatGPT)\.app$/);
 });
 
 test('malformed explicit fields and relative module paths fail rather than selecting another runtime', t => {
@@ -81,6 +81,7 @@ test('a repository export with unavailable author paths discovers Python and its
   const exported = join(fixture(t), 'export');
   for (const part of ['bin', 'server', 'config', 'vendor/codex-bridge']) mkdirSync(join(exported, part), { recursive: true });
   copyFileSync(join(root, 'bin/bridge_config.py'), join(exported, 'bin/bridge_config.py'));
+  copyFileSync(join(root, 'bin/bundled_cli.py'), join(exported, 'bin/bundled_cli.py'));
   copyFileSync(join(root, 'server/bridge-config.mjs'), join(exported, 'server/bridge-config.mjs'));
   for (const file of ['app_ipc.py', 'contracts.py', 'archive_cli.py', 'metadata_cli.py']) copyFileSync(join(modules, file), join(exported, 'vendor/codex-bridge', file));
   const missing = join(exported, 'unavailable');
@@ -95,7 +96,7 @@ test('a repository export with unavailable author paths discovers Python and its
   assert.ok(isAbsolute(node.python) && existsSync(node.python));
   assert.equal(node.ipcModuleDirectory, join(exported, 'vendor/codex-bridge'));
   assert.equal(node.metadataModuleDirectory, node.ipcModuleDirectory);
-  assert.ok(node.appPath.endsWith('Codex.app'));
+  assert.match(node.appPath, /\/(?:Codex|ChatGPT)\.app$/);
 });
 
 test('all desktop bridge entrypoints import without a FBT checkout or desktop connection', t => {

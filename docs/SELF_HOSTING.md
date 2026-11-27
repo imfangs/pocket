@@ -53,6 +53,8 @@ Use that same config for `doctor`, `start`, service management and password main
 
 ## 2. Check the local entry
 
+To start work in the official desktop app from Pocket, run `node bin/pocket.mjs desktop open` from your Mac checkout. Add `--thread <UUID>` to open an existing conversation or `--dry-run` to verify the selected app without opening it. Use the same `--config` as your Pocket installation where applicable. The launch receipt records the macOS opening request. Live control of a particular conversation has its own checks.
+
 Check `/api/health` succeeds and an unauthenticated `/api/catalog` request returns 401. Sign in locally and verify the conversation list and a message read.
 
 `doctor` checks runtime, bridge modules, App identity, source schema and built frontend. It reports desktop control and mobile connection as `not_checked`. A healthy process or authenticated read does not prove sending, filesystem access to every image, or phone connectivity. For a real control test, choose a conversation and action you authorize; preserve the original request ID and reconcile any unknown result before retrying.

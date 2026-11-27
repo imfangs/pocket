@@ -1,4 +1,13 @@
 {
+  "点会话标题，在「会话信息」中选「在 Mac 打开」。无需重发。": "Tap the chat title and choose Open on Mac in chat info. You don’t need to resend.",
+  "打开请求待核对。": "The open request is unconfirmed.",
+  "已请求在 Mac 打开": "Requested opening on the Mac",
+  "可能在所选 Mac 打开此会话，忙时排队。": "May open this chat on the selected Mac. Messages wait while it’s busy.",
+  "通过 Codex 队列发送，等待原会话取件。": "Codex will queue the message until the original chat can receive it.",
+  "可发送到 Codex": "Codex can receive messages",
+  "重试发送连接": "Retry delivery connection",
+  "正在检查发送方式…": "Checking delivery…",
+  "尚未确认打开。可在所选 Mac 打开原会话取件，无需重发。": "Opening the chat is unconfirmed. Open the original chat on the selected Mac to receive this message.",
   "加入 Codex 队列": "Queue in Codex",
   "核对 Codex 入队": "Check Codex queue",
   "未入队的消息（{{count}}）": "Messages not queued ({{count}})",

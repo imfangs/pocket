@@ -10,7 +10,7 @@ This is a support and evidence boundary for experimental source. An unverified i
 | --- | --- | --- |
 | Node.js | **26.x**, including built-in SQLite | Required by the Pocket startup CLI; other major versions are not supported |
 | Python | **3.11+**, standard library | Uses `tomllib`; current development checks use Python 3.14; interpreter paths are machine-owned |
-| Desktop | Signed Codex.app; nonstandard location via private `appPath` | App identity, executable bundled CLI and live protocol/owner checks remain required |
+| Desktop | Official signed Codex desktop, distributed as Codex.app or ChatGPT.app. Set a private `appPath` for a custom location. | Opening a thread requires the official bundle identity and thread links. Live control also requires a connection to the original executor. |
 | Source | `state_5.sqlite` thread columns and compatible `.codex-global-state.json`/pinned fields | Read-only schema checks and synthetic fixtures; future database names/layouts are not guessed |
 | Architecture | Apple Silicon is the current native evidence base | Intel needs independent native verification |
 | Browser | Current Chromium and WebKit; responsive PWA | Synthetic interaction/layout evidence; actual mobile browser and PWA behavior require device checks |
@@ -32,7 +32,7 @@ Pocket reports an unavailable desktop connection and preserves the original requ
 
 ## Known product limits
 
-On a Mac with the optional official Codex text queue enabled, **Add to Codex queue** sends a new text message to the original conversation's native queue. The desktop picks it up when that conversation is loaded and ready. A busy conversation waits for its current turn to finish. A cold or interrupted conversation can require opening or continuing it in the desktop app. Pocket reports the native queue receipt separately from the matching user item in a turn. Live status, steering, stopping, approvals and attachments retain their own capability requirements. The bundled CLI used for the queue integration was `0.171.0-alpha.13`.
+On a Mac with the official Codex text queue enabled, **Send** can deliver new plain text even when live desktop controls are offline. A current Mac API can ask the official app to open that chat after Codex acknowledges the enqueue. A queue-only Mac accepts the message and may need the chat opened manually. A busy or interrupted chat can wait until Codex is ready to consume the message. The phone distinguishes enqueue, the opening request and receipt in the original thread. Steering, stopping, approvals and attachments retain their own capability requirements. The bundled CLI used for the queue integration was `0.171.0-alpha.13`.
 
 - Pocket outbox and desktop queue are separate. An accepted submission is not proof that a model turn completed; unconfirmed results must be checked by the original request ID before replay.
 - Pocket reading watermarks are browser/origin, machine and source scoped. Native read-state writeback is not stable; cross-phone read synchronization is unavailable. Clearing site data or reinstalling the PWA loses browser state.

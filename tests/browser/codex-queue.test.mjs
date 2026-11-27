@@ -1,21 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHarness, engines, ids, refresh } from './fixture.mjs';
+import { createHarness, engines, ids } from './fixture.mjs';
 
 const formInput = page => page.getByRole('textbox', { name: '发送消息', exact: true });
-const queueAction = page => page.getByRole('button', { name: '加入 Codex 队列', exact: true });
+const queueAction = page => page.locator('.conversation-composer').getByRole('button', { name: '发送', exact: true });
 const disconnected = { source: 'rollout', runtime: 'unavailable', canSend: false, canAttemptSend: false,
   connection: { status: 'failed', code: 'desktop_disconnected', checkedAt: Date.now() } };
 
 for (const engine of engines) {
   test(`${engine}: a new text uses the native queue once and checks its receipt after a lost reply`, { timeout: 40000 }, async t => {
     const h = await createHarness(engine, { width: 375 }); t.after(() => h.close());
-    // First visit an older service: the control cannot be inferred from saved history.
+    // The previous native-queue service has no combined send/open capability.
     h.patchHistory(ids.regular, disconnected);
-    const page = await h.open(); await page.getByText('已有的合成回复', { exact: true }).waitFor();
     const requests = [], reads = []; let row, status = 'native_queued', available = true;
     const text = 'Only the original Codex queue should receive this';
-    await page.route('**/codex-queue**', async route => {
+    await h.route('**/codex-queue**', async route => {
       const req = route.request(), path = new URL(req.url()).pathname;
       const json = (value, code = 200) => route.fulfill({ status: code, contentType: 'application/json', body: JSON.stringify(value) });
       if (req.method() === 'POST') {
@@ -29,9 +28,8 @@ for (const engine of engines) {
       row = { ...row, status, ...(status === 'accepted' ? { turnId: 'a7100000-0000-4000-8000-000000000007', text: '' } : {}) };
       return json(row);
     });
-    const input = formInput(page);
-    await input.fill(text); assert.equal(await queueAction(page).count(), 0);
-    h.patchHistory(ids.regular, { ...disconnected, codexQueueSupported: true }); await refresh(page);
+    const page = await h.open(); await page.getByText('已有的合成回复', { exact: true }).waitFor();
+    const input = formInput(page); await input.fill(text);
     const action = queueAction(page); await action.waitFor();
     await input.dispatchEvent('compositionstart'); assert.equal(await action.isDisabled(), true);
     await input.dispatchEvent('compositionend'); await action.click();
@@ -66,10 +64,10 @@ for (const engine of engines) {
 
   test(`${engine}: a missing receipt keeps the first UUID after reopening and equal text can be submitted again after acceptance`, { timeout: 45000 }, async t => {
     const h = await createHarness(engine); t.after(() => h.close());
-    const page = await h.open(), input = formInput(page);
+    h.patchHistory(ids.regular, disconnected);
     const text = 'Synthetic missing original', posts = [], checks = [];
     let claim = null, deliver = false;
-    await page.route('**/codex-queue**', async route => {
+    await h.route('**/codex-queue**', async route => {
       const req = route.request(), path = new URL(req.url()).pathname;
       const reply = (body, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
       if (req.method() === 'POST') {
@@ -81,7 +79,8 @@ for (const engine of engines) {
       checks.push(path.split('/').at(-1));
       return deliver ? reply({ ...claim, status: 'accepted', turnId: 'a7100000-0000-4000-8000-000000000007', text: '' }) : reply({ error: 'No receipt' }, 404);
     });
-    h.patchHistory(ids.regular, { ...disconnected, codexQueueSupported: true }); await refresh(page);
+    const page = await h.open(), input = formInput(page);
+    await page.getByText('已有的合成回复', {exact:true}).waitFor();
     await input.fill(text); await queueAction(page).click();
     await page.getByText('Codex 队列回执待核对', { exact: true }).waitFor();
     assert.equal(await input.inputValue(), text);

@@ -66,7 +66,7 @@ test('verified connection does not grant sending permission before a fresh deskt
   const { html } = render('connected', { outbox: [] });
   assert.match(html, /同步中…/);
   assert.doesNotMatch(html, /发送并连接|连接原任务/);
-  assert.match(html, />发送<\/button>/);
+  assertPrimaryAction(html, { type: 'submit', disabled: true, text: '正在检查发送方式…' });
 });
 
 test('a newer fallback read does not keep claiming an old verified connection is live', () => {
@@ -103,7 +103,7 @@ test('a fresh resumed desktop clears an old failed connection without overriding
   assert.doesNotMatch(html, />发送<\/button>/);
 });
 
-test('incompatible history keeps text editable and queue storage available without promising automatic connection', () => {
+test('incompatible saved history keeps drafts editable while the independent send capability is first checked', () => {
   for (const readOnlyReason of ['desktop_protocol_incompatible', 'unsupported_app_identity', 'app_version_changed']) {
     const { html, drafts, controls } = render('idle', { connection: { status: 'idle' }, readOnlyReason, canAttemptSend: false, canAttemptCompact: false });
     assert.match(html, /class="composer-text-field"[\s\S]*class="composer-inline-state" role="status"/);
@@ -112,14 +112,13 @@ test('incompatible history keeps text editable and queue storage available witho
     assert.equal(controls.outbox.allowSend, false, 'incompatible history forbids immediate queue dispatch');
     assert.equal(controls.outbox.items[0].status, 'queued');
     assert.ok(controls.outbox.inlineTargets instanceof Map);
-    assertPrimaryAction(html, { type: 'submit', disabled: false, text: '加入队列' });
-    assert.match(html, /加入队列/);
+    assertPrimaryAction(html, { type: 'submit', disabled: true, text: '正在检查发送方式…' });
     assert.match(html, /Saved instruction/);
     assert.doesNotMatch(html.match(/<textarea[^>]*>/)[0], /disabled/);
     assert.equal(drafts.get(id).text, 'Keep this draft');
     const emptyQueue = render('idle', { connection: { status: 'idle' }, readOnlyReason, canAttemptSend: false, outbox: [] }).html;
     assert.doesNotMatch(emptyQueue, /发送并连接/);
-    assert.match(emptyQueue, /加入队列/);
+    assertPrimaryAction(emptyQueue, { type: 'submit', disabled: true, text: '正在检查发送方式…' });
   }
 });
 

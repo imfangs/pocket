@@ -13,14 +13,18 @@ const before = { anchors:[{ turnId:otherId, itemId:'last-item' }], atStart:true 
 const baseline = { state:'available', baseline:before };
 const input = () => ({ requestId: randomUUID(), text: '  keep my text\nexactly  ' });
 
-async function fixture(t, run, enabled = true) {
+async function fixture(t, run, enabled = true, openThread = async () => { throw Error('unexpected open'); }) {
   const directory = mkdtempSync(join(tmpdir(), 'pocket-official-queue-'));
   const source = { threads: [threadId,otherId].map(id => ({ id, title:'Synthetic task', archived:false })), projects:[], sourceInfo:{} };
   let app, base, auth, writes;
+  const desktopCalls = [];
   async function start(enabled) {
     app = makeApp({ dataDir:directory, codexHome:directory, officialQueue:{ enabled, run }, readSource:() => source,
-      openThread:async () => { throw Error('unexpected open'); },
-      desktopRequest:async () => ({ ok:false, code:'desktop_unavailable', sent:false }),
+      openThread,
+      desktopRequest:async payload => {
+        desktopCalls.push(payload.operation);
+        return { ok:false, code:'desktop_unavailable', sent:false };
+      },
       readHistory:() => ({ source:'rollout', runtime:'unavailable', canSend:false, messages:[] }) });
     await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
     base = 'http://127.0.0.1:' + app.server.address().port;
@@ -38,15 +42,18 @@ async function fixture(t, run, enabled = true) {
     get db() { return app.store.db; },
     get app() { return app; },
     source,
+    desktopCalls,
     codexHome:directory,
     async restart(enabled) { await close(); await start(enabled); },
     get(path='codex-queue', id=threadId, authenticated=true) {
       return fetch(base + '/api/tasks/' + id + '/' + path, { headers:authenticated ? auth : {} });
     },
-    post(data, path='codex-queue', csrf=true) {
+    post(data, path='codex-queue', csrf=true, { id=threadId, authenticated=true, signal } = {}) {
       const headers = { ...writes };
       if (!csrf) delete headers['X-Navigator-Token'];
-      return fetch(base + '/api/tasks/' + threadId + '/' + path, { method:'POST', headers, body:JSON.stringify(data) });
+      if (!authenticated) delete headers.Authorization;
+      const url = path === 'open' ? '/api/open/' + id : '/api/tasks/' + id + '/' + path;
+      return fetch(base + url, { method:'POST', headers, body:JSON.stringify(data), signal });
     },
   };
 }
@@ -74,7 +81,7 @@ test('Codex queue uses exact input, shares one probe, and checks the receipt wit
   assert.equal((await f.post(req, 'codex-queue', false)).status, 403);
   assert.equal((await (await f.get('history')).json()).codexQueueSupported, true);
   assert.deepEqual(calls, []);
-  assert.deepEqual(await (await f.get()).json(), { available:true, items:[] });
+  assert.deepEqual(await (await f.get()).json(), { available:true, canSendAndOpen:true, items:[] });
   assert.deepEqual(await (await f.post(req)).json(), { ...req, status:'native_queued' });
   assert.equal((await f.post({ ...req, text:req.text + 'changed' })).status, 409);
   assert.equal((await f.post(req, 'messages')).status, 409);
@@ -216,4 +223,198 @@ test('existing terminal rows retire their text while an interrupted old claim re
     threadId, requestId:pending.requestId, text:pending.text }]);
   assert.equal(f.db.prepare('SELECT text FROM official_queue_items WHERE id=?').get(req.requestId).text, '');
   assert.equal(f.db.prepare('SELECT text FROM official_queue_items WHERE id=?').get(pending.requestId).text, pending.text);
+});
+
+const sending = () => ({ ...input(), intent:'queue-and-open' });
+const pause = () => { let release; const promise = new Promise(resolve => { release = resolve; }); return { promise, release }; };
+
+test('send uses the explicit text intent, claims the UUID, and opens the exact cold thread only after native acknowledgement', async t => {
+  const added = pause(), ack = pause(), opened = pause(), finishOpen = pause();
+  const queueId = randomUUID(), calls = [], opens = [], req = sending();
+  const f = await fixture(t, async p => {
+    calls.push(p.operation);
+    if (p.operation === 'probe') return { state:'available' };
+    if (p.operation === 'baseline') return baseline;
+    assert.equal(p.operation, 'add');
+    assert.equal(p.threadId,threadId); assert.equal(p.requestId,req.requestId); assert.equal(p.text,req.text);
+    added.release(); await ack.promise;
+    return { state:'native_queued', queueId };
+  }, true, async id => {
+    assert.equal(id,threadId);
+    const row = f.db.prepare('SELECT status,queue_id,open_status FROM official_queue_items WHERE id=?').get(req.requestId);
+    assert.equal(row.status,'native_queued'); assert.equal(row.queue_id,queueId); assert.equal(row.open_status,'unknown');
+    opens.push(id); opened.release(); await finishOpen.promise;
+  });
+  assert.equal((await (await f.get()).json()).canSendAndOpen,true);
+  assert.equal((await f.post(req,'send',false)).status,403);
+  assert.equal((await f.post(req,'send',true,{authenticated:false})).status,401);
+  for (const bad of [{...req,intent:'immediate'},input(),{...req,attachments:[]},{...req,threadId:otherId}])
+    assert.equal((await f.post(bad,'send')).status,400);
+  assert.deepEqual(calls,['probe']); assert.equal(opens.length,0);
+
+  const controller = new AbortController();
+  const first = f.post(req,'send',true,{signal:controller.signal}).catch(e => e.name);
+  await added.promise;
+  try {
+    assert.equal((await (await f.post(req,'send')).json()).status,'pending');
+    assert.equal(opens.length,0);
+    ack.release(); await opened.promise;
+    assert.equal((await (await f.post(req,'send')).json()).openStatus,'unknown');
+    // Simulate the browser losing its HTTP acknowledgement after the OS call.
+    controller.abort(); assert.equal(await first,'AbortError');
+  } finally { ack.release(); finishOpen.release(); }
+  const expected = { requestId:req.requestId, text:req.text, status:'native_queued', openStatus:'requested' };
+  let replay;
+  for (let i=0; i<30; i++) {
+    replay = await (await f.post(req,'send')).json();
+    if (replay.openStatus === 'requested') break;
+    await new Promise(resolve => setTimeout(resolve,5));
+  }
+  assert.deepEqual(replay,expected);
+  await f.restart(true);
+  assert.deepEqual(await (await f.post(req,'send')).json(),expected);
+  assert.deepEqual(await (await f.post({requestId:req.requestId,text:req.text})).json(),expected);
+  assert.equal((await f.post(req,'send',true,{id:otherId})).status,409);
+  assert.equal((await f.post({...req,text:'changed'},'send')).status,409);
+  assert.equal((await f.post({requestId:req.requestId,text:req.text},'messages')).status,409);
+  assert.deepEqual(calls,['probe','baseline','add']); assert.deepEqual(opens,[threadId]);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM dispatches').get().n,0);
+});
+
+test('lost native acknowledgement, a prior queue-only claim, and legacy receipts never gain an auto-open on replay', async t => {
+  let outcome = 'lost';
+  const ops = [], opens = [], qid = randomUUID();
+  const f = await fixture(t, async ({operation}) => {
+    ops.push(operation);
+    if (operation === 'probe') return {state:'available'};
+    if (operation === 'baseline') return baseline;
+    if (operation === 'add' && outcome === 'lost') throw Error('no reply');
+    return {state:'native_queued',queueId:qid};
+  }, true, async id => { opens.push(id); });
+  const req=sending();
+  assert.deepEqual(await (await f.post(req,'send')).json(), { requestId:req.requestId,text:req.text,status:'unknown',openStatus:'not_attempted' });
+  await f.restart(true);
+  assert.equal((await (await f.post(req,'send')).json()).status,'unknown');
+  assert.equal((await (await f.get('codex-queue/'+req.requestId)).json()).status,'native_queued');
+  assert.equal((await (await f.post(req,'send')).json()).openStatus,'not_attempted');
+  outcome = 'ack';
+  const only = input();
+  const original = await (await f.post(only)).json();
+  assert.deepEqual(await (await f.post({...only,intent:'queue-and-open'},'send')).json(),original);
+  for (const status of ['pending','unknown','accepted','queued']) {
+    const old=sending();
+    f.db.prepare('INSERT INTO dispatches(id,thread_id,text_hash,status,created_at) VALUES(?,?,?,?,?)').run(old.requestId,threadId,'legacy',status,1);
+    assert.equal((await f.post(old,'send')).status,409);
+  }
+  assert.deepEqual(opens,[]);assert.equal(ops.filter(x=>x==='add').length,2);
+});
+
+test('unavailable, paused and archived targets cannot submit or open; a change while awaiting the ACK suppresses only opening', async t => {
+  let mode='unavailable';
+  const adding=pause(), ack=pause(), calls=[], opens=[];
+  const f=await fixture(t,async ({operation})=>{
+    calls.push(operation);
+    if (operation==='probe') return {state:mode==='unavailable'?'unavailable':'available'};
+    if (operation==='baseline') return baseline;
+    adding.release(); await ack.promise; return {state:'native_queued',queueId:randomUUID()};
+  },false,async id=>{opens.push(id);});
+  assert.equal((await (await f.get()).json()).canSendAndOpen,undefined);
+  assert.equal((await f.post(sending(),'send')).status,409);assert.deepEqual(calls,[]);
+  await f.restart(true);
+  assert.equal((await f.post(sending(),'send')).status,409);
+  assert.equal((await (await f.get()).json()).canSendAndOpen,undefined);
+  mode='supported';await f.restart(true);
+  f.db.prepare('INSERT INTO queue_pauses VALUES(?,?,?)').run(threadId,randomUUID(),Date.now());
+  assert.equal((await f.post(sending(),'send')).status,409);
+  assert.equal((await (await f.get()).json()).canSendAndOpen,undefined);
+  f.db.prepare('DELETE FROM queue_pauses WHERE thread_id=?').run(threadId);
+  const req=sending(), response=f.post(req,'send');
+  await adding.promise;
+  f.source.threads[0].archived=true;f.app.sync();ack.release();
+  const receipt=await (await response).json();
+  assert.equal(receipt.status,'native_queued');assert.equal(receipt.openStatus,'skipped');
+  assert.equal((await f.post(sending(),'send')).status,409);
+  assert.deepEqual(await (await f.post(req,'send')).json(),receipt);
+  assert.deepEqual(opens,[]);assert.equal(calls.filter(x=>x==='add').length,1);
+});
+
+test('an unconfirmed open preserves the independent queue receipt and is never retried automatically', async t => {
+  const opens=[], calls=[];
+  const f=await fixture(t,async ({operation})=>{
+    calls.push(operation);
+    if(operation==='probe')return {state:'available'};
+    if(operation==='baseline')return baseline;
+    return {state:'native_queued',queueId:randomUUID()};
+  },true,async id=>{opens.push(id);throw Error('Launch Services timed out');});
+  const req=sending(), receipt=await (await f.post(req,'send')).json();
+  assert.equal(receipt.status,'native_queued');assert.equal(receipt.openStatus,'unknown');
+  await f.restart(false);
+  assert.deepEqual(await (await f.post(req,'send')).json(),receipt);
+  assert.equal((await (await f.get()).json()).canSendAndOpen,undefined);
+  assert.deepEqual(opens,[threadId]);assert.deepEqual(calls,['probe','baseline','add']);
+});
+
+test('restarting across the native-write and open-request boundaries only returns the original receipt',async t=>{
+  const opens=[], calls=[];
+  const queueId=randomUUID();
+  const f=await fixture(t,async ({operation})=>{calls.push(operation);return {state:'native_queued',queueId};},true,async id=>{opens.push(id);});
+  const windows=[['pending','not_attempted'],['native_queued','not_attempted'],['native_queued','unknown'],['native_queued','requested']];
+  const receipts=windows.map(([status,openStatus])=>{
+    const req=sending();
+    f.db.prepare('INSERT INTO official_queue_items(id,thread_id,text,text_hash,baseline,status,queue_id,open_status,created_at) VALUES(?,?,?,?,?,?,?,?,?)')
+      .run(req.requestId,threadId,req.text,createHash('sha256').update(req.text).digest('hex'),JSON.stringify(before),
+        status,status==='native_queued'?queueId:null,openStatus,Date.now());
+    return {req,status:status==='pending'?'unknown':status,openStatus};
+  });
+  await f.restart(true);
+  for(const {req,status,openStatus} of receipts){
+    const replies=await Promise.all([f.post(req,'send'),f.post(req,'send')]);
+    for(const response of replies) assert.deepEqual(await response.json(),{requestId:req.requestId,text:req.text,status,openStatus});
+  }
+  assert.deepEqual(calls,[]);assert.deepEqual(opens,[]);
+  const first=receipts[0].req;
+  assert.equal((await (await f.get('codex-queue/'+first.requestId)).json()).status,'native_queued');
+  assert.equal((await (await f.post(first,'send')).json()).openStatus,'not_attempted');
+  assert.deepEqual(calls,['check']);assert.deepEqual(opens,[]);
+});
+
+test('open-only opens the selected original thread without starting legacy recovery or replaying any send',async t=>{
+  const opens=[],calls=[];
+  const opening=pause(), release=pause();
+  let mode='lost-open-response';
+  const f=await fixture(t,async ({operation})=>{calls.push(operation);throw Error('no queue calls expected');},true,async id=>{
+    opens.push(id);
+    if(mode==='lost-open-response'){opening.release();await release.promise;}
+    if(mode==='launcher-failed')throw Error('private launcher diagnostic');
+  });
+  const legacy=input();
+  f.db.prepare('INSERT INTO dispatches(id,thread_id,text_hash,status,created_at) VALUES(?,?,?,?,?)').run(legacy.requestId,threadId,'old','queued',1);
+  f.db.prepare('INSERT INTO outgoing_messages(id,thread_id,text) VALUES(?,?,?)').run(legacy.requestId,threadId,legacy.text);
+  f.db.prepare('INSERT INTO queue_pauses VALUES(?,?,?)').run(threadId,randomUUID(),Date.now());
+  assert.equal((await f.post({intent:'open-only'},'open',false)).status,403);
+  assert.equal((await f.post({intent:'open-only'},'open',true,{authenticated:false})).status,401);
+  assert.equal((await f.post({intent:'open-only',text:'never send'},'open')).status,400);
+  f.app.lifecycle.blocked.add(threadId);
+  assert.equal((await f.post({intent:'open-only'},'open')).status,409);
+  f.app.lifecycle.blocked.delete(threadId);
+  assert.deepEqual(opens,[]);
+  const controller=new AbortController();
+  const lost=f.post({intent:'open-only'},'open',true,{signal:controller.signal}).catch(e=>e.name);
+  await opening.promise;controller.abort();assert.equal(await lost,'AbortError');release.release();
+  mode='normal';
+  const response=await f.post({intent:'open-only'},'open');
+  assert.equal(response.status,200);
+  const result=await response.json();
+  assert.equal(result.status,'open_requested');assert.equal(result.thread.id,threadId);assert.deepEqual(result.connection,{status:'idle'});
+  assert.equal((await (await f.get('connection')).json()).status,'idle');
+  f.source.threads[1].archived=true;f.app.sync();
+  const archived=await (await f.post({intent:'open-only'},'open',true,{id:otherId})).json();
+  assert.equal(archived.status,'open_requested');assert.equal(archived.readOnly,true);assert.equal(archived.thread.id,otherId);
+  assert.equal((await f.post({intent:'open-only'},'open',true,{id:randomUUID()})).status,404);
+  mode='launcher-failed';
+  assert.equal((await f.post({intent:'open-only'},'open')).status,503);
+  assert.deepEqual(opens,[threadId,threadId,otherId,threadId]);
+  assert.deepEqual(calls,[]);assert.deepEqual(f.desktopCalls,[]);
+  assert.equal(f.db.prepare('SELECT status FROM dispatches WHERE id=?').get(legacy.requestId).status,'queued');
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM official_queue_items').get().n,0);
 });

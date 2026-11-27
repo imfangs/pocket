@@ -676,8 +676,14 @@ export default function App({
   });
   const open = useCallback(
     async (t: Thread, options?: ConnectOptions) => {
+      const source = catalogScope.current;
       const result = await api<OpenThreadResult>(`/api/open/${t.id}`, "POST",
-        options?.intent === "reading" ? { intent: "reading" } : undefined);
+        options?.intent ? { intent: options.intent } : undefined);
+      if (options?.intent === "open-only") {
+        if (result.status !== "open_requested" || result.thread?.id !== t.id) throw new Error("打开请求待核对。");
+        if (catalogScope.current === source && !options.quiet) notify("已请求在 Mac 打开");
+        return result;
+      }
       if (result.status === "skipped" || options?.intent === "reading") return result;
       catalogReader.invalidate();
       setCatalog((c) => ({

@@ -4,7 +4,8 @@ import { join, resolve } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { readPocketConfig, setupPocket } from './pocket-config.mjs';
+import { defaultConfigPath, readPocketConfig, setupPocket } from './pocket-config.mjs';
+import { openDesktop } from './desktop-open.mjs';
 import { readBridgeConfig } from '../server/bridge-config.mjs';
 import { normalizeDeploymentConfig } from '../server/deployment-config.mjs';
 import { acquireDataLock } from './pocket-lock.mjs';
@@ -12,17 +13,21 @@ import { createServer } from 'node:net';
 import { isMain } from './is-main.mjs';
 const exec = promisify(execFile);
 
-function argumentsOf(args) {
+function argumentsOf(args, command) {
   const values = {}, positional = [];
+  const valueOptions = command === 'desktop' ? ['config','thread'] :
+    ['config','port','data-dir','codex-home','public-origin','machine-id','label'];
   for (let i=0; i<args.length; i++) {
     if (!args[i].startsWith('--')) { positional.push(args[i]); continue; }
     const key=args[i].slice(2);
+    if (command==='desktop' && (!['config','thread','dry-run'].includes(key) || Object.hasOwn(values,key))) throw new Error('Invalid desktop option');
+    if (command==='desktop' && key==='dry-run') { values.dryRun=true; continue; }
     if (key==='apply') { values.apply=true; continue; }
     if (key==='additional-public-origin') {
       if (!args[i+1] || args[i+1].startsWith('--')) throw new Error('Invalid Pocket CLI option');
       (values[key] ||= []).push(args[++i]); continue;
     }
-    if (!['config','port','data-dir','codex-home','public-origin','machine-id','label'].includes(key) || !args[i+1] || args[i+1].startsWith('--')) throw new Error('Invalid Pocket CLI option');
+    if (!valueOptions.includes(key) || !args[i+1] || args[i+1].startsWith('--')) throw new Error('Invalid Pocket CLI option');
     values[key]=args[++i];
   }
   return { values, positional };
@@ -65,9 +70,17 @@ export async function doctor(path) {
   return report;
 }
 export async function main(args=process.argv.slice(2)) {
-  const command=args.shift()||'help'; const {values,positional}=argumentsOf(args);
+  const command=args.shift()||'help'; const {values,positional}=argumentsOf(args,command);
   const path=values.config ? resolve(values.config) : undefined;
-  if (command==='help') { console.log('Pocket: setup | doctor | start | service install/uninstall/status. Use --config /absolute/path/config.json.'); return; }
+  if (command==='help') { console.log('Pocket: setup | doctor | start | desktop open [--thread UUID] [--dry-run] | service install/uninstall/status. Use --config /absolute/path/config.json.'); return; }
+  if (command==='desktop') {
+    if (positional.length!==1 || positional[0]!=='open') throw new Error('Use desktop open [--thread UUID] [--dry-run]');
+    const selected = path || process.env.POCKET_CONFIG;
+    const bridgeConfig = selected ? readPocketConfig(selected).value.bridgeConfig : process.env.NAVIGATOR_BRIDGE_CONFIG ||
+      (existsSync(defaultConfigPath) ? readPocketConfig(defaultConfigPath).value.bridgeConfig : undefined);
+    console.log(JSON.stringify(await openDesktop({ threadId:values.thread, dryRun:values.dryRun, bridgeConfig })));
+    return;
+  }
   if (command==='setup') {
     const result=setupPocket({ path,port:values.port===undefined?4397:Number(values.port),dataDir:values['data-dir'],codexHome:values['codex-home'],publicOrigin:values['public-origin'],additionalPublicOrigins:values['additional-public-origin'],machineId:values['machine-id'],label:values.label });
     console.log(JSON.stringify({ok:true,created:result.created,configFile:result.path,next:'npm run build && npm start'})); return;

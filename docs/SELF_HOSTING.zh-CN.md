@@ -51,6 +51,8 @@ doctor、start、后台服务和口令维护全程使用同一 config。另一�
 
 ## 2. 验证本机入口
 
+想从 Pocket 启动官方 Codex 开工时，在 Mac 项目目录运行 `node bin/pocket.mjs desktop open`。加 `--thread <UUID>` 可打开原会话，加 `--dry-run` 只验证选中的官方应用。自定义安装沿用同一份 `--config`。启动回执记录 macOS 已接到打开请求，特定会话能否实时控制仍由独立观测确认。
+
 检查 `/api/health` 成功、未登录访问 `/api/catalog` 返回401；本人登录后核对列表和一段消息正文。
 
 `doctor` 检查运行时、桥接模块、App 身份、来源 schema 和构建结果；真实控制与手机连接会标为 `not_checked`。进程健康、读取成功都不能证明发送、每张图片的文件权限或手机网络已经可用。真实控制测试使用你授权的会话和动作；结果未知时保留原请求 ID，先查回执再决定重试。

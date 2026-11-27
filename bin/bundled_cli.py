@@ -74,6 +74,43 @@ def bundled_cli(app, desktop_version=None):
     return {"entrypoint": paths[0], "executable": paths[1]}
 
 
+def verified_launch_bundle(path):
+    app = desktop_app(path)
+    bundled_cli(app["path"])
+    if sys.platform != "darwin":
+        raise BundledCLIError("desktop_requires_macos")
+    requirement = 'anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2" and identifier "com.openai.codex"'
+    try:
+        signed = subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "-R=" + requirement, str(app["path"])],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise BundledCLIError("desktop_signature_unverified") from error
+    if signed.returncode:
+        raise BundledCLIError("desktop_signature_unverified")
+    declared = app["info"].get("CFBundleURLTypes")
+    thread_links = isinstance(declared, list) and any(
+        isinstance(entry, dict) and isinstance(entry.get("CFBundleURLSchemes"), list)
+        and "codex" in entry["CFBundleURLSchemes"] for entry in declared)
+    return {"appPath": str(app["path"]), "bundleId": app["info"]["CFBundleIdentifier"],
+            "appVersion": app["version"], "threadLinks": thread_links}
+
+
+def discover_desktop(candidates=None, verify=verified_launch_bundle):
+    if candidates is None:
+        candidates = [directory / name for directory in (Path("/Applications"), Path.home() / "Applications")
+                      for name in ("Codex.app", "ChatGPT.app")]
+    for path in candidates:
+        if path.is_dir():
+            try:
+                return verify(path)["appPath"]
+            except BundledCLIError:
+                continue
+    # Retain the conventional installation placeholder when Codex isn't installed.
+    if candidates[0].exists():
+        raise BundledCLIError("no_verified_desktop_found")
+    return str(candidates[0])
+
+
 def verify_cli(binary, home, sqlite_home=None):
     """Require a working Codex CLI probe; annotate unverified behavior contracts."""
     env = {**os.environ, "CODEX_HOME": str(home), "CODEX_SQLITE_HOME": str(sqlite_home or home)}
@@ -101,3 +138,15 @@ def verify_cli(binary, home, sqlite_home=None):
         except (AttributeError, OSError, ValueError):
             pass
     return version
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1:] == ["discover-desktop"]:
+            print(discover_desktop())
+        elif len(sys.argv) == 3 and sys.argv[1] == "verify-desktop":
+            print(json.dumps(verified_launch_bundle(sys.argv[2])))
+        else:
+            raise BundledCLIError("invalid_desktop_probe")
+    except BundledCLIError as error:
+        sys.exit(error.code)

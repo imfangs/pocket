@@ -49,8 +49,8 @@ def _app(value, automatic):
         value = _absolute(value, "appPath")
         if not automatic or Path(value).is_dir():
             return value
-    candidates = (Path("/Applications/Codex.app"), Path.home() / "Applications/Codex.app")
-    return str(next((path for path in candidates if path.is_dir()), candidates[0]))
+    from bundled_cli import discover_desktop
+    return discover_desktop()
 
 
 def load_bridge_config():

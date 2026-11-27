@@ -4,8 +4,6 @@ import { resolve, join, extname } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { pipeline } from "node:stream/promises";
 import { NavigatorStore, AppError } from "./store.mjs";
 import { readCodexSource } from "./source.mjs";
@@ -30,11 +28,11 @@ import { dispatchResponse } from "./dispatch-response.mjs";
 import { isIP } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { isMain } from "../bin/is-main.mjs";
+import { openDesktop } from "../bin/desktop-open.mjs";
 import { readDeploymentConfig, normalizeDeploymentConfig, readClientProfile } from "./deployment-config.mjs";
 import { normalizeClientConfig, serializeClientConfig } from "../shared/client-config.mjs";
 import { htmlPreviewShellPath, htmlPreviewShellAlias, interactiveHtmlPolicy } from "../shared/html-runtime-policy.mjs";
 
-const exec = promisify(execFile);
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const mime = {
   ".html": "text/html; charset=utf-8",
@@ -74,10 +72,7 @@ export function makeApp(options = {}) {
     process.env.NAVIGATOR_CODEX_HOME ||
     join(homedir(), ".codex");
   const auth = new AccessControl(store.directory, store.db, { minimumPassphraseLength: deployment.minimumPassphraseLength });
-  const openThread =
-    options.openThread ||
-    ((id) =>
-      exec("/usr/bin/open", [`codex://threads/${id}`], { timeout: 10000 }));
+  const openThread = options.openThread || (id => openDesktop({ threadId:id }));
   const desktop = new DesktopService(
     store,
     codexHome,
@@ -476,6 +471,9 @@ export function makeApp(options = {}) {
       const taskConnection = path.match(/^\/api\/tasks\/([a-f0-9-]{36})\/connection$/i);
       if (taskConnection && method === "GET")
         return json(res, 200, desktop.connection(taskConnection[1]));
+      const taskSend = path.match(/^\/api\/tasks\/([a-f0-9-]{36})\/send$/i);
+      if (taskSend && method === "POST")
+        return json(res, 200, await officialQueue.send(taskSend[1], await body(req, 70000)));
       const codexQueue = path.match(/^\/api\/tasks\/([a-f0-9-]{36})\/codex-queue(?:\/([a-f0-9-]{36}))?$/i);
       if (codexQueue && method === "GET")
         return json(res, 200, codexQueue[2] ? await officialQueue.check(codexQueue[1], codexQueue[2]) : await officialQueue.list(codexQueue[1]));
@@ -735,7 +733,7 @@ export function makeApp(options = {}) {
         const input = await body(req, 1024, true);
         if (!input || typeof input !== "object" || Array.isArray(input) ||
             Object.keys(input).some(key => key !== "intent") ||
-            input.intent !== undefined && input.intent !== "reading")
+            input.intent !== undefined && !["reading", "open-only"].includes(input.intent))
           throw new AppError("连接参数无效", 400);
         const t = store.thread(open[1]);
         if (input.intent === "reading") {
@@ -747,6 +745,15 @@ export function makeApp(options = {}) {
         desktop.requireLifecycleOpen(t.id);
         if (t.missing)
           throw new AppError("来源中已找不到这条会话，请先同步", 409);
+        if (input.intent === "open-only") {
+          if (t.sourceExcluded || t.separator || desktop.renamePending?.(t.id))
+            throw new AppError("当前无法打开这条会话", 409);
+          try { await openThread(t.id); }
+          catch { throw new AppError("Mac 未确认打开这条会话", 503); }
+          const thread = store.recordOpen(t.id);
+          return json(res, 200, { status: "open_requested", thread, connection: { status: "idle" },
+            ...(thread.archived ? { readOnly:true } : {}) });
+        }
         if (t.archived) {
           await openThread(t.id);
           return json(res, 200, { status: "handoff_requested", thread: store.recordOpen(t.id),

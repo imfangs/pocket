@@ -54,9 +54,11 @@
     padding-inline: 4px;
   }
 }
-/* The two queues have different owners. Keep both controls reachable on a phone. */
-.composer-actions:has(.codex-queue-action) { flex-wrap: wrap; }
-.conversation:has(.outbox-inline-actions textarea, .outbox textarea) .codex-queue-action { display: none; }
+/* Keep the retry action reachable alongside the primary action on narrow screens. */
+.composer-actions:has(.composer-retry-delivery) { flex-wrap: wrap; }
+.composer-delivery-hint { display:block; padding:0 8px 4px; color:var(--muted); font-size:12px; }
+.conversation-composer.is-compact .composer-delivery-hint,
+.conversation:has(.outbox-inline-actions textarea, .outbox textarea) :is(.composer-retry-delivery,.composer-delivery-hint) { display:none; }
 .codex-queue-receipts { display: grid; gap: 8px; margin: 10px 0; }
 .codex-queue-receipt { padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-control); }
 .codex-queue-receipt p { margin: 0 0 4px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 5.5em; overflow: auto; }

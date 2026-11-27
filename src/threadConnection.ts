@@ -8,7 +8,7 @@ export type ThreadConnection = { status: "idle" } | {
   code?: string;
 };
 export type OpenThreadResult = { status: string; thread: Thread; connection?: ThreadConnection; readOnly?: boolean };
-export type ConnectOptions = { quiet?: boolean; intent?: "reading" };
+export type ConnectOptions = { quiet?: boolean; intent?: "reading" | "open-only" };
 
 // History and the small connection endpoint can finish in either order. A late
 // snapshot must not turn a verified/failed attempt back into "connecting".

@@ -108,29 +108,44 @@ test('package resolution rejects paths outside the verified App resources', asyn
 
 test('creation and archive continue after an unverified CLI warning without changing dispatch arguments', async t => {
   const app = fixture(t, [launcher, executable]);
+  const bridgeConfig = join(app, 'fixture-bridge.json');
+  writeFileSync(bridgeConfig, '{}');
   const { stdout, stderr } = await exec(config.python, ['-B', '-c', `
 import importlib.util,json,sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 sys.path.insert(0,sys.argv[1])
+import bundled_cli
 app=Path(sys.argv[2])
 results=[]
-calls=[]
+signature_checks=[]
+business_calls=[]
 def probe_or_dispatch(args,**kwargs):
- calls.append([str(value) for value in args])
+ if args[0]=='/usr/bin/codesign':
+  signature_checks.append(list(args))
+  return SimpleNamespace(returncode=0)
+ business_calls.append([str(value) for value in args])
  return SimpleNamespace(returncode=0,stdout='codex-cli 99.0.0' if args[-1]=='--version' else '',stderr='')
-for filename in ('create-thread.py','archive-thread.py'):
- spec=importlib.util.spec_from_file_location(filename,Path(sys.argv[1])/filename)
- module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
- module.CONFIG={**module.CONFIG,'appPath':str(app),'supportedVersion':'unverified'}
- module.subprocess.run=probe_or_dispatch
- if filename=='create-thread.py':results.append({'kind':'create','binary':str(module.binary_for(app))})
- else:results.append({'kind':'archive','returncode':module.official(app/'Contents/Resources/codex-cli/bin/codex','archive','fixture',SimpleNamespace(home=app,sqlite_home=app)).returncode})
-print(json.dumps({'results':results,'calls':calls}))
-`, bin, app]);
+discover=bundled_cli.discover_desktop
+def discover_fixture():
+ with patch.object(sys,'platform','darwin'):
+  return discover([app])
+with patch.object(bundled_cli,'discover_desktop',discover_fixture), patch('subprocess.run',side_effect=probe_or_dispatch):
+ for filename in ('create-thread.py','archive-thread.py'):
+  spec=importlib.util.spec_from_file_location(filename,Path(sys.argv[1])/filename)
+  module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+  assert Path(module.CONFIG['appPath'])==app.resolve()
+  if filename=='create-thread.py':results.append({'kind':'create','binary':str(module.binary_for(app))})
+  else:results.append({'kind':'archive','returncode':module.official(app/'Contents/Resources/codex-cli/bin/codex','archive','fixture',SimpleNamespace(home=app,sqlite_home=app)).returncode})
+print(json.dumps({'results':results,'signatureChecks':signature_checks,'businessCalls':business_calls}))
+`, bin, app], { env: { ...process.env, NAVIGATOR_BRIDGE_CONFIG:bridgeConfig } });
   const value = JSON.parse(stdout), binary = join(app, 'Contents/Resources', launcher);
   assert.deepEqual(value.results, [{ kind: 'create', binary: realpathSync(binary) }, { kind: 'archive', returncode: 0 }]);
-  assert.deepEqual(value.calls, [[realpathSync(binary), '--version'], [binary, '--version'], [binary, 'archive', 'fixture', '-c', 'sqlite_home=' + JSON.stringify(app)]]);
+  const signatureCheck = ['/usr/bin/codesign','--verify','--strict',
+    '-R=anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2" and identifier "com.openai.codex"',realpathSync(app)];
+  assert.deepEqual(value.signatureChecks,[signatureCheck,signatureCheck]);
+  assert.deepEqual(value.businessCalls, [[realpathSync(binary), '--version'], [binary, '--version'], [binary, 'archive', 'fixture', '-c', 'sqlite_home=' + JSON.stringify(app)]]);
   const warnings = stderr.split('\n').filter(line => line.startsWith('POCKET_BRIDGE_WARNING_V1 '));
   assert.equal(warnings.length, 2);
   assert.ok(warnings.every(line => !line.includes(app) && line.length <= 256));

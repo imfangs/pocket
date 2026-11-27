@@ -23,9 +23,10 @@ function assertPrimaryAction(html, { type, disabled, text }) {
   assert.equal(content.replace(/<[^>]*>/g, ''), text);
 }
 
-test('an empty persisted conversation can submit its first message and connect without a prior owner', () => {
-  const { html } = render();
-  assertPrimaryAction(html, { type: 'submit', disabled: false, text: '发送' });
+test('an empty persisted conversation preserves its first message while independent delivery is checked', () => {
+  const { html, drafts } = render();
+  assertPrimaryAction(html, { type: 'submit', disabled: true, text: '正在检查发送方式…' });
+  assert.equal(drafts.get(id).text, 'Retained draft');
   assert.doesNotMatch(html, /发送并连接|连接任务/);
 });
 test('waiting archive blocks sending and reconnecting but preserves an editable draft', () => {
