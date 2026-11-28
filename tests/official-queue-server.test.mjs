@@ -418,3 +418,33 @@ test('open-only opens the selected original thread without starting legacy recov
   assert.equal(f.db.prepare('SELECT status FROM dispatches WHERE id=?').get(legacy.requestId).status,'queued');
   assert.equal(f.db.prepare('SELECT count(*) AS n FROM official_queue_items').get().n,0);
 });
+
+test('the receipt endpoint reconciles an archived thread with the original claim and never opens or resends',async t=>{
+  const req=input(), queueId=randomUUID(), turnId=randomUUID(), calls=[], opens=[];
+  let observed={state:'unknown'};
+  const f=await fixture(t,async p=>{
+    calls.push(p.operation);
+    switch(p.operation) {
+      case 'probe': return {state:'available'};
+      case 'baseline': return baseline;
+      case 'add': return {state:'native_queued',queueId};
+      case 'check':
+        assert.deepEqual(p,{operation:'check',codexHome:f.codexHome,threadId,requestId:req.requestId,text:req.text,baseline:before});
+        return observed;
+      default: assert.fail('Unexpected native operation');
+    }
+  },true,async id=>{opens.push(id);});
+  assert.equal((await (await f.post(req)).json()).status,'native_queued');
+  f.source.threads[0].archived=true;
+  f.app.sync();
+  assert.equal((await (await f.get()).json()).available,false);
+  const route='codex-queue/'+req.requestId;
+  assert.equal((await (await f.get(route)).json()).status,'unknown');
+  observed={state:'accepted',turnId};
+  const settled=await (await f.get(route)).json();
+  assert.deepEqual(settled,{...req,status:'accepted',turnId});
+  assert.deepEqual(await (await f.get(route)).json(),{...settled,text:''});
+  assert.deepEqual(await (await f.post({...req,intent:'queue-and-open'},'send')).json(),{...settled,text:''});
+  assert.deepEqual(calls,['probe','baseline','add','check','check']);
+  assert.deepEqual(opens,[]);
+});

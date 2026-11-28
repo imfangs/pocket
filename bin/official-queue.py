@@ -13,7 +13,7 @@ from bundled_cli import bundled_cli
 from model_settings import valid_thread_id
 
 
-METHODS = frozenset({'initialize', 'thread/queue/list', 'thread/queue/add', 'thread/items/list'})
+METHODS = frozenset({'initialize', 'thread/queue/list', 'thread/queue/add', 'thread/items/list', 'thread/list'})
 MAX_FRAME = 8 * 1024 * 1024
 PAGE_SIZE = 50
 
@@ -23,8 +23,9 @@ class Unavailable(Exception):
 
 
 class RpcError(Exception):
-    def __init__(self, code):
+    def __init__(self, code, *, specific_reason=False):
         self.code = code
+        self.generic_invalid_request = type(code) is int and code == -32600 and not specific_reason
 
 
 def signed_cli():
@@ -119,7 +120,11 @@ class OfficialQueue:
             if frame.get('id') != self.sequence:
                 raise Unavailable()
             if isinstance(frame.get('error'), dict):
-                raise RpcError(frame['error'].get('code'))
+                error = frame['error']
+                # Preserve explicit/unknown typed refusals. Localized messages
+                # neither authorize an alternative read nor prove archive state.
+                specific = error.get('data') not in (None, {}) or bool(set(error) - {'code', 'message', 'data'})
+                raise RpcError(error.get('code'), specific_reason=specific)
             if not isinstance(frame.get('result'), dict):
                 raise Unavailable()
             return frame['result']
@@ -245,11 +250,33 @@ def recent_after(rpc, thread, before):
     raise Unavailable()
 
 
+def archived_in_store(rpc, thread):
+    for archived, expected_ids in ((True, [thread]), (False, [])):
+        page = rpc.call('thread/list', {'archived': archived, 'includedThreadIds': [thread], 'limit': 1,
+                                        'modelProviders': [], 'useStateDbOnly': True})
+        data = page.get('data')
+        if (page.get('nextCursor', False) is not None or not isinstance(data, list) or
+                any(not isinstance(row, dict) for row in data) or [row.get('id') for row in data] != expected_ids):
+            return False
+    return True
+
+
 def check(rpc, thread, request_id, text, before):
     rows = []
-    for batch, complete in pages(rpc, 'thread/queue/list', thread, 8):
-        rows.extend(batch)
-    if not complete or any(not isinstance(i.get('clientUserMessageId'), str) for i in rows):
+    complete = False
+    saw_page = False
+    archived = False
+    try:
+        for batch, complete in pages(rpc, 'thread/queue/list', thread, 8):
+            saw_page = True
+            rows.extend(batch)
+    except RpcError as error:
+        # Only the initial, rejected queue lookup may lead to a separate
+        # read-only proof. Its error does not tell us why the queue is unreadable.
+        if not error.generic_invalid_request or saw_page or before is None or not archived_in_store(rpc, thread):
+            return result('unknown')
+        archived = True
+    if (not archived and not complete) or any(not isinstance(i.get('clientUserMessageId'), str) for i in rows):
         return result('unknown')
     queued = [i for i in rows if i['clientUserMessageId'] == request_id]
     if queued:
@@ -258,7 +285,8 @@ def check(rpc, thread, request_id, text, before):
         return result('unknown')
     items = recent_after(rpc, thread, before)
     matches = [row for row in items if row['item']['type'] == 'userMessage' and row['item'].get('clientId') == request_id]
-    if len(matches) == 1 and matching_input(matches[0]['item'].get('content'), text):
+    if (len(matches) == 1 and matching_input(matches[0]['item'].get('content'), text) and
+            (not archived or archived_in_store(rpc, thread))):
         return result('accepted', turnId=matches[0]['turnId'])
     return result('unknown')
 
