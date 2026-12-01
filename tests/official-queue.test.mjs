@@ -144,7 +144,7 @@ run('check',[denied,*proof,page([row,{**row,'item':{**row['item'],'id':'duplicat
 run('check',[denied,*proof,page([{**row,'item':{**row['item'],'content':[{'type':'text','text':'other'}]}},last,prior])],unknown,baseline=base)
 run('check',[denied,*proof,page([{**row,'turnId':'invalid'},last,prior])],unknown,baseline=base)
 run('check',[denied,*proof,page([row],'1'),page([],'2'),page([],'3'),page([],'4')],unknown,baseline=base)
-assert q.METHODS == {'initialize','thread/queue/add','thread/queue/list','thread/items/list','thread/list'}
+assert q.METHODS == {'initialize','thread/queue/add','thread/queue/delete','thread/queue/list','thread/items/list','thread/list'}
 with tempfile.TemporaryDirectory() as d:
     home = Path(d)
     q.no_managed_socket(home)
@@ -219,4 +219,72 @@ with tempfile.TemporaryDirectory() as d:
 `;
   const proc=spawnSync('python3',['-c',source],{cwd:root,encoding:'utf8',timeout:10000});
   assert.equal(proc.status,0,proc.stderr || proc.error?.message);
+});
+
+test('native helper deletes only the unique registered queue item and preserves uncertainty after transport loss',()=>{
+  const source=String.raw`
+import importlib.util,os,sys,uuid
+from pathlib import Path
+sys.path.insert(0, str(Path('bin').resolve()))
+spec=importlib.util.spec_from_file_location('official_queue',Path('bin/official-queue.py'));q=importlib.util.module_from_spec(spec);spec.loader.exec_module(q)
+thread,rid,qid,turn=[str(uuid.uuid4()) for _ in range(4)]
+text='Owned original';inputs=[{'type':'text','text':text,'text_elements':[]}]
+item={'id':qid,'clientUserMessageId':rid,'input':inputs}
+page=lambda rows:{'data':rows,'nextCursor':None}
+user={'turnId':turn,'item':{'id':'user-item','type':'userMessage','clientId':rid,'content':inputs}}
+class Rpc:
+ def __init__(self,answers,capable=True):self.answers=answers;self.calls=[];self.capable=capable
+ def __enter__(self):return self
+ def __exit__(self,*a):pass
+ def supports_withdrawal(self):return self.capable
+ def call(self,method,p):
+  self.calls.append(method);assert p['threadId']==thread and method in q.METHODS
+  if method=='thread/queue/delete':assert p=={'threadId':thread,'queuedSubmissionId':qid}
+  data=self.answers.pop(0)
+  if isinstance(data,Exception):raise data
+  return data
+def check(answers,expected,deletes=0,capable=True):
+ rpc=Rpc(answers,capable);value=q.execute({'operation':'withdraw','threadId':thread,'codexHome':os.getcwd(),'requestId':rid,'queueId':qid,'text':text,'baseline':{'atStart':True,'anchors':[]}},lambda h:rpc)
+ assert value==expected,(value,expected);assert rpc.calls.count('thread/queue/delete')==deletes;assert not rpc.answers
+check([page([item]),page([]),{'deleted':True}],{'state':'withdrawn','requestId':rid,'queueId':qid},1)
+check([page([item]),page([]),{'deleted':False}],{'state':'not_removed','code':'not_found'},1)
+for response in [q.Unavailable(),None,{'deleted':1},{},q.RpcError(-32600)]:check([page([item]),page([]),response],{'state':'unknown'},1)
+check([page([]),page([user])],{'state':'accepted','turnId':turn})
+check([page([item]),page([user])],{'state':'accepted','turnId':turn})
+for mismatch in [[{**item,'id':str(uuid.uuid4())}],[item,item],[item,{**item,'clientUserMessageId':str(uuid.uuid4())}],[{**item,'input':[]}]]:
+ check([page(mismatch)],{'state':'not_dispatched','code':'queue_unverified'})
+check([page([item]),page([{**user,'item':{**user['item'],'content':[]}}])],{'state':'not_dispatched','code':'queue_unverified'})
+check([],{'state':'not_dispatched','code':'unsupported'},capable=False)
+assert 'thread/queue/update' not in q.METHODS and 'thread/queue/reorder' not in q.METHODS and 'turn/start' not in q.METHODS
+`;
+  const proc=spawnSync('python3',['-B','-c',source],{cwd:root,encoding:'utf8',timeout:12000});assert.equal(proc.status,0,proc.stderr||proc.error?.message);
+});
+
+test('withdrawal discovery requires one actual delete branch referring to the exported string-ID DTO and a required boolean result',()=>{
+  const source=String.raw`
+import copy,importlib.util,json,sys
+from pathlib import Path
+sys.path.insert(0,str(Path('bin').resolve()))
+spec=importlib.util.spec_from_file_location('queue_schemas',Path('bin/official-queue.py'));q=importlib.util.module_from_spec(spec);spec.loader.exec_module(q)
+params={'type':'object','title':'ThreadQueueDeleteParams','properties':{'threadId':{'type':'string'},'queuedSubmissionId':{'type':'string'}},'required':['threadId','queuedSubmissionId']}
+response={'type':'object','title':'ThreadQueueDeleteResponse','properties':{'deleted':{'type':'boolean'}},'required':['deleted']}
+method={'type':'object','required':['id','method','params'],'properties':{'id':{'$ref':'#/definitions/RequestId'},'method':{'type':'string','enum':['thread/queue/delete']},'params':{'$ref':'#/definitions/ThreadQueueDeleteParams'}}}
+requests={'oneOf':[method],'definitions':{'ThreadQueueDeleteParams':params}}
+bundle={'definitions':{'ThreadQueueDeleteParams':params,'ThreadQueueDeleteResponse':response}}
+assert q.withdrawal_schema(requests,params,response,bundle)
+for patch in ['wrongRef','wrongIdType','missingId','optional','duplicate','wrongResult','union','wildcard','missingFromBundle','wrongLinkedParams']:
+ a,b,c,d=copy.deepcopy((requests,params,response,bundle))
+ if patch=='wrongRef':a['oneOf'][0]['properties']['params']={'$ref':'#/definitions/Other'}
+ if patch=='wrongIdType':b['properties']['threadId']={'type':'integer'}
+ if patch=='missingId':del b['properties']['queuedSubmissionId']
+ if patch=='optional':c['required']=[]
+ if patch=='duplicate':a['oneOf'].append(a['oneOf'][0])
+ if patch=='wrongResult':c['properties']['deleted']={'type':'string'}
+ if patch=='union':b['properties']['threadId']={'type':['string','integer']}
+ if patch=='wildcard':a['oneOf'].append({'type':'object','properties':{'method':{'type':'string'}}})
+ if patch=='missingFromBundle':del d['definitions']['ThreadQueueDeleteResponse']
+ if patch=='wrongLinkedParams':a['definitions']['ThreadQueueDeleteParams']={'type':'number'}
+ assert not q.withdrawal_schema(a,b,c,d),patch
+`;
+  const proc=spawnSync('python3',['-B','-c',source],{cwd:root,encoding:'utf8',timeout:10000});assert.equal(proc.status,0,proc.stderr||proc.error?.message);
 });

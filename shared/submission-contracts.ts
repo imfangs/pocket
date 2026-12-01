@@ -1,5 +1,13 @@
 // Wire and presentation types only: this module adds no runtime executor.
 export type SubmissionStatus = "accepted" | "queued" | "editing" | "cancelled" | "pending" | "unknown" | "rejected" | "not_found";
+export type NativeWithdrawalReceipt = {
+  operationId: string;
+  originalRequestId: string;
+  status: "pending" | "unknown" | "withdrawn" | "not_removed" | "not_dispatched";
+  code?: string;
+  turnId?: string;
+  nativeDeleteConfirmed?: true;
+};
 export type DispatchReceiptIdentity = { requestId: string; status: SubmissionStatus };
 
 // Only these fields belong to a submitted upload manifest. Local UI state is

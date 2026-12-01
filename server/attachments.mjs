@@ -436,6 +436,7 @@ export class Attachments {
     return ids.map(id => this.forRequest(this.row(threadId, id), requestId));
   }
   forRequest(data, requestId) {
+    if (this.withdrawalGuard?.(data, requestId)) throw new AppError("原消息回执冲突，附件不能重新提交，请核对原会话",409);
     if (data.internalRequestId !== undefined && data.internalRequestId !== requestId)
       throw new AppError("附件已属于另一请求", 409);
     const claimed = this.reservations?.claim(data.id);

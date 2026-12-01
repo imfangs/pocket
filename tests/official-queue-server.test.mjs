@@ -570,3 +570,107 @@ test('only an explicitly sealed native upload hands its existing UUID to the nat
   assert.deepEqual([mirrored.status,mirrored.code,mirrored.turn_id],['accepted','official_queue_owned',turn]);
   assert.equal(nativeCalls.filter(op=>op==='add').length,1);
 });
+
+const ownWithdrawCapability = {state:'available',canWithdrawOwnQueued:true};
+function withdrawalRoute(original) { return 'codex-queue/'+original+'/withdraw'; }
+function withdrawalLookup(original, operation) { return 'codex-queue/'+original+'/withdrawals/'+operation; }
+
+test('native withdrawal binds its operation to the authenticated original queue item and dispatches once across concurrent requests and restarts',async t=>{
+  const message=input(), queueId=randomUUID(), operationId=randomUUID(), target=withdrawalRoute(message.requestId);
+  let unlock, entered;
+  const gate=new Promise(r=>{unlock=r;}),started=new Promise(r=>{entered=r;});let deletes=0,adds=0;
+  const f=await fixture(t, async p=>{
+    if(p.operation==='probe')return ownWithdrawCapability;
+    if(p.operation==='baseline')return baseline;
+    if(p.operation==='add'){adds++;return {state:'native_queued',queueId};}
+    if(p.operation==='check')return {state:'native_queued',queueId};
+    assert.equal(p.operation,'withdraw');assert.equal(p.queueId,queueId);assert.equal(p.threadId,threadId);assert.equal(p.requestId,message.requestId);assert.equal(p.text,message.text);assert.deepEqual(p.baseline,before);
+    deletes++;entered();await gate;return {state:'withdrawn',queueId,requestId:message.requestId};
+  });
+  assert.equal((await (await f.get()).json()).canWithdrawOwnQueued,true);
+  const original=await (await f.post(message)).json();assert.equal(original.withdrawRevision,0);assert.equal(original.status,'native_queued');
+  const body={operationId,expectedRevision:original.withdrawRevision};
+  assert.equal((await f.post({...body,queueId},target)).status,400);
+  assert.equal((await f.post(body,target,false)).status,403);
+  assert.equal((await f.post(body,target,true,{authenticated:false})).status,401);
+  assert.equal((await f.post(body,target,true,{id:otherId})).status,404);
+  assert.equal((await f.post({...body,expectedRevision:1},target)).status,409);
+  assert.equal((await f.get(withdrawalLookup(message.requestId,operationId))).status,404);
+  const first=f.post(body,target);await started;
+  const pending={operationId,originalRequestId:message.requestId,status:'pending'};
+  assert.deepEqual(await (await f.post(body,target)).json(),pending);
+  assert.deepEqual(await (await f.get(withdrawalLookup(message.requestId,operationId))).json(),pending);
+  assert.equal((await f.post({...body,operationId:randomUUID(),expectedRevision:1},target)).status,409);
+  unlock();await first;const done={...pending,status:'withdrawn'};
+  assert.deepEqual(await (await f.get(withdrawalLookup(message.requestId,operationId))).json(),done);
+  assert.equal((await f.get(withdrawalLookup(message.requestId,operationId),otherId)).status,404);
+  assert.equal((await f.post({...body,expectedRevision:1},target)).status,409);
+  const historical=await (await f.get('codex-queue/'+message.requestId)).json();assert.equal(historical.status,'native_queued');assert.deepEqual(historical.withdrawal,done);assert.equal(historical.withdrawRevision,undefined);
+  assert.deepEqual((await (await f.get()).json()).items[0].withdrawal,done);
+  await f.restart(false);assert.deepEqual(await (await f.post(body,target)).json(),done);assert.deepEqual((await (await f.post(message)).json()).withdrawal,done);
+  assert.equal(adds,1);assert.equal(deletes,1);
+});
+
+test('a lost withdrawal cannot be replayed or inferred from absence; a later confirmed original user item reconciles the same operation',async t=>{
+  const m=input(),queueId=randomUUID(),turnId=randomUUID(),op=randomUUID();let outcome={state:'unknown'},attempts=0;
+  const f=await fixture(t,async p=>{
+    if(p.operation==='probe')return ownWithdrawCapability;
+    if(p.operation==='baseline')return baseline;
+    if(p.operation==='add')return {state:'native_queued',queueId};
+    if(p.operation==='check')return outcome;
+    if(p.operation==='withdraw'){attempts++;return {state:'withdrawn',requestId:p.requestId,queueId:randomUUID()};}
+  });
+  await f.post(m);const target=withdrawalRoute(m.requestId),body={operationId:op,expectedRevision:0},read=withdrawalLookup(m.requestId,op);
+  assert.equal((await (await f.post(body,target)).json()).status,'unknown');
+  // A process can disappear after its durable claim but before recording the native response.
+  f.db.prepare("UPDATE official_queue_withdrawals SET status='pending' WHERE id=?").run(op);
+  await f.restart(true);assert.equal((await (await f.get(read)).json()).status,'unknown');assert.equal((await (await f.post(body,target)).json()).status,'unknown');
+  assert.equal((await f.post({operationId:randomUUID(),expectedRevision:1},target)).status,409);
+  outcome={state:'accepted',turnId};const rc=await(await f.get(read)).json();assert.deepEqual(rc,{operationId:op,originalRequestId:m.requestId,status:'not_removed',code:'already_consumed',turnId});
+  assert.equal(attempts,1);assert.equal((await(await f.get('codex-queue/'+m.requestId)).json()).status,'accepted');
+});
+
+test('an unsupported Mac, foreign scope and a consumed original never call native delete',async t=>{
+  const m=input(),queueId=randomUUID(),turnId=randomUUID();let supported=false,attempts=0;
+  const f=await fixture(t,async p=>{
+    if(p.operation==='probe')return supported?ownWithdrawCapability:{state:'available'};
+    if(p.operation==='baseline')return baseline;
+    if(p.operation==='add')return {state:'native_queued',queueId};
+    if(p.operation==='check')return {state:'accepted',turnId};
+    attempts++;throw Error('Unexpected mutation');
+  });
+  const target=withdrawalRoute(m.requestId);const first={operationId:randomUUID(),expectedRevision:0};
+  await f.post(m);assert.equal((await(await f.get()).json()).canWithdrawOwnQueued,undefined);
+  assert.equal((await(await f.post(first,target)).json()).code,'unsupported');
+  await f.restart(true);supported=true;await f.get('codex-queue/'+m.requestId);
+  const late=await(await f.post({operationId:randomUUID(),expectedRevision:1},target)).json();assert.equal(late.status,'not_removed');assert.equal(late.turnId,turnId);assert.equal(attempts,0);
+});
+
+for(const reservation of [false,true])test('confirmed withdrawal returns the exact uploaded original to unbound drafts ('+(reservation?'reserved':'ready')+')',async t=>{
+  const message=input(),aid=randomUUID(),queueId=randomUUID(),bytes=Buffer.from('registered native withdrawal fixture');let adds=0;
+  const f=await fixture(t,async p=>{
+    if(p.operation==='probe')return ownWithdrawCapability;
+    if(p.operation==='baseline')return baseline;
+    if(p.operation==='add'){adds++;return {state:'native_queued',queueId};}
+    if(p.operation==='check')return {state:'native_queued',queueId};
+    assert.equal(p.operation,'withdraw');assert.equal(p.attachments.length,1);assert.equal(p.attachments[0].id,aid);
+    return {state:'withdrawn',requestId:p.requestId,queueId};
+  },true, async()=>{});
+  if(reservation){
+    await f.post({...message,enqueue:true,autoDirect:true,nativeDelivery:'queue-and-open',attachmentUploads:[{id:aid,name:'sample.txt',mime:'text/plain',size:bytes.length}]},'messages');
+    for(let n=0;n<40&&!f.db.prepare('SELECT 1 FROM attachment_upload_messages WHERE request_id=?').get(message.requestId);n++)await new Promise(r=>setTimeout(r,15));
+    assert.ok(f.db.prepare('SELECT 1 FROM attachment_upload_messages WHERE request_id=?').get(message.requestId));
+  }
+  assert.equal((await f.upload(aid,bytes,'sample.txt','text/plain')).status,200);
+  if(!reservation)await f.post({...message,intent:'queue-and-open',attachments:[aid]},'send');
+  for(let n=0;n<180&&f.db.prepare('SELECT status FROM official_queue_items WHERE id=?').get(message.requestId)?.status!=='native_queued';n++)await new Promise(r=>setTimeout(r,25));
+  const admitted=await(await f.get('codex-queue/'+message.requestId)).json();assert.equal(admitted.status,'native_queued');assert.equal(admitted.withdrawRevision,0);
+  assert.deepEqual((await(await f.get('attachments')).json()).attachments,[]);
+  const op=randomUUID();const got=await(await f.post({operationId:op,expectedRevision:0},withdrawalRoute(message.requestId))).json();assert.equal(got.status,'withdrawn');
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM attachment_links WHERE request_id=?').get(message.requestId).n,0);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM attachment_upload_claims WHERE request_id=?').get(message.requestId).n,0);
+  const originals=(await(await f.get('attachments')).json()).attachments;assert.deepEqual(originals.map(x=>x.id),[aid]);assert.equal(originals[0].sha256,createHash('sha256').update(bytes).digest('hex'));
+  if(reservation){const original=await(await f.get('messages/'+message.requestId)).json();assert.equal(original.status,'cancelled');assert.deepEqual(original.withdrawal,got);assert.equal(original.nativeStatus,undefined);assert.equal(original.queueRevision,undefined);assert.deepEqual(original.attachmentUploads.map(f=>f.id),[aid]);}
+  else assert.deepEqual((await(await f.post({...message,intent:'queue-and-open',attachments:[aid]},'send')).json()).withdrawal,got);
+  assert.equal(adds,1);
+});

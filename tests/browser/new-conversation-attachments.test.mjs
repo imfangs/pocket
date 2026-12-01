@@ -32,11 +32,11 @@ const initialMessageId = id => {
 // One closed synthetic service adds this lifecycle only. Native creation and
 // dispatch are not executed: their exact persistent receipt boundary is the
 // seam under test. All unrelated APIs/static CSP remain in createHarness.
-async function creationHarness(engine, { locale = 'zh-CN', width = 390, capability = true, unknownCreate = false, uploadOutcome, nativeDelivery = false } = {}) {
+async function creationHarness(engine, { locale = 'zh-CN', width = 390, capability = true, unknownCreate = false, uploadOutcome, nativeDelivery = false, withdrawFirst = false } = {}) {
   let harness, operation = null, input = null, created = false, accepted = false, metadataReady = false, cancelled = false;
   const creationGate = wait(), operationReadGate = wait(), puts = [], calls = [], stored = new Map(), failures = [];
   const turnId = '55555555-5555-4555-8555-555555555555';
-  let nativeQueued = false;
+  let nativeQueued = false, withdrawal;
   let holdOperationRead = false;
   let openCreation = false, closing = false;
   const selected = new Map([[image.name, image], [document.name, document]]);
@@ -55,7 +55,8 @@ async function creationHarness(engine, { locale = 'zh-CN', width = 390, capabili
   const firstReceipt = () => ({ requestId: initialMessageId(input.requestId), status: accepted ? 'accepted' : 'queued',
     ...(nativeDelivery ? { nativeDelivery: 'queue-and-open', ...(accepted ? { nativeStatus: 'accepted', turnId } :
       nativeQueued ? { nativeStatus: 'native_queued' } : {}) } : {}),
-    ...progress(), ...(!accepted && !nativeQueued ? { queueRevision: 0, code: 'attachments_uploading' } : {}) });
+    ...progress(), ...(!accepted && !nativeQueued ? { queueRevision: 0, code: 'attachments_uploading' } : {}),
+    ...(withdrawal ? {status:'cancelled',nativeStatus:undefined,withdrawal} : {}) });
   const creatorReceipt = () => cancelled ? { ...operation, status: 'cancelled' } : created ? { ...operation, status: 'succeeded', creationStatus: 'created', threadId: ids.empty,
     thread: harness.metadata(ids.empty), initialMessage: firstReceipt() } : operation;
   const queue = () => created && !accepted && !nativeQueued ? [{ id: firstReceipt().requestId, text: input.initialQuery ?? '', revision: 0,
@@ -112,11 +113,20 @@ async function creationHarness(engine, { locale = 'zh-CN', width = 390, capabili
             return await json(route, snapshot);
           }
           const action = path.split(`/api/tasks/${ids.empty}/`)[1];
+          if (withdrawFirst && method === 'POST' && action?.endsWith('/withdraw')) {
+            const originalRequestId=initialMessageId(input.requestId);
+            assert.ok(nativeQueued && !withdrawal);
+            assert.equal(action,'codex-queue/'+originalRequestId+'/withdraw');
+            const body=request.postDataJSON();assert.deepEqual(Object.keys(body).sort(),['expectedRevision','operationId']);
+            assert.equal(body.expectedRevision,8);assert.match(body.operationId,/^[0-9a-f-]{36}$/i);
+            withdrawal={operationId:body.operationId,originalRequestId,status:'withdrawn'};
+            return await json(route,withdrawal);
+          }
           if (nativeDelivery && action?.startsWith('codex-queue') && method === 'GET') {
             const items = nativeQueued ? [{ requestId: firstReceipt().requestId, text: accepted ? '' : input.initialQuery ?? '',
               attachmentIds: input.initialAttachmentUploads.map(file => file.id), status: accepted ? 'accepted' : 'native_queued',
-              ...(accepted ? {turnId} : {}), openStatus: 'requested' }] : [];
-            return await json(route, action === 'codex-queue' ? {available: true, canSendAndOpen: true, items} : items[0] ?? {error: 'Missing receipt'});
+              ...(accepted ? {turnId} : {}), ...(withdrawFirst ? withdrawal ? {withdrawal} : {withdrawRevision:8} : {}), openStatus: 'requested' }] : [];
+            return await json(route, action === 'codex-queue' ? {available: true, canSendAndOpen: true, ...(withdrawFirst ? {canWithdrawOwnQueued:true}:{}), items} : items[0] ?? {error: 'Missing receipt'});
           }
           if (nativeDelivery && method === 'POST' && ['send','codex-queue'].includes(action))
             throw Error('The upload worker owns native first-message submission');
@@ -212,6 +222,24 @@ for (const engine of engines) {
     service.accept();await until(async()=>await row.getAttribute('data-creation-state')==='confirmed');
     assert.equal(service.puts.length,1);service.safety();
   });
+  flow(engine,'en-US','withdraw a newly created first attachment message by its message ID, not the creation ID',
+    {nativeDelivery:true,withdrawFirst:true},async h=>{
+      const service=h.creationService,page=await h.open(null),dialog=await openCreation(page,'en-US');
+      await dialog.locator('#quick-create-query').fill('First message with an attachment');await choose(dialog,[document]);
+      await submit(dialog,'en-US');await until(()=>!!service.input());service.completeCreation();
+      await until(()=>service.puts.length===1);service.releaseUploads();await until(()=>service.puts[0].finished);
+      service.queueNative();const firstId=service.receipt().initialMessage.requestId;
+      assert.notEqual(firstId,service.input().requestId);assert.equal(service.puts[0].requestId,firstId);
+      await creationRow(page).click();const action=page.getByRole('button',{name:'Withdraw',exact:true});
+      await action.waitFor();assert.equal(await action.count(),1);
+      const draft=page.locator('.conversation-composer textarea');await draft.fill('Keep the draft in the new chat');
+      await action.click();await page.getByText('Withdrawn',{exact:true}).waitFor();
+      assert.equal(await page.getByText('Withdrawn',{exact:true}).count(),1);assert.equal(await action.count(),0);
+      assert.equal(await draft.inputValue(),'Keep the draft in the new chat');
+      assert.equal(service.calls.filter(c=>c.method==='POST' && c.path.endsWith('/withdraw')).length,1);
+      assert.equal(service.receipt().initialMessage.withdrawal.originalRequestId,firstId);
+      assert.equal(service.puts.length,1);service.safety();
+    });
   for (const locale of ['zh-CN', 'en-US']) {
     flow(engine, locale, 'mixed first attachments preview locally and upload in the background only after verified creation', {}, async h => {
       const page = await h.open(null), dialog = await openCreation(page, locale), service = h.creationService;

@@ -475,6 +475,18 @@ export function makeApp(options = {}) {
       const taskSend = path.match(/^\/api\/tasks\/([a-f0-9-]{36})\/send$/i);
       if (taskSend && method === "POST")
         return json(res, 200, await officialQueue.send(taskSend[1], await body(req, 70000)));
+      const withdrawal = path.match(/^\/api\/tasks\/([a-f0-9-]{36})\/codex-queue\/([a-f0-9-]{36})\/(withdraw|withdrawals\/([a-f0-9-]{36}))$/i);
+      if (withdrawal) {
+        const [, thread, original, action, opId] = withdrawal;
+        const manager = officialQueue.withdrawals;
+        if (!manager) throw new AppError('此 Mac 无法管理原生队列',404);
+        if (method === 'GET' && opId) return json(res,200,await manager.read(thread,original,opId));
+        if (method === 'POST' && action === 'withdraw') {
+          const input = await body(req,2048);
+          const result = await dispatchResponse(manager.start(thread,original,input),()=>manager.peek(thread,original,input.operationId),options.dispatchReplyWaitMs ?? 1000);
+          return json(res,result.status,result.data);
+        }
+      }
       const codexQueue = path.match(/^\/api\/tasks\/([a-f0-9-]{36})\/codex-queue(?:\/([a-f0-9-]{36}))?$/i);
       if (codexQueue && method === "GET")
         return json(res, 200, codexQueue[2] ? await officialQueue.check(codexQueue[1], codexQueue[2]) : await officialQueue.list(codexQueue[1]));

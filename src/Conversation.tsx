@@ -13,6 +13,8 @@ import { api } from "./api";
 import { sameQueueFiles, useCodexQueue } from "./codexQueue";
 import { forgetUploadReservation, queueFingerprint, reservationFingerprints, sameQueueDraft } from "./queueRequestIdentity";
 import { CodexQueueReceipts } from "./CodexQueueReceipts";
+import type { WithdrawalFor } from "./QueueWithdrawalAction";
+import { unresolvedWithdrawal } from "./nativeQueueWithdrawal";
 import { captureDraft } from "./draftTransaction";
 import { readableRequestError } from "./requestError";
 import "./conversation-recovery.css";
@@ -406,6 +408,32 @@ export default function Conversation({
   const targetAvailable = !thread.archived && !thread.missing && !managementBlocked;
   const eligibleQueueTarget = targetAvailable && !thread.sourceExcluded && !thread.separator;
   const codexQueue = useCodexQueue(thread.id, runScope, eligibleQueueTarget || history?.codexQueueSupported === true, online);
+  const withdrawalFor: WithdrawalFor = id => {
+    const row = codexQueue.items.find(item => item.requestId === id);
+    const receipt = codexQueue.withdrawals.get(id);
+    const revision = codexQueue.withdrawable.get(id);
+    const canWithdraw = eligibleQueueTarget && codexQueue.canWithdrawOwnQueued && row?.status === "native_queued" &&
+      revision != null && revision === row.withdrawRevision && (!receipt || !unresolvedWithdrawal(receipt) && receipt.status !== "withdrawn" &&
+      receipt.code !== "already_consumed" && row.withdrawal?.operationId === receipt.operationId);
+    if (!receipt && !canWithdraw) return;
+    return { receipt, canWithdraw, disabled:!online || !receipt && !targetAvailable || codexQueue.withdrawing.has(id),
+      activate:() => canWithdraw ? codexQueue.withdraw(id,revision!) : codexQueue.checkWithdrawal(id) };
+  };
+  const observeWithdrawal = codexQueue.observeWithdrawal;
+  useEffect(() => {
+    for (const item of submitted) if (item.withdrawal) observeWithdrawal(item.withdrawal);
+  }, [submitted, observeWithdrawal]);
+  // A reservation can reach the native queue after this inspector's initial list.
+  const observedReservations = useRef(new Set<string>());
+  useEffect(() => {
+    const candidates = [...codexQueue.items.filter(row => row.status === "native_queued" && !row.withdrawal).map(row => row.requestId),
+      ...submitted.filter(row => row.nativeStatus === "native_queued").map(row => row.requestId),
+      ...shownOutbox.filter(row => row.nativeStatus === "native_queued").map(row => row.id)];
+    const fresh = candidates.filter(id => !observedReservations.current.has(id) && !codexQueue.withdrawable.has(id));
+    if (!fresh.length || !online || !codexQueue.canWithdrawOwnQueued || codexQueue.discovery !== "ready") return;
+    fresh.forEach(id => observedReservations.current.add(id));
+    codexQueue.refresh();
+  }, [submitted, shownOutbox, codexQueue, online]);
   useEffect(() => {
     // A draft-list read can finish on either side of the native receipt read.
     // Mark its confirmed files claimed even when this inspector did not send them.
@@ -1088,10 +1116,12 @@ export default function Conversation({
         {failurePlacement.tail.map(failure => <TurnFailureMessage key={`failure:${failure.turnId}`} failure={failure} changeLayout={progress.changeLayout} />)}
         {!!unplacedQuestions.length && <QuestionPrompts threadId={thread.id} questions={unplacedQuestions}
           disabled={loading || !!historyError || !targetAvailable || !history?.canSend} drafts={drafts} refresh={load} presentationStore={questionStore} />}
-        <SubmittedQueryCards items={visibleSubmissions} inlineTargets={earlier.active ? emptyQueryTargets : queryTargets} connecting={connecting || history?.source !== "desktop"} paused={!!history?.queuePaused}
+        <SubmittedQueryCards withdrawalFor={withdrawalFor} items={visibleSubmissions} inlineTargets={earlier.active ? emptyQueryTargets : queryTargets} connecting={connecting || history?.source !== "desktop"} paused={!!history?.queuePaused}
           disabled={!online || managementBlocked} suppressNetworkErrors={!!historyError || connectionFailed || !online} check={checkSubmitted} dismiss={requestId => uploadSubmissions.dismiss(thread.id, requestId)} restore={restoreSubmitted} uploadActions={uploadActions} />
-        <CodexQueueReceipts {...codexQueue} items={codexQueue.items.filter(row =>
-          !submitted.some(item => item.requestId === row.requestId && item.nativeDelivery && !item.dismissed && !item.echoed))}
+        <CodexQueueReceipts {...codexQueue} withdrawalFor={withdrawalFor} items={[...codexQueue.items, ...[...codexQueue.withdrawals.values()].filter(op => unresolvedWithdrawal(op) && !codexQueue.items.some(row => row.requestId === op.originalRequestId))
+          .map(op => ({requestId:op.originalRequestId,status:"unknown" as const,text:""}))].filter(row =>
+          !visibleSubmissions.some(item => item.requestId === row.requestId && item.nativeDelivery) &&
+          !shownOutbox.some(item => item.id === row.requestId && item.nativeDelivery))}
           messages={shownMessages} online={online} canOpenOnMac={canOpenOnMac} />
         {activityTurn && activityAvailable && <ConversationActivity key={activityKey} turnId={activityTurn} working={working}
           feedbackAt={activityFeedbackAt} authorityAt={activityAuthorityAt} refresh={load}
@@ -1121,7 +1151,7 @@ export default function Conversation({
         </div>}
       </div>
       <RequestActions threadId={thread.id} requests={history?.pendingRequests ?? []} disabled={loading || !!historyError || thread.archived || thread.missing || managementBlocked} refresh={load} drafts={drafts} />
-      <Outbox threadId={thread.id} suppressNetworkErrors={!!historyError || connectionFailed || !online} items={shownOutbox} inlineTargets={earlier.active ? emptyQueryTargets : queryTargets} focusRoot={messages} paused={history?.queuePaused} disabled={!online || managementBlocked} allowSend={canAttemptSend} connectionPending={history?.source !== "desktop"} refresh={load} drafts={drafts} submissions={submissions} uploadActions={uploadActions} onActivity={onActivity}
+      <Outbox withdrawalFor={withdrawalFor} threadId={thread.id} suppressNetworkErrors={!!historyError || connectionFailed || !online} items={shownOutbox} inlineTargets={earlier.active ? emptyQueryTargets : queryTargets} focusRoot={messages} paused={history?.queuePaused} disabled={!online || managementBlocked} allowSend={canAttemptSend} connectionPending={history?.source !== "desktop"} refresh={load} drafts={drafts} submissions={submissions} uploadActions={uploadActions} onActivity={onActivity}
         onAccepted={receipt => confirmAccepted(receipt, "queue")} onAttachmentRecovery={(recovered, error) => {
           setAttachmentRecoveryError(error ? readableRequestError(error, "附件暂未同步，请重试。") : ""); setAttachmentRecoveryNeeded(!!error);
           setNotice(error ? "待发消息已删除，附件可重新载入草稿。" : recovered ? "待发消息已删除，附件已放回草稿。" : "待发消息已删除。");

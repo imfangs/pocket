@@ -1,4 +1,13 @@
 {
+  "原会话已接收这条消息，撤回回执与原消息冲突": "The conversation received this message. Its withdrawal receipt conflicts with that record.",
+  "撤回": "Withdraw",
+  "已撤回": "Withdrawn",
+  "正在撤回…": "Withdrawing…",
+  "撤回结果待核对": "Withdrawal unconfirmed",
+  "原会话已接收，未能撤回": "Already received by the conversation",
+  "未提交撤回": "Withdrawal not submitted",
+  "未撤回": "Not withdrawn",
+  "核对撤回": "Check withdrawal",
   "图片合计超过此 Mac 的发送上限，可取消后分开发送。": "The images exceed this Mac’s delivery limit. Cancel and send them in smaller groups.",
   "已找到原附件提交，等待更新。": "Found the original file submission. Waiting for an update.",
   "附件和消息将一起发到所选 Mac 的原会话，忙时排队。": "Files and text go to the original chat on the selected Mac. They wait if it is busy.",

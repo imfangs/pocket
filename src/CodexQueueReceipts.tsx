@@ -1,3 +1,4 @@
+import { QueueWithdrawalAction, withdrawalLabel, type WithdrawalFor } from "./QueueWithdrawalAction";
 import { useEffect, useState } from "react";
 import { t } from "./i18n";
 import type { Message } from "./conversationFeed";
@@ -8,7 +9,8 @@ const labels = {
   unknown: "Codex 队列回执待核对", accepted: "原会话已接收", rejected: "未加入 Codex 队列",
 } as const;
 const feedbackMs = 10000;
-export function CodexQueueReceipts({ items, messages, attachmentNames, busy, failedChecks, settledAt, online, canOpenOnMac, check }: {
+export function CodexQueueReceipts({ withdrawalFor, items, messages, attachmentNames, busy, failedChecks, settledAt, online, canOpenOnMac, check }: {
+  withdrawalFor?: WithdrawalFor;
   items: readonly CodexQueueReceipt[]; messages: readonly Message[]; busy: ReadonlySet<string>;
   attachmentNames: ReadonlyMap<string, readonly string[]>;
   failedChecks: ReadonlySet<string>; settledAt: ReadonlyMap<string, number>; online: boolean; canOpenOnMac: boolean;
@@ -24,6 +26,7 @@ export function CodexQueueReceipts({ items, messages, attachmentNames, busy, fai
   const recent = (item: CodexQueueReceipt) => (settledAt.get(item.requestId) ?? 0) + feedbackMs > now;
   // Successful receipts from a previous visit stay on the Mac; don't append a second chat history.
   const visible = items.filter(item => {
+    if (withdrawalFor?.(item.requestId)?.receipt) return true;
     if (item.status !== "accepted") return item.status !== "rejected" || recent(item);
     return recent(item) && !messages.some(message => message.role === "user" && !message.truncated &&
       message.clientMessageId === item.requestId && message.text.trim() === item.text && item.turnId && message.turnId === item.turnId &&
@@ -32,20 +35,23 @@ export function CodexQueueReceipts({ items, messages, attachmentNames, busy, fai
   const rejected = items.filter(item => item.status === "rejected" && !!item.text && !recent(item));
   if (!visible.length && !rejected.length) return null;
   return <section className="codex-queue-receipts" aria-label={t("Codex 队列回执")}>
-    {visible.map(item => <div key={item.requestId} className="codex-queue-receipt" data-codex-request={item.requestId}>
-      {item.text && <p dir="auto">{item.text}</p>}
+    {visible.map(item => {
+      const withdraw = withdrawalFor?.(item.requestId);
+      return <div key={item.requestId} className="codex-queue-receipt" data-codex-request={item.requestId}>
+      {item.text && !messages.some(message => message.role === "user" && message.clientMessageId === item.requestId) && <p dir="auto">{item.text}</p>}
       {!!item.attachmentIds?.length && <small dir="auto">{attachmentNames.has(item.requestId)
         ? t("发送到 Codex 的附件 · {{names}}", {names:attachmentNames.get(item.requestId)!.join("、")})
         : t("发送到 Codex 的附件 · {{count}} 个", {count:item.attachmentIds.length})}</small>}
-      <div><span role="status">{t(labels[item.status])}</span>
-        {item.status !== "accepted" && item.status !== "rejected" && <button type="button" disabled={!online || busy.has(item.requestId)}
+      <div><span role="status">{withdrawalLabel(withdraw?.receipt) ?? t(labels[item.status])}</span>
+        <QueueWithdrawalAction action={withdraw} />
+        {!withdraw?.receipt && item.status !== "accepted" && item.status !== "rejected" && <button type="button" disabled={!online || busy.has(item.requestId)}
           onClick={() => { void check(item); }}>{t("核对状态")}</button>}
       </div>
-      {item.status === "native_queued" && item.openStatus && ["unknown", "skipped", "not_attempted"].includes(item.openStatus) &&
+      {!withdraw?.receipt && item.status === "native_queued" && item.openStatus && ["unknown", "skipped", "not_attempted"].includes(item.openStatus) &&
         <small>{canOpenOnMac ? t("点会话标题，在「会话信息」中选「在 Mac 打开」。无需重发。")
           : t("尚未确认打开。可在所选 Mac 打开原会话取件，无需重发。")}</small>}
       {failedChecks.has(item.requestId) && <small role="status">{t("暂未查到新的回执，可以稍后再核对。")}</small>}
-    </div>)}
+    </div>; })}
     {rejected.length > 0 && <details className="codex-queue-receipt"><summary>{t("未入队的消息（{{count}}）", { count: rejected.length })}</summary>
       {rejected.map(item => <p dir="auto" key={item.requestId}>{item.text}</p>)}
     </details>}

@@ -510,8 +510,11 @@ export class DesktopService {
     const queued = progress && this.store.db.prepare("SELECT revision FROM outgoing_messages WHERE id=? AND thread_id=?").get(row.id, row.thread_id);
     const nativeRow = progress?.nativeDelivery && this.officialQueue?.row(row.id);
     const native = nativeRow && nativeRow.thread_id === row.thread_id ? this.officialQueue.receipt(nativeRow) : null;
+    if (native?.withdrawal?.status === 'withdrawn')
+      return {requestId:row.id,status:'cancelled',...progress,withdrawal:native.withdrawal};
     return {
       requestId: row.id,
+      ...(native?.withdrawal ? {withdrawal:native.withdrawal} : {}),
       status: native?.status === "native_queued" ? "queued" : native?.status ?? row.status,
       turnId: native?.turnId ?? row.turn_id,
       code: native ? null : row.code,
