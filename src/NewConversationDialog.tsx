@@ -21,7 +21,7 @@ import CreationAttachmentList from "./CreationAttachmentList";
 import { createLocalAttachmentDrafts, MAX_ATTACHMENTS, type DraftAttachment } from "./attachments";
 
 export type NewConversationInput = { locationId: string; name?: string; initialQuery?: string; autoDirect?: boolean;
-  initialAttachmentUploads?: Pick<DraftAttachment, "id" | "name" | "size" | "mime">[] };
+  initialAttachmentUploads?: Pick<DraftAttachment, "id" | "name" | "size" | "mime" | "sourceSha256">[] };
 
 export default function NewConversationDialog({ preferredCwd, initialQuery, initialName, initialSelection, initialAttachments, clipboardRead, operation, operationError, onCreate, onCheck, onCancelOperation, onClose, closeRequested = false }: {
   preferredCwd?: string; operation?: TaskOperation; operationError?: string;
@@ -206,7 +206,8 @@ export default function NewConversationDialog({ preferredCwd, initialQuery, init
         saveCreationPreference({ cwd: selectedLocation.cwd, locationId: selectedLocation.id });
         const message = creationQueryPayload(query);
         if (attachments.length && !supportsAttachments) throw new Error(tr("附件暂不可用，请稍后重试。"));
-        const files = attachments.length ? { initialAttachmentUploads: attachments.map(({ id, name, size, mime }) => ({ id, name, size, mime })) } : {};
+        const files = attachments.length ? { initialAttachmentUploads: attachments.map(({ id, name, size, mime, sourceSha256 }) =>
+          ({ id, name, size, mime, ...(sourceSha256 ? { sourceSha256 } : {}) })) } : {};
         await onCreate({ locationId: selectedLocation.id, ...(name.trim() ? { name: name.trim() } : {}), ...message,
           ...files, ...(message.initialQuery || attachments.length ? { autoDirect: readAutoDirectPreference() } : {}) }, selectedLocation, attachments);
       }

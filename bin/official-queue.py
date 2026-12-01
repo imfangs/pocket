@@ -1,4 +1,6 @@
-"""Submit text to Codex's durable queue. The original client runs the queued turn."""
+"""Submit registered user input to Codex's durable queue. The original client runs the queued turn."""
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,17 +10,23 @@ import sys
 import time
 
 sys.dont_write_bytecode = True
+from attachment_input import (MAX_ATTACHMENT_BYTES, attachment_files_current, submission_input, valid_attachments)
 from bridge_config import load_bridge_config
 from bundled_cli import bundled_cli
 from model_settings import valid_thread_id
 
 
 METHODS = frozenset({'initialize', 'thread/queue/list', 'thread/queue/add', 'thread/items/list', 'thread/list'})
-MAX_FRAME = 8 * 1024 * 1024
+# Two independently admitted 20 MiB image messages fit as base64 plus metadata.
+MAX_FRAME = 64 * 1024 * 1024
 PAGE_SIZE = 50
 
 
 class Unavailable(Exception):
+    pass
+
+
+class FrameTooLarge(Unavailable):
     pass
 
 
@@ -94,6 +102,30 @@ class OfficialQueue:
         self.process.stdin.write((json.dumps(frame, separators=(',', ':')) + '\n').encode())
         self.process.stdin.flush()
 
+    def read_frame(self):
+        # Parse one bounded line without repeatedly copying or scanning its full image payload.
+        # Drain an oversized line so a read-only paginated request can retry with fewer items.
+        data = bytearray()
+        oversized = False
+        while time.monotonic() < self.deadline:
+            if not self.buffer:
+                if not select.select([self.process.stdout], [], [], max(0, self.deadline - time.monotonic()))[0]:
+                    break
+                self.buffer = os.read(self.process.stdout.fileno(), 256 * 1024)
+                if not self.buffer:
+                    break
+            chunk, newline, self.buffer = self.buffer.partition(b'\n')
+            if len(data) + len(chunk) > MAX_FRAME:
+                oversized = True
+                data.clear()
+            if not oversized:
+                data.extend(chunk)
+            if newline:
+                if oversized:
+                    raise FrameTooLarge()
+                return json.loads(data)
+        raise Unavailable()
+
     def call(self, method, params):
         if method not in METHODS:
             raise ValueError('Unsupported queue operation')
@@ -102,17 +134,7 @@ class OfficialQueue:
         self.sequence += 1
         self.write({'id': self.sequence, 'method': method, 'params': params})
         while time.monotonic() < self.deadline:
-            if b'\n' not in self.buffer:
-                wait = max(0, self.deadline - time.monotonic())
-                if not select.select([self.process.stdout], [], [], wait)[0]:
-                    break
-                chunk = os.read(self.process.stdout.fileno(), 65536)
-                if not chunk or len(self.buffer) + len(chunk) > MAX_FRAME:
-                    raise Unavailable()
-                self.buffer += chunk
-                continue
-            line, self.buffer = self.buffer.split(b'\n', 1)
-            frame = json.loads(line)
+            frame = self.read_frame()
             if 'method' in frame:
                 if 'id' in frame:  # This client cannot answer tools or approvals.
                     raise Unavailable()
@@ -156,17 +178,42 @@ def result(state, **details):
     return {'state': state, **details}
 
 
-def matching_input(actual, text):
-    if not isinstance(actual, list) or len(actual) != 1 or not isinstance(actual[0], dict):
+def matching_image(item, asset):
+    if not isinstance(item, dict) or item.get('detail') is not None:
+        return False
+    if item.get('type') == 'localImage':
+        return (set(item) <= {'type', 'path', 'detail'} and item.get('path') == asset['path'] and
+                attachment_files_current([asset]))
+    url = item.get('url')
+    prefix = 'data:' + asset['mime'] + ';base64,'
+    encoded_size = 4 * ((asset['size'] + 2) // 3)
+    if (item.get('type') != 'image' or set(item) - {'type', 'url', 'detail'} or
+            not isinstance(url, str) or len(url) != len(prefix) + encoded_size or not url.startswith(prefix)):
+        return False
+    digest = hashlib.sha256()
+    decoded_size = 0
+    for offset in range(len(prefix), len(url), 64 * 1024):
+        block = base64.b64decode(url[offset:offset + 64 * 1024], validate=True)
+        digest.update(block)
+        decoded_size += len(block)
+    return decoded_size == asset['size'] and digest.hexdigest() == asset['sha256']
+
+
+def matching_input(actual, text, attachments):
+    expected = submission_input(text, attachments)
+    if not isinstance(actual, list) or len(actual) != len(expected) or not isinstance(actual[0], dict):
         return False
     item = actual[0]
-    return (item.get('type') == 'text' and item.get('text') == text and
-            set(item) <= {'type', 'text', 'text_elements'} and item.get('text_elements', []) == [])
+    if (item.get('type') != 'text' or item.get('text') != expected[0]['text'] or
+            set(item) - {'type', 'text', 'text_elements'} or item.get('text_elements', []) != []):
+        return False
+    images = (asset for asset in attachments if asset['kind'] == 'image')
+    return all(matching_image(part, asset) for part, asset in zip(actual[1:], images))
 
 
-def matches_queue(item, request_id, text):
+def matches_queue(item, request_id, text, attachments):
     return (isinstance(item, dict) and item.get('clientUserMessageId') == request_id and
-            valid_thread_id(item.get('id')) and matching_input(item.get('input'), text))
+            valid_thread_id(item.get('id')) and matching_input(item.get('input'), text, attachments))
 
 
 def pages(rpc, method, thread, max_pages, limit=PAGE_SIZE):
@@ -174,10 +221,18 @@ def pages(rpc, method, thread, max_pages, limit=PAGE_SIZE):
     if method == 'thread/items/list':
         params['sortDirection'] = 'desc'
     cursors = set()
-    for _ in range(max_pages):
-        page = rpc.call(method, params)
+    budget = max_pages * limit
+    while budget > 0:
+        try:
+            page = rpc.call(method, params)
+        except FrameTooLarge:
+            if params['limit'] <= 1:
+                raise
+            params['limit'] = min(2, params['limit'] - 1)
+            continue
+        budget -= params['limit']
         data, cursor = page.get('data'), page['nextCursor']
-        if not isinstance(data, list) or len(data) > limit or not all(isinstance(i, dict) for i in data):
+        if not isinstance(data, list) or len(data) > params['limit'] or not all(isinstance(i, dict) for i in data):
             raise Unavailable()
         if cursor is not None and (not isinstance(cursor, str) or not cursor or cursor in cursors):
             raise Unavailable()
@@ -224,12 +279,14 @@ def baseline_keys(value):
     return keys
 
 
-def recent_after(rpc, thread, before):
+def accepted_after(rpc, thread, before, request_id, text, attachments):
     # The ledger supplies the exact pre-submission head. Codex orders this API
     # newest first. An old claim without a head needs the entire history.
     anchors = baseline_keys(before) if before is not None else []
-    rows, keys, seen, turns = [], [], set(), set()
-    for batch, complete in pages(rpc, 'thread/items/list', thread, 4):
+    keys, seen, turns = [], set(), set()
+    candidate = None
+    images = any(a['kind'] == 'image' for a in attachments)
+    for batch, complete in pages(rpc, 'thread/items/list', thread, 100 if images else 4, 2 if images else PAGE_SIZE):
         for row in batch:
             key = item_key(row)
             if key in seen or (keys and key[0] != keys[-1][0] and key[0] in turns):
@@ -237,16 +294,22 @@ def recent_after(rpc, thread, before):
             turns.add(key[0])
             seen.add(key)
             keys.append(key)
-            rows.append(row)
+            item = row['item']
+            if ((not anchors or anchors[0] not in seen) and item['type'] == 'userMessage' and
+                    item.get('clientId') == request_id):
+                # Two sightings before the first anchor cannot prove unique delivery.
+                if candidate is not None or not matching_input(item.get('content'), text, attachments):
+                    return None
+                candidate = key
         if anchors and all(anchor in seen for anchor in anchors):
             start = keys.index(anchors[0])
             if keys[start:start + len(anchors)] != anchors:
                 raise Unavailable()
             if before['atStart'] and (not complete or start + len(anchors) != len(keys)):
                 raise Unavailable()
-            return rows[:start]
+            return candidate
         if complete and not anchors:
-            return rows
+            return candidate
     raise Unavailable()
 
 
@@ -261,52 +324,61 @@ def archived_in_store(rpc, thread):
     return True
 
 
-def check(rpc, thread, request_id, text, before):
-    rows = []
+def check(rpc, thread, request_id, text, before, attachments):
+    queued_id = None
     complete = False
     saw_page = False
     archived = False
     try:
-        for batch, complete in pages(rpc, 'thread/queue/list', thread, 8):
+        images = any(a['kind'] == 'image' for a in attachments)
+        for batch, complete in pages(rpc, 'thread/queue/list', thread, 200 if images else 8, 2 if images else PAGE_SIZE):
             saw_page = True
-            rows.extend(batch)
+            if any(not isinstance(i.get('clientUserMessageId'), str) for i in batch):
+                return result('unknown')
+            for item in batch:
+                if item['clientUserMessageId'] != request_id:
+                    continue
+                if queued_id is not None or not matches_queue(item, request_id, text, attachments):
+                    return result('unknown')
+                queued_id = item['id']
     except RpcError as error:
         # Only the initial, rejected queue lookup may lead to a separate
         # read-only proof. Its error does not tell us why the queue is unreadable.
         if not error.generic_invalid_request or saw_page or before is None or not archived_in_store(rpc, thread):
             return result('unknown')
         archived = True
-    if (not archived and not complete) or any(not isinstance(i.get('clientUserMessageId'), str) for i in rows):
+    if not archived and not complete:
         return result('unknown')
-    queued = [i for i in rows if i['clientUserMessageId'] == request_id]
-    if queued:
-        if len(queued) == 1 and matches_queue(queued[0], request_id, text):
-            return result('native_queued', queueId=queued[0]['id'])
-        return result('unknown')
-    items = recent_after(rpc, thread, before)
-    matches = [row for row in items if row['item']['type'] == 'userMessage' and row['item'].get('clientId') == request_id]
-    if (len(matches) == 1 and matching_input(matches[0]['item'].get('content'), text) and
-            (not archived or archived_in_store(rpc, thread))):
-        return result('accepted', turnId=matches[0]['turnId'])
+    if queued_id is not None:
+        return result('native_queued', queueId=queued_id)
+    candidate = accepted_after(rpc, thread, before, request_id, text, attachments)
+    if candidate and (not archived or archived_in_store(rpc, thread)):
+        turn_id, item_id = candidate
+        return result('accepted', turnId=turn_id, **({'itemId': item_id} if attachments else {}))
     return result('unknown')
 
 
 def execute(data, connect=OfficialQueue):
-    if not isinstance(data, dict) or set(data) - {'operation', 'codexHome', 'threadId', 'requestId', 'text', 'baseline'}:
+    if not isinstance(data, dict) or set(data) - {'operation', 'codexHome', 'threadId', 'requestId', 'text', 'baseline', 'attachments'}:
         return result('rejected')
     operation, thread = data.get('operation'), data.get('threadId')
     if (operation not in ('probe', 'baseline', 'add', 'check') or ('baseline' in data and operation != 'check') or not valid_thread_id(thread)
             or not isinstance(data.get('codexHome'), str) or not Path(data['codexHome']).is_absolute()):
         return result('rejected')
     request_id, text = data.get('requestId'), data.get('text')
+    attachments = data.get('attachments', [])
+    if (not valid_attachments(attachments) or any(not valid_thread_id(a['id']) for a in attachments) or
+            'attachments' in data and operation not in ('add', 'check') or
+            sum(a['size'] for a in attachments if a['kind'] == 'image') > MAX_ATTACHMENT_BYTES):
+        return result('unknown' if operation == 'check' else 'rejected')
     if operation in ('check', 'add') and (not valid_thread_id(request_id) or not isinstance(text, str)
-                                  or not text.strip() or len(text) > 16000):
+                                  or not text.strip() and not attachments or len(text) > 16000):
         return result('rejected')
     uncertain = operation == 'check'
     try:
         with connect(Path(data['codexHome']).resolve(strict=True)) as rpc:
             if operation == 'check':
-                return check(rpc, thread, request_id, text, data.get('baseline'))
+                return check(rpc, thread, request_id, text, data.get('baseline'), attachments)
             if operation == 'baseline':
                 return result('available', baseline=baseline(rpc, thread))
             if operation == 'probe':
@@ -315,11 +387,13 @@ def execute(data, connect=OfficialQueue):
                         (page['nextCursor'] is None or isinstance(page['nextCursor'], str))):
                     return result('available')
                 return result('unavailable')
+            if attachments and not attachment_files_current(attachments):
+                return result('rejected')
             uncertain = True
             reply = rpc.call('thread/queue/add', {'threadId': thread, 'clientUserMessageId': request_id,
-                                                  'input': [{'type': 'text', 'text': text, 'text_elements': []}]})
+                                                  'input': submission_input(text, attachments)})
             item = reply.get('queuedSubmission')
-            if matches_queue(item, request_id, text):
+            if matches_queue(item, request_id, text, attachments):
                 return result('native_queued', queueId=item['id'])
     except RpcError as error:
         # Parameter/validation and unsupported-method errors precede enqueue.

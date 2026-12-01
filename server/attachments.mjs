@@ -375,7 +375,7 @@ export class Attachments {
       return bytes;
     } catch (error) {
       if (error instanceof AppError) throw error;
-      throw new AppError("附件暂时无法读取", 404);
+      throw Object.assign(new AppError("附件暂时无法读取", 404), { cause:error });
     } finally { await file?.close(); }
   }
   async read(threadId, id, preview = false) {
@@ -463,22 +463,63 @@ export class Attachments {
     const row = this.store.db.prepare("SELECT data FROM attachment_dispatches WHERE request_id=? AND thread_id=?").get(requestId, threadId);
     return row ? JSON.parse(row.data) : [];
   }
-  async prepare(attachments) {
+  async prepare(attachments, { verifyOriginal = false } = {}) {
     this.validateSnapshot(attachments);
     for (const attachment of attachments) {
+      if (verifyOriginal && [attachment.path, attachment.sourcePath ?? attachment.path].some(path =>
+        typeof path !== 'string' || dirname(resolve(path)) !== join(this.root,attachment.id)))
+        throw new AppError("附件路径不属于已登记的上传",403);
       const bytes = await this.readFile(attachment.path);
       if (bytes.length !== attachment.size || hash(bytes) !== attachment.sha256) throw new AppError("附件已变化，请重新上传", 409);
+      if (verifyOriginal && attachment.sourcePath && attachment.sourcePath !== attachment.path) {
+        const original = await this.readFile(attachment.sourcePath);
+        if (original.length !== attachment.sourceSize || hash(original) !== attachment.sourceSha256)
+          throw new AppError("附件原件已变化，请重新上传",409);
+      }
     }
     return attachments.map(({ id, name, path, mime, kind, sha256, size }) => ({ id, name, path, mime, kind, sha256, size }));
   }
   enrich(threadId, history) {
-    const rows = this.store.db.prepare("SELECT a.*,d.status FROM attachment_dispatches a JOIN dispatches d ON d.id=a.request_id WHERE a.thread_id=? AND d.status IN('pending','accepted','unknown') ORDER BY a.rowid DESC LIMIT 200").all(threadId)
+    const db = this.store.db;
+    const official = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='official_queue_items'").get();
+    // A handed-off upload retains its old receipt shell. Only the native item proof may join its card.
+    const legacyOnly = official ? 'AND NOT EXISTS(SELECT 1 FROM official_queue_items q WHERE q.id=a.request_id)' : '';
+    const rows = db.prepare(`SELECT a.*,d.status FROM attachment_dispatches a JOIN dispatches d ON d.id=a.request_id
+      WHERE a.thread_id=? AND d.status IN ('pending','accepted','unknown') ${legacyOnly} ORDER BY a.rowid DESC LIMIT 200`).all(threadId)
       .map(row => ({ ...row, attachments: JSON.parse(row.data) }));
+    const native = official ? db.prepare(`SELECT a.*,q.turn_id,q.text_hash FROM attachment_dispatches a
+      JOIN official_queue_items q ON q.id=a.request_id AND q.thread_id=a.thread_id
+      WHERE a.thread_id=? AND q.status='accepted' AND a.message_id IS NOT NULL ORDER BY a.rowid DESC LIMIT 200`).all(threadId)
+      .map(row => ({ ...row, attachments:JSON.parse(row.data) })) : [];
     return { ...history, messages: (history.messages || []).map(message => {
       const { attachmentPaths, attachmentEnvelope: _untrustedEnvelope,
         unavailableAttachments: _untrustedUnavailable, unavailableAttachmentPlaceholder: _untrustedPlaceholder, ...clean } = message;
       if (message.role !== "user") return clean;
       const envelope = !message.truncated && userAttachmentEnvelope(message.text);
+      if (native.length && !message.truncated && typeof message.text === 'string' && ['desktop','rollout'].includes(history.source)) {
+        const matches = [];
+        for (const row of native) {
+          if (row.turn_id !== message.turnId || message.clientMessageId && message.clientMessageId !== row.request_id) continue;
+          const nativeIdentity = message.clientMessageId === row.request_id || message.id === row.message_id;
+          const prefix = wrappedText('',row.attachments).slice(0,-1);
+          const raw = message.text.startsWith(prefix) && message.text.endsWith('\n') ? message.text.slice(prefix.length,-1) : null;
+          const envelopeMatches = envelope && envelope.attachments.length === row.attachments.length &&
+            envelope.attachments.every((file,i) => file.name === row.attachments[i].name &&
+              file.path === row.attachments[i].path && file.kind === row.attachments[i].kind);
+          // Saved response_item uses its own ID. Its exact, ordered local-file envelope and
+          // independently accepted native turn can restore cards, but cannot acknowledge a submission.
+          if (!nativeIdentity && !(history.source === 'rollout' && (raw !== null || envelopeMatches))) continue;
+          const text = [raw, envelopeMatches ? envelope.query : null, nativeIdentity ? message.text : null]
+            .find(value => typeof value === 'string' && messageFingerprint(value,row.attachments) === row.text_hash);
+          if (text !== undefined) matches.push({ row, text, nativeIdentity });
+        }
+        if (matches.length === 1) {
+          const { row,text,nativeIdentity } = matches[0];
+          if (nativeIdentity || !(history.messages || []).some(other => other !== message && other.role === 'user' &&
+              other.turnId === message.turnId && other.text === message.text))
+            return { ...clean, text, attachments:row.attachments.map(a => this.public(a)) };
+        }
+      }
       const exactPaths = row => Array.isArray(attachmentPaths) && attachmentPaths.length === row.attachments.length &&
         attachmentPaths.every((attachment, index) => attachment?.path === row.attachments[index].path);
       const provenEnvelope = ["desktop", "rollout"].includes(history.source) && envelope && Array.isArray(attachmentPaths) && attachmentPaths.length === envelope.attachments.length &&

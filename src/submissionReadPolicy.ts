@@ -1,4 +1,5 @@
 import type { SubmittedQuery, SubmittedQueryReceipt, SubmittedQueryStore } from "./submittedQueries";
+import { verifyNativeUploadReceipt } from "./submissionReceipt.ts";
 
 export const unknownReceiptReadIntervalMs = 10000;
 const terminal = new Set(["accepted", "rejected", "not_found", "cancelled", "not_queued"]);
@@ -8,7 +9,8 @@ type ReadEntry = Pick<SubmittedQuery, "requestId" | "status" | "dismissed" | "ec
 export function createSubmissionReadPolicy(now = () => performance.now()) {
   let scope: string | null = null;
   const lastRead = new Map<string, number>();
-  const reset = () => { scope = null; lastRead.clear(); };
+  const nativeReads = new Map<string, {count:number; at:number}>();
+  const reset = () => { scope = null; lastRead.clear(); nativeReads.clear(); };
   const changeScope = (threadId: string) => { if (scope !== threadId) { reset(); scope = threadId; } };
   return {
     reset,
@@ -16,6 +18,15 @@ export function createSubmissionReadPolicy(now = () => performance.now()) {
       changeScope(threadId);
       const retained = new Set(entries.filter(entry => !entry.dismissed && !entry.echoed && !terminal.has(entry.status)).map(entry => entry.requestId));
       for (const requestId of lastRead.keys()) if (!retained.has(requestId)) lastRead.delete(requestId);
+      for (const requestId of nativeReads.keys()) if (!retained.has(requestId)) nativeReads.delete(requestId);
+    },
+    claimNative(threadId: string, requestId: string, status: NonNullable<SubmittedQuery["nativeStatus"]>) {
+      if (status === "accepted" || status === "rejected") return false;
+      changeScope(threadId);
+      const previous = nativeReads.get(requestId), at = now();
+      if (previous && (previous.count >= 2 || at - previous.at < unknownReceiptReadIntervalMs)) return false;
+      nativeReads.set(requestId, {count:(previous?.count ?? 0) + 1, at});
+      return true;
     },
     claimUnknown(threadId: string, requestId: string, manual = false) {
       changeScope(threadId);
@@ -38,12 +49,15 @@ export async function readOriginalSubmissionReceipt(threadId: string, requestId:
   const receipt = await request(`/api/tasks/${threadId}/messages/${requestId}`, "GET", undefined, { signal: options.signal });
   options.signal.throwIfAborted();
   if (receipt.requestId !== requestId) throw new Error("回执与这条消息不匹配，请重新核对。");
+  const current = submissions.getThread(threadId).find(entry => entry.requestId === requestId);
+  if (current?.nativeStatus && !receipt.nativeStatus) throw new Error("附件回执不匹配，请核对上传状态。");
+  const files = verifyNativeUploadReceipt(threadId, current?.nativeDelivery, current?.attachmentUploads, receipt);
   if (options.automatic) {
-    const current = submissions.getThread(threadId).find(entry => entry.requestId === requestId);
     if (!current || current.dismissed || current.echoed || current.status === "cancelled") return null;
     if (receipt.status === "not_found" && (wasUnknown || current.status === "unknown")) return null;
   }
   // The store retains original POST ownership and terminal acceptance priority.
+  if (files) submissions.updateUpload(threadId, requestId, { attachments:files, descriptors:receipt.attachmentUploads, progress:receipt.uploadProgress });
   submissions.receipt(threadId, receipt);
   return receipt;
 }

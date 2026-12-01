@@ -161,6 +161,7 @@ export default function SubmittedQueryCards({ items, connecting, paused, disable
         data-submission-id={item.requestId} data-submission-status={status} data-feedback-state={accepted ? "accepted" : uploadUnknown ? "unknown" : paused && ["uploading", "queued"].includes(status) ? "paused" : waiting ? "pending" : status}
         data-query-breathing={inlineTargets && breathing || undefined}>
         <div className="submitted-query-heading">
+          {item.nativeDelivery && !item.nativeStatus && ["uploading", "queued"].includes(item.status) && <small>{t("附件上传后发往 Codex")}</small>}
           <span role="status">{accepted && <AppIcon icon={CheckCircle2} kind="marker" aria-hidden="true" />}{t(submittedQueryLabel(item, connecting), { uploaded: item.uploadProgress?.uploaded ?? 0, total: expectedSubmittedAttachmentCount(item) })}</span>
           <div className="submitted-query-primary-actions">
             {!inlineTargets && item.text.trim() && <button type="button" className="submitted-query-copy" aria-label={copied === item.requestId ? t("已复制已提交消息") : t("复制已提交消息")}

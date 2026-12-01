@@ -1,4 +1,5 @@
 import type { TaskOperation } from "./taskOperations";
+import { finalFirstMessage } from "./taskOperations.ts";
 
 type Timer = ReturnType<typeof setTimeout>;
 type Options = {
@@ -19,8 +20,7 @@ const confirmedCreation = (operation: TaskOperation) => pendingCreation(operatio
 // A succeeded lifecycle only reads its independent first-message receipt.
 // Never include lifecycle unknown here: its GET can perform creation recovery.
 const awaitingFirstMessage = (operation: TaskOperation) => operation.operation === "create" && operation.status === "succeeded" &&
-  !!operation.initialMessage && !["accepted", "cancelled"].includes(operation.initialMessage.status) &&
-  !(operation.initialMessage.route === "codex-queue" && operation.initialMessage.status === "rejected");
+  !!operation.initialMessage && !finalFirstMessage(operation.initialMessage);
 const needsSlowRead = (operation: TaskOperation) => awaitingFirstMessage(operation) &&
   !["queued", "pending"].includes(operation.initialMessage!.status);
 

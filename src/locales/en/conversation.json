@@ -1,4 +1,12 @@
 {
+  "图片合计超过此 Mac 的发送上限，可取消后分开发送。": "The images exceed this Mac’s delivery limit. Cancel and send them in smaller groups.",
+  "已找到原附件提交，等待更新。": "Found the original file submission. Waiting for an update.",
+  "附件和消息将一起发到所选 Mac 的原会话，忙时排队。": "Files and text go to the original chat on the selected Mac. They wait if it is busy.",
+  "附件上传完成后即可发送到 Codex。": "You can send to Codex when the files finish uploading.",
+  "图片总量超过此 Mac 的 {{limit}} 上限，请移除部分图片。": "The images exceed this Mac’s {{limit}} limit. Remove some images to send.",
+  "附件上传后发往 Codex": "Files will go to Codex after upload",
+  "发送到 Codex 的附件 · {{names}}": "Files for Codex · {{names}}",
+  "发送到 Codex 的附件 · {{count}} 个": "Files for Codex · {{count}}",
   "点会话标题，在「会话信息」中选「在 Mac 打开」。无需重发。": "Tap the chat title and choose Open on Mac in chat info. You don’t need to resend.",
   "打开请求待核对。": "The open request is unconfirmed.",
   "已请求在 Mac 打开": "Requested opening on the Mac",

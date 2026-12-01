@@ -259,3 +259,57 @@ test('an asynchronous recent read cannot become newer evidence solely by finishi
   const recent = await reading;
   assert.ok(recent[POCKET_CONTENT].source.order < laterObservation.source.order);
 });
+
+test('a clipped native image pair keeps the original response position, full visible text and page cursors',async t=>{
+  const turnId='d4e897ba-632d-460d-b340-6fea06af8578';
+  const userText='中文🙂 ' + 'a'.repeat(15500) + '\n"image_url":"data:image/png;base64,ordinary authored example"';
+  const data='data:image/png;base64,'+randomBytes(6*1024*1024+16).toString('base64');
+  const response=record('response_item',{type:'message',role:'user',
+    content:[{type:'input_text',text:userText},{type:'input_image',image_url:data}],
+    internal_chat_message_metadata_passthrough:{turn_id:turnId,content_item_kinds:['user.text','user.image']}});
+  const canonical=record('event_msg',{type:'item_completed',turn_id:turnId,item:{type:'UserMessage',id:'native-user-id',
+    client_id:'6d95e638-ac04-4c9c-b0ba-d6b1072a51fb',content:[{type:'text',text:userText},{type:'image',image_url:data}]}});
+  const seed=message(0,{id:'prior'}),last=message(1,{id:'final'});
+  const body=seed+response+canonical+last, userId='rollout:'+Buffer.byteLength(record('session_meta',{id})+seed);
+  for(const compressed of [false,true]){
+    const f=fixture(t,body,{compressed});
+    const check=history=>{
+      const user=history.messages.find(row=>row.role==='user' && row.id===userId);
+      assert.ok(user);assert.equal(user.turnId,turnId);assert.equal(user.text,userText);assert.equal(user.truncated,false);
+      assert.equal(history.messages.filter(row=>row.id===userId).length,1);
+      assert.ok(!JSON.stringify(history.messages).includes(data.slice(22,130)));
+    };
+    const recent=await f.reader.recent(f.home,id);check(recent);
+    assert.deepEqual(recent.messages.map(row=>row.id),[userId,'final']);
+    if(!compressed){const sync=readPersistedHistory(f.home,id);check(sync);assert.deepEqual(sync.messages,recent.messages);}
+    const pages=await allPages(f,1);check(pages);
+    assert.deepEqual(pages.messages.map(row=>row.id),['prior',userId,'final']);
+  }
+});
+
+test('a clipped response smaller than four MiB survives its second native image record',async t=>{
+  const turnId='01a275bc-cc35-72a5-92b2-d71ba0e96cbf';
+  const data='data:image/png;base64,'+randomBytes(2*1024*1024).toString('base64');
+  const response=record('response_item',{type:'message',role:'user',id:'middle',
+    content:[{type:'input_text',text:'middle-sized image'},{type:'input_image',image_url:data}],
+    internal_chat_message_metadata_passthrough:{turn_id:turnId}});
+  const canonical=record('event_msg',{type:'item_completed',turn_id:turnId,item:{type:'UserMessage',id:'native-middle',
+    content:[{type:'text',text:'middle-sized image'},{type:'image',image_url:data}]}});
+  const f=fixture(t,response+canonical+message(1,{id:'answer'}));
+  const sync=readPersistedHistory(f.home,id),asyncRecent=await f.reader.recent(f.home,id);
+  assert.deepEqual(sync.messages.map(row=>row.id),['middle','answer']);assert.deepEqual(asyncRecent.messages,sync.messages);
+});
+
+test('a clipped canonical event cannot pull an adjacent response with different image bytes into the tail',async t=>{
+  const turnId='a70be0b4-c15a-47d9-a74f-45ee9b9fb986';
+  const prefix='data:image/png;base64,', body=Buffer.alloc(4*1024*1024,15).toString('base64');
+  const response=record('response_item',{type:'message',role:'user',id:'older-response',internal_chat_message_metadata_passthrough:{turn_id:turnId},
+    content:[{type:'input_text',text:'same query'},{type:'input_image',image_url:prefix+body}]});
+  const event=record('event_msg',{type:'item_completed',turn_id:turnId,item:{type:'UserMessage',id:'unrelated-event',
+    content:[{type:'text',text:'same query'},{type:'image',image_url:prefix+'A'+body.slice(1)}]}});
+  const f=fixture(t,response+event+message(1,{id:'answer'}));
+  for(const recent of [readPersistedHistory(f.home,id),await f.reader.recent(f.home,id)]){
+    assert.deepEqual(recent.messages.map(row=>row.id),['answer']);assert.equal(recent.hasMore,true);
+  }
+  assert.deepEqual((await f.read()).messages.map(row=>row.id),['older-response','answer']);
+});

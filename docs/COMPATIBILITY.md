@@ -32,13 +32,15 @@ Pocket reports an unavailable desktop connection and preserves the original requ
 
 ## Known product limits
 
-On a Mac with the official Codex text queue enabled, **Send** can deliver new plain text even when live desktop controls are offline. A current Mac API can ask the official app to open that chat after Codex acknowledges the enqueue. A queue-only Mac accepts the message and may need the chat opened manually. A busy or interrupted chat can wait until Codex is ready to consume the message. The phone distinguishes enqueue, the opening request and receipt in the original thread. Steering, stopping, approvals and attachments retain their own capability requirements. The bundled CLI used for the queue integration was `0.171.0-alpha.13`.
+On a Mac with the official Codex queue enabled, **Send** and the first message of a newly created conversation can reach the original desktop when its live control connection is unavailable. A Mac advertising attachment support also accepts files and images uploaded to that conversation. After Codex acknowledges the enqueue, Pocket can ask the official app to open the chat. An older queue-only Mac may need the chat opened manually. A busy chat can wait until its current turn ends. Live steering, stopping and approvals each require their own working control channel.
+
+The native attachment route accepts up to 16 registered uploads, up to 20 MiB per file, with a combined limit of 20 MiB for images after conversion. Ordinary documents count toward the per-file and file-count limits. When a Mac supports upload reservations, the user can submit before uploads finish and leave the conversation. Completed uploads and a matching user item in the original Codex turn are reported separately.
 
 - Pocket outbox and desktop queue are separate. An accepted submission is not proof that a model turn completed; unconfirmed results must be checked by the original request ID before replay.
 - Pocket reading watermarks are browser/origin, machine and source scoped. Native read-state writeback is not stable; cross-phone read synchronization is unavailable. Clearing site data or reinstalling the PWA loses browser state.
 - Rename, creation, approvals, questions, stop and model-setting controls depend on the original desktop's available capabilities. Pocket does not advertise cross-model switching.
 - Archive/restore can wait for a writer held by the desktop. Restoring a linked root is rejected when the native operation would restore an associated subtree or the scope cannot be confirmed; independent/leaf restore remains conditional on native capability.
-- History is local and bounded. Missing cloud-only history is not invented. Current pagination limits include a 512 MiB source file and 8 MiB record; exceeding a bound is reported rather than claiming the entire history was loaded.
+- History is local and bounded. Missing cloud-only history is not invented. Pagination supports sources up to 512 MiB and ordinary records up to 8 MiB. For recognized native user-image records, the reader can omit inline image encoding while retaining up to 256 KiB of structured metadata from a record up to 32 MiB.
 - File access remains conversation-bound and subject to macOS folder permissions. Foreground Codex access does not prove background Node access; see the self-hosting guide's image troubleshooting.
 
 ## What has and has not been validated

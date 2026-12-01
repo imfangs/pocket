@@ -107,6 +107,26 @@ export class LifecycleService {
         AND (NEW.id COLLATE BINARY != lower(NEW.id) OR thread_id IS NOT NEW.thread_id
           OR json_extract(plan,'$.initialMessageHash') IS NOT NEW.text_hash OR NEW.open_status IS NOT 'not_attempted'))
       BEGIN SELECT RAISE(ABORT,'official_queue_id_reserved'); END;`);
+    // An attachment first message starts as an upload reservation in
+    // dispatches. Only its original manifest, route and verified thread may
+    // claim the ID, including when older server code reopens this database.
+    if(this.officialQueue?.hasLedger){
+      const uploadId="json_extract(CASE WHEN json_valid(plan) THEN plan END,'$.codexUploadFirstId') COLLATE NOCASE";
+      store.db.exec(`CREATE INDEX IF NOT EXISTS lifecycle_codex_upload_id ON lifecycle_operations(${uploadId}) WHERE ${uploadId} IS NOT NULL;
+        CREATE TRIGGER IF NOT EXISTS lifecycle_codex_upload_guard BEFORE INSERT ON dispatches
+        WHEN EXISTS(SELECT 1 FROM lifecycle_operations WHERE ${uploadId}=NEW.id AND
+          (NEW.id COLLATE BINARY!=lower(NEW.id) OR thread_id IS NOT NEW.thread_id OR NEW.status IS NOT 'queued'
+           OR NEW.code IS NOT 'attachments_uploading' OR json_extract(plan,'$.initialUploadIntent') IS NOT NEW.text_hash))
+        BEGIN SELECT RAISE(ABORT,'official_queue_id_reserved'); END;
+        CREATE TRIGGER IF NOT EXISTS lifecycle_codex_upload_claim BEFORE INSERT ON official_queue_items
+        WHEN EXISTS(SELECT 1 FROM lifecycle_operations l WHERE ${uploadId}=NEW.id AND
+          (l.thread_id IS NOT NEW.thread_id OR NEW.open_status IS NOT 'not_attempted' OR NOT EXISTS(
+            SELECT 1 FROM attachment_upload_messages m JOIN dispatches d ON d.id=m.request_id AND d.thread_id=m.thread_id
+            WHERE d.id=NEW.id COLLATE BINARY AND d.thread_id=NEW.thread_id AND d.code='official_queue_owned'
+              AND d.text_hash=NEW.text_hash AND m.native_delivery='queue-and-open' AND m.intent_hash=json_extract(l.plan,'$.initialUploadIntent')
+              AND NEW.attachment_ids=(SELECT json_group_array(json_extract(value,'$.id')) FROM json_each(m.descriptors)))))
+        BEGIN SELECT RAISE(ABORT,'official_queue_id_reserved'); END;`);
+    }
     store.db.exec("UPDATE lifecycle_operations SET status='unknown',code='operation_interrupted' WHERE status='pending'");
     this.refreshBlocked();
     desktop.lifecycleBlocked=id=>this.blocked.has(id);
@@ -146,14 +166,42 @@ export class LifecycleService {
     if(row.operation==='create'){
       if(plan.creationStatus==='created'||row.status==='succeeded')result.creationStatus='created';
       const payload=JSON.parse(row.payload);
-      if(plan.codexQueueFirstId!=null||payload.initialQuery!==undefined)result.initialMessage=this.initialMessage(row);
+      if(plan.codexQueueFirstId!=null||plan.codexUploadFirstId!=null||payload.initialQuery!==undefined)result.initialMessage=this.initialMessage(row);
     }
     return result;
   }
   initialMessage(row) {
     const requestId=initialMessageId(row.id);
     const plan=planOf(row);
-    const saved=this.store.db.prepare('SELECT thread_id,status,code FROM dispatches WHERE id=?').get(requestId);
+    const saved=this.store.db.prepare('SELECT thread_id,status,code,text_hash FROM dispatches WHERE id=?').get(requestId);
+    if(plan.codexUploadFirstId!=null){
+      const base={requestId,nativeDelivery:'queue-and-open'};
+      const upload=this.desktop.uploadReservations.row(requestId);
+      const native=this.officialQueue?.row(requestId);
+      const conflict={...base,status:'unknown',code:'initial_message_conflict'};
+      if(plan.codexUploadFirstId!==requestId)return conflict;
+      if(saved){
+        if(!upload||saved.thread_id!==row.thread_id||upload.thread_id!==row.thread_id||
+          upload.native_delivery!==base.nativeDelivery||upload.intent_hash!==plan.initialUploadIntent)return conflict;
+        if(native){
+          if(saved.code!=='official_queue_owned'||upload.status!=='ready'||native.id!==requestId||
+            native.thread_id!==row.thread_id||native.text_hash!==saved.text_hash||!native.open_status)return conflict;
+          try {
+            const ids=JSON.parse(upload.descriptors).map(file=>file.id);
+            if(!ids.length||native.attachment_ids!==JSON.stringify(ids))return conflict;
+          } catch { return conflict; }
+        } else if(saved.code==='official_queue_owned'||saved.status==='accepted'){
+          return {...base,status:'unknown',code:'initial_message_receipt_missing'};
+        }
+        const {code,turnId,...receipt}=this.desktop.getReceipt(row.thread_id,requestId);
+        if(!native&&receipt.status!=='cancelled'&&!Number.isInteger(receipt.queueRevision))
+          return {...base,status:'unknown',code:'initial_message_receipt_missing'};
+        return {...receipt,...base,...(safeCode(code)?{code}:{}),...(turnId?{turnId}:{})};
+      }
+      if(upload||native||plan.initialMessagePersisted)
+        return {...base,status:'unknown',code:'initial_message_receipt_missing'};
+      return {...base,status:'not_queued'};
+    }
     if(plan.codexQueueFirstId!=null){
       const base={requestId,route:'codex-queue'};
       const native=this.officialQueue?.row(requestId);
@@ -233,9 +281,15 @@ export class LifecycleService {
     const full={...payload,cwd:selected?.cwd??oldPayload?.cwd,...((selected?.projectId??oldPayload?.projectId)?{projectId:selected?.projectId??oldPayload?.projectId}:{})};
     // Select the route at admission. Older operations always keep their
     // original transport, even after this Mac enables the Codex queue.
-    const nativeText=!existing&&!!payload.initialQuery&&!uploads&&this.officialQueue?.enabled&&typeof this.desktop.openThread==='function';
-    if(nativeText&&!payload.initialQuery.isWellFormed())throw new AppError('首条消息包含无效文字',400);
-    const firstPlan=nativeText?{codexQueueFirstId:initialMessageId(input.requestId),initialMessageHash:createHash('sha256').update(payload.initialQuery).digest('hex')}:null;
+    const nativeFirst=!existing&&payload.initialQuery!==undefined&&this.officialQueue?.enabled&&typeof this.desktop.openThread==='function';
+    let firstPlan=null;
+    if(nativeFirst){
+      if(!payload.initialQuery.isWellFormed())throw new AppError('首条消息包含无效文字',400);
+      const firstId=initialMessageId(input.requestId);
+      if(!uploads)firstPlan={codexQueueFirstId:firstId,initialMessageHash:createHash('sha256').update(payload.initialQuery).digest('hex')};
+      else if(this.desktop.officialQueue===this.officialQueue)firstPlan={codexUploadFirstId:firstId,
+        initialUploadIntent:this.desktop.uploadReservations.intent(payload.initialQuery,uploads,{autoDirect:payload.autoDirect,enqueue:true,nativeDelivery:'queue-and-open'})};
+    }
     const reserved=this.reserve(input.requestId,'create',null,full,firstPlan);
     if(reserved.created)void this.work(input.requestId,()=>this.createStep(input.requestId));
     return this.receipt(reserved.row);
@@ -263,13 +317,15 @@ export class LifecycleService {
     if(plan.codexQueueFirstId!=null){
       await this.finishOfficialInitial(row,payload,plan);return;
     }
-    if(payload.initialQuery===undefined){this.update(id,'succeeded');return;}
+    if(payload.initialQuery===undefined&&plan.codexUploadFirstId==null){this.update(id,'succeeded');return;}
+    const nativeUpload=plan.codexUploadFirstId!=null;
     let message=this.initialMessage(row),attempted=false;
     if(message.status==='not_queued'){
       attempted=true;
       try {
         await this.desktop.send(row.thread_id,{requestId:message.requestId,text:payload.initialQuery,enqueue:true,
           ...(payload.initialAttachmentUploads?{attachmentUploads:payload.initialAttachmentUploads}:{}),
+          ...(nativeUpload?{nativeDelivery:'queue-and-open'}:{}),
           ...(payload.autoDirect===undefined?{}:{autoDirect:payload.autoDirect})});
       } catch { /* Read the durable queue before deciding whether handoff failed. */ }
       if(this.stopped)return;
@@ -278,13 +334,19 @@ export class LifecycleService {
     const queued=this.store.db.prepare('SELECT 1 FROM outgoing_messages WHERE id=? AND thread_id=?').get(message.requestId,row.thread_id);
     // An existing edited/cancelled queue entry remains the user's decision.
     // A bare pending/unknown dispatch without durable text is not replayable.
-    const persisted=message.code!=='initial_message_conflict'&&(queued||message.status==='accepted'||message.status==='cancelled');
+    const persisted=message.code!=='initial_message_conflict'&&message.code!=='initial_message_receipt_missing'&&
+      (queued||message.status==='accepted'||message.status==='cancelled'||(nativeUpload&&message.nativeStatus));
     if(!persisted){
       this.update(id,'unknown',message.status==='not_queued'?'initial_message_not_queued':message.code||'initial_message_unconfirmed');
       return;
     }
-    this.update(id,'succeeded',null,{plan:{...plan,initialMessagePersisted:true}});
-    if(!attempted&&message.status==='queued'){
+    const extra={plan:{...plan,initialMessagePersisted:true}};
+    if(nativeUpload){
+      const {initialQuery,initialAttachmentUploads,...retained}=payload;
+      extra.payload=retained;  // The verified reservation now owns these inputs.
+    }
+    this.update(id,'succeeded',null,extra);
+    if(!nativeUpload&&!attempted&&message.status==='queued'){
       try { this.desktop.connectForSubmission(row.thread_id); }
       catch { /* The durable queue and its ordinary retry controls remain intact. */ }
     }
@@ -404,6 +466,11 @@ export class LifecycleService {
       const message=this.initialMessage(latest);
       if(!message.code&&['queued','pending','unknown'].includes(message.status))
         await this.officialQueue.check(latest.thread_id,message.requestId);
+    }
+    if(latest.operation==='create'&&latest.status==='succeeded'&&planOf(latest).codexUploadFirstId!=null){
+      const message=this.initialMessage(latest);
+      if(message.nativeStatus&&!['accepted','rejected'].includes(message.nativeStatus))
+        await this.desktop.checkReceipt(latest.thread_id,message.requestId);
     }
     return this.receipt(this.row(id));
   }

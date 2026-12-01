@@ -70,7 +70,7 @@ export type History = {
   compactionRequest?: { requestId: string; status: string; code?: string } | null;
   connection?: ThreadConnection;
 };
-export type QueuedMessage = {
+export type QueuedMessage = import("./submissionReceipt").NativeUploadDelivery & {
   id: string;
   text: string;
   revision: number;

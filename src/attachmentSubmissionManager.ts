@@ -2,15 +2,18 @@ import { api } from "./api.ts";
 import { attachmentDraftController, attachmentRefs, readyAttachments, validateAttachment, type AttachmentDraftController, type DraftAttachment, type PublicAttachment } from "./attachments.ts";
 import { currentMachineId, type MachineId } from "./machineScope.ts";
 import type { QueryDraft } from "./queryDraft";
-import type { SubmissionReceipt } from "./submissionReceipt.ts";
+import { verifyNativeUploadReceipt, type SubmissionReceipt } from "./submissionReceipt.ts";
 import { withSubmittedQueryPost, type SubmittedQueryStore, type SubmittedUploadActions } from "./submittedQueries.ts";
+import { forgetUploadReservation, rememberUploadReservation } from "./queueRequestIdentity.ts";
 
-type Intent = { threadId: string; requestId: string; text: string; files: readonly DraftAttachment[]; autoDirect: boolean; enqueue: boolean };
+type Intent = { threadId: string; requestId: string; text: string; files: readonly DraftAttachment[]; autoDirect: boolean; enqueue: boolean;
+  nativeDelivery?: "queue-and-open"; nativeScope?: string };
 export type ReservedAttachmentHandoff = { threadId: string; machine: MachineId | null; receipt: SubmissionReceipt };
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 type ReservationPhase = "posting" | "unknown" | "rejected" | "reserved";
-type SubmissionState = "active" | "cancelling" | "accepted" | "cancelled" | "restored" | "disposed";
+type SubmissionState = "active" | "cancelling" | "native" | "accepted" | "cancelled" | "restored" | "disposed";
 type UploadSubmission = Intent & { machine: MachineId | null; state: SubmissionState; reservation: ReservationPhase; unsubscribe?: () => void;
+  nativeReported?: boolean;
   timer?: ReturnType<typeof setTimeout>; read?: Promise<SubmissionReceipt>;
   recovery?: { attachments: readonly PublicAttachment[]; remaining: Set<string>; released: boolean } };
 type Transport = {
@@ -21,6 +24,7 @@ type Transport = {
 const transport: Transport = {
   reserve: (intent, signal) => api(`/api/tasks/${intent.threadId}/messages`, "POST", {
     text: intent.text, requestId: intent.requestId, autoDirect: intent.autoDirect, ...(intent.enqueue ? { enqueue: true } : {}),
+    ...(intent.nativeDelivery ? {nativeDelivery:intent.nativeDelivery} : {}),
     attachmentUploads: intent.files.map(file => ({ id: file.id, name: file.name, size: file.size, mime: file.mime,
       ...(file.sourceSha256 ? { sourceSha256: file.sourceSha256 } : {}) })),
   }, { signal, timeoutMs: 18000 }),
@@ -43,7 +47,7 @@ export function createAttachmentSubmissionManager(drafts: Map<string, QueryDraft
   const stop = (record: UploadSubmission, state: SubmissionState) => {
     record.state = state; clearTimeout(record.timer); record.unsubscribe?.(); record.unsubscribe = undefined;
   };
-  const finish = (record: UploadSubmission, state: "accepted" | "cancelled" | "restored") => {
+  const finish = (record: UploadSubmission, state: "native" | "accepted" | "cancelled" | "restored") => {
     stop(record, state); records.delete(key(record.threadId, record.requestId));
   };
   const publish = (record: UploadSubmission) => {
@@ -61,11 +65,21 @@ export function createAttachmentSubmissionManager(drafts: Map<string, QueryDraft
   };
   const schedule = (record: UploadSubmission) => {
     clearTimeout(record.timer);
-    if (current(record) && record.reservation !== "rejected" && !record.recovery)
+    if (current(record) && record.reservation !== "rejected" && !record.recovery && !record.nativeReported)
       record.timer = setTimeout(() => { void check(record).catch(() => {}); }, options.intervalMs ?? 1500);
   };
   const apply = (record: UploadSubmission, receipt: SubmissionReceipt) => {
     if (!current(record) || receipt.requestId !== record.requestId) return;
+    if (record.nativeDelivery && receipt.nativeStatus) record.nativeReported = true;
+    const nativeFiles = verifyNativeUploadReceipt(record.threadId, record.nativeDelivery, record.files, receipt);
+    if (nativeFiles) {
+      const local = uploads.getSubmission(record.threadId, record.requestId);
+      if (local.some((item, i) => item.attachment && item.attachment.sha256 !== nativeFiles[i]?.sha256) ||
+          !uploads.confirmSubmission(record.threadId, record.requestId, nativeFiles)) throw new Error("附件回执不匹配，请核对上传状态。");
+    } else if (receipt.uploadProgress) record.nativeReported = false;
+    if (record.nativeScope && (receipt.status === "accepted" || receipt.status === "cancelled" || receipt.status === "rejected" ||
+        receipt.nativeDelivery === record.nativeDelivery && !!receipt.uploadProgress && receipt.status === "queued"))
+      forgetUploadReservation(record.nativeScope, record.requestId);
     if (receipt.uploadProgress && receipt.status !== "not_found")
       record.reservation = "reserved";
     else if (record.reservation === "unknown" && receipt.status === "rejected") record.reservation = "rejected";
@@ -79,6 +93,14 @@ export function createAttachmentSubmissionManager(drafts: Map<string, QueryDraft
     if (receipt.uploadProgress) submissions.updateUpload(record.threadId, record.requestId, {
       progress: receipt.uploadProgress, descriptors, ...(refs?.length ? { attachments: refs } : {}),
     });
+    if (nativeFiles) {
+      // The complete verified Mac manifest has taken ownership of these bytes.
+      // A later outcome uses the original receipt and the saved public refs.
+      submissions.receipt(record.threadId, receipt);
+      uploads.completeSubmission(record.threadId, record.requestId);
+      finish(record, "native");
+      return;
+    }
     if (receipt.status === "accepted") {
       submissions.receipt(record.threadId, receipt);
       // Authenticated accepted metadata can settle a lost final PUT response.
@@ -123,6 +145,13 @@ export function createAttachmentSubmissionManager(drafts: Map<string, QueryDraft
     const receipt = await request.receipt(threadId, requestId, lifetime.signal);
     requireOwner();
     if (receipt.requestId !== requestId) throw new Error("回执与当前消息不匹配，请重新核对。");
+    const entry = submissions.getThread(threadId).find(item => item.requestId === requestId);
+    const nativeFiles = verifyNativeUploadReceipt(threadId, record?.nativeDelivery ?? entry?.nativeDelivery, record?.files ?? entry?.attachmentUploads, receipt);
+    if (nativeFiles) {
+      if (record) apply(record, receipt); else submissions.receipt(threadId, receipt);
+      if (receipt.nativeStatus === "rejected") return;
+      throw new Error("这条消息已交给 Codex，请核对原消息。");
+    }
     if (receipt.status === "accepted") { if (record) apply(record, receipt); else submissions.receipt(threadId, receipt); throw new Error("这条消息已发送，无法取消。"); }
     if (record && receipt.uploadProgress && receipt.status !== "not_found") {
       record.reservation = "reserved";
@@ -192,6 +221,7 @@ export function createAttachmentSubmissionManager(drafts: Map<string, QueryDraft
     const record: UploadSubmission = { ...intent, files: files.map(item => ({ ...item, file: undefined })), machine: machine(), state: "active", reservation };
     records.set(key(intent.threadId, intent.requestId), record);
     submissions.seed({ threadId: intent.threadId, requestId: intent.requestId, text: intent.text, status: "uploading",
+      ...(intent.nativeDelivery ? {nativeDelivery:intent.nativeDelivery} : {}),
       attachments: attachmentRefs(files), uploadProgress: { total: files.length, uploaded: attachmentRefs(files).length, status: "uploading" },
       attachmentUploads: files.map(file => ({ id: file.id, name: file.name, size: file.size, mime: file.mime,
         status: file.status === "removing" ? "unknown" : file.status })),
@@ -203,12 +233,13 @@ export function createAttachmentSubmissionManager(drafts: Map<string, QueryDraft
   const verifyHandoff = (intent: Intent, proof: ReservedAttachmentHandoff) => {
     const receipt = proof?.receipt, progress = receipt?.uploadProgress, descriptors = receipt?.attachmentUploads;
     if (!uuid.test(intent.threadId) || !uuid.test(intent.requestId) || proof?.threadId !== intent.threadId ||
-        typeof proof?.machine !== "string" || proof.machine !== machine() || receipt?.requestId !== intent.requestId ||
+        typeof proof?.machine !== "string" || proof.machine !== machine() || receipt?.requestId !== intent.requestId || receipt.nativeDelivery !== intent.nativeDelivery ||
         !["queued", "editing", "pending", "accepted"].includes(receipt.status) ||
         !progress || progress.total !== intent.files.length || !Number.isSafeInteger(progress.uploaded) || progress.uploaded < 0 || progress.uploaded > progress.total ||
         !["uploading", "ready", "failed"].includes(progress.status) || !Array.isArray(descriptors) || descriptors.length !== intent.files.length ||
         !descriptors.length || new Set(descriptors.map(item => item.id)).size !== descriptors.length)
       throw new Error("附件回执不匹配，请核对上传状态。");
+    verifyNativeUploadReceipt(intent.threadId, intent.nativeDelivery, intent.files, receipt);
     const confirmed: PublicAttachment[] = [];
     descriptors.forEach((descriptor, index) => {
       const item = intent.files[index];
@@ -258,13 +289,23 @@ export function createAttachmentSubmissionManager(drafts: Map<string, QueryDraft
     async restore(threadId: string, requestId: string, text: string, currentView: () => boolean = () => true) {
       requireOwner();
       const record = records.get(key(threadId, requestId));
-      if (!record) return null;
-      if (record.machine !== machine() || record.reservation === "reserved") throw new Error("请先核对原消息的提交结果。");
-      if (record.reservation !== "rejected" || record.state !== "active") throw new Error("请先核对原消息的提交结果。");
+      const entry = submissions.getThread(threadId).find(item => item.requestId === requestId);
+      if (!record && entry?.nativeStatus !== "rejected") return null;
+      const nativeReservation = !!record?.nativeDelivery && record.reservation === "reserved";
+      if (record && (record.machine !== machine() || record.state !== "active" || record.reservation !== "rejected" && !nativeReservation))
+        throw new Error("请先核对原消息的提交结果。");
       const receipt = await request.receipt(threadId, requestId, lifetime.signal);
       requireOwner();
-      if (!currentView() || !["rejected", "not_found"].includes(receipt.status) || receipt.requestId !== requestId)
-        throw new Error("请先核对原消息的提交结果。");
+      if (!currentView() || receipt.requestId !== requestId) throw new Error("请先核对原消息的提交结果。");
+      if (nativeReservation || entry?.nativeStatus || receipt.nativeStatus) {
+        const files = verifyNativeUploadReceipt(threadId, record?.nativeDelivery ?? entry?.nativeDelivery, record?.files ?? entry?.attachmentUploads, receipt);
+        if (record) apply(record, receipt);
+        if (!entry || !files || receipt.nativeStatus !== "rejected") throw new Error("请先核对原消息的提交结果。");
+        submissions.updateUpload(threadId, requestId, { attachments:files, descriptors:receipt.attachmentUploads, progress:receipt.uploadProgress });
+        return uploads.restoreDraft(threadId, { ...entry, status:"rejected", nativeStatus:"rejected", attachments:files }, currentView);
+      }
+      if (!record || !["rejected", "not_found"].includes(receipt.status)) throw new Error("请先核对原消息的提交结果。");
+      if (record.nativeDelivery && receipt.status === "rejected") verifyNativeUploadReceipt(threadId, record.nativeDelivery, record.files, receipt);
       const value = uploads.restoreSubmission(threadId, requestId, text);
       finish(record, "restored"); return value;
     },
@@ -275,13 +316,20 @@ export function createAttachmentSubmissionManager(drafts: Map<string, QueryDraft
       const files = uploads.takeSubmission(intent.threadId, intent.requestId, intent.files);
       const record = register(intent, files, "posting");
       try {
-        const receipt = await withSubmittedQueryPost(submissions, intent.threadId, intent.requestId, () => request.reserve({ ...intent, files }, lifetime.signal));
+        const receipt = await withSubmittedQueryPost(submissions, intent.threadId, intent.requestId, async () => {
+          if (intent.nativeDelivery && intent.nativeScope) {
+            await rememberUploadReservation(intent.nativeScope, intent.requestId, intent.text.trim(), files.map(file => file.id));
+            if (!current(record)) { forgetUploadReservation(intent.nativeScope, intent.requestId); throw new Error("提交所属电脑已变化，请重新核对。"); }
+          }
+          return request.reserve({ ...intent, files }, lifetime.signal);
+        });
         if (receipt.requestId !== intent.requestId) throw new Error("回执与当前消息不匹配，请重新核对。");
         if (record.reservation === "posting") record.reservation = ["rejected", "not_found"].includes(receipt.status) ? "rejected" : "unknown";
         apply(record, receipt); return receipt;
       } catch (failure) {
         if (current(record)) {
           const status = (failure as Error & { status?: number }).status;
+          if (intent.nativeScope && status && status < 500) forgetUploadReservation(intent.nativeScope, intent.requestId);
           if (record.reservation !== "reserved") record.reservation = status && status < 500 ? "rejected" : "unknown";
           submissions.receipt(intent.threadId, { requestId: intent.requestId, status: status && status < 500 ? "rejected" : "unknown" });
           if (record.reservation === "rejected") { clearTimeout(record.timer); record.unsubscribe?.(); record.unsubscribe = undefined; }
@@ -298,7 +346,7 @@ export function createAttachmentSubmissionManager(drafts: Map<string, QueryDraft
         return { requestId: intent.requestId, status: known.status, ...(known.code ? { code: known.code } : {}) } as SubmissionReceipt;
       const previous = records.get(key(intent.threadId, intent.requestId));
       if (previous) {
-        if (previous.machine !== proof.machine || previous.text !== intent.text || previous.autoDirect !== intent.autoDirect || previous.enqueue !== intent.enqueue ||
+        if (previous.machine !== proof.machine || previous.text !== intent.text || previous.autoDirect !== intent.autoDirect || previous.enqueue !== intent.enqueue || previous.nativeDelivery !== intent.nativeDelivery ||
             previous.files.length !== intent.files.length || previous.files.some((item, index) => item.id !== intent.files[index].id ||
               item.name !== intent.files[index].name || item.size !== intent.files[index].size || item.mime !== intent.files[index].mime))
           throw new Error("附件提交身份不匹配，请重新确认原草稿。");
@@ -331,6 +379,10 @@ export function createAttachmentSubmissionManager(drafts: Map<string, QueryDraft
           else {
             const receipt = await request.receipt(threadId, requestId, lifetime.signal);
             requireOwner();
+            if (receipt.requestId !== requestId) throw new Error("回执与当前消息不匹配，请重新核对。");
+            const entry = submissions.getThread(threadId).find(item => item.requestId === requestId);
+            const files = verifyNativeUploadReceipt(threadId, entry?.nativeDelivery, entry?.attachmentUploads, receipt);
+            if (files) submissions.updateUpload(threadId, requestId, { attachments:files, descriptors:receipt.attachmentUploads, progress:receipt.uploadProgress });
             submissions.receipt(threadId, receipt);
           }
         },

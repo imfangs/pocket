@@ -9,7 +9,8 @@ export function createCreationAttachmentHandoff({ draft, releaseFiles, manager }
   releaseFiles: (requestId: string) => void;
   manager: AttachmentSubmissionManager;
 }) {
-  const pending = new Map<string, Promise<void>>(), completed = new Set<string>(), abandoned = new Set<string>();
+  const pending = new Map<string, Promise<void>>(), completed = new Set<string>();
+  const held = new Map<string, "abandoned" | "unconfirmed">();
   const errors = new Map<string, string>(), listeners = new Set<() => void>();
   let revision = 0;
   const notify = () => { revision++; listeners.forEach(listener => listener()); };
@@ -18,20 +19,24 @@ export function createCreationAttachmentHandoff({ draft, releaseFiles, manager }
     getSnapshot: () => revision,
     error: (requestId: string) => errors.get(requestId),
     observe(operation: TaskOperation): Promise<void> {
-      if (operation.operation === "create" && ["cancelled", "rejected", "changed"].includes(operation.status)) abandoned.add(operation.requestId);
       const saved = draft(operation.requestId), message = operation.initialMessage;
-      if (operation.operation !== "create" || ["cancelled", "rejected", "changed"].includes(operation.status) || completed.has(operation.requestId) || !saved?.attachments?.length ||
-        operation.creationStatus !== "created" || !operation.threadId || !message?.uploadProgress || !message.attachmentUploads ||
+      if (operation.operation !== "create") return Promise.resolve();
+      if (["cancelled", "rejected", "changed"].includes(operation.status) || message?.status === "cancelled" || message?.nativeStatus === "rejected")
+        held.set(operation.requestId, "abandoned");
+      if (held.get(operation.requestId) === "abandoned" || completed.has(operation.requestId) || !saved?.attachments?.length) return Promise.resolve();
+      if (message?.status === "unknown") held.set(operation.requestId, "unconfirmed");
+      if (operation.creationStatus !== "created" || !operation.threadId || !message?.uploadProgress || !message.attachmentUploads ||
         !["queued", "editing", "pending", "accepted"].includes(message.status)) return Promise.resolve();
+      held.delete(operation.requestId);
       const previous = pending.get(operation.requestId);
       if (previous) return previous;
       const work = Promise.resolve().then(() => {
         // Retirement may happen after this effect schedules work but before
         // its microtask runs. Do not upload an explicitly abandoned selection.
-        if (abandoned.has(operation.requestId) || draft(operation.requestId) !== saved || !saved.attachments?.length) return false;
-        manager.adoptReserved({ threadId: operation.threadId!,
-        requestId: message.requestId, text: saved.input.initialQuery ?? "", files: saved.attachments!,
-        autoDirect: saved.input.autoDirect ?? true, enqueue: true },
+        if (held.has(operation.requestId) || draft(operation.requestId) !== saved || !saved.attachments?.length) return false;
+        manager.adoptReserved({ threadId: operation.threadId!, requestId: message.requestId,
+          text: saved.input.initialQuery ?? "", files: saved.attachments!, autoDirect: saved.input.autoDirect ?? true, enqueue: true,
+          ...(message.nativeDelivery ? { nativeDelivery: message.nativeDelivery } : {}) },
           { threadId: operation.threadId!, machine: saved.machine ?? null, receipt: { ...message, status: message.status as "queued" | "editing" | "pending" | "accepted" } });
         return true;
       }).then(adopted => {

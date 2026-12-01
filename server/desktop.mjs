@@ -337,7 +337,7 @@ export class DesktopService {
       if (message.clientMessageId)
         this.store.db
           .prepare(
-            "UPDATE dispatches SET status='accepted',turn_id=?,code=NULL WHERE id=? AND thread_id=? AND NOT EXISTS(SELECT 1 FROM attachment_upload_messages m WHERE m.request_id=dispatches.id AND m.status<>'ready')",
+            "UPDATE dispatches SET status='accepted',turn_id=?,code=NULL WHERE id=? AND thread_id=? AND NOT EXISTS(SELECT 1 FROM attachment_upload_messages m WHERE m.request_id=dispatches.id AND (m.status<>'ready' OR m.native_delivery IS NOT NULL))",
           )
           .run(message.turnId || null, message.clientMessageId, id);
       if (message.clientMessageId)
@@ -508,11 +508,14 @@ export class DesktopService {
   receipt(row) {
     const progress = this.uploadReservations.progress(row.thread_id, row.id);
     const queued = progress && this.store.db.prepare("SELECT revision FROM outgoing_messages WHERE id=? AND thread_id=?").get(row.id, row.thread_id);
+    const nativeRow = progress?.nativeDelivery && this.officialQueue?.row(row.id);
+    const native = nativeRow && nativeRow.thread_id === row.thread_id ? this.officialQueue.receipt(nativeRow) : null;
     return {
       requestId: row.id,
-      status: row.status,
-      turnId: row.turn_id,
-      code: row.code,
+      status: native?.status === "native_queued" ? "queued" : native?.status ?? row.status,
+      turnId: native?.turnId ?? row.turn_id,
+      code: native ? null : row.code,
+      ...(native ? { nativeStatus:native.status } : {}),
       ...(progress || {}),
       ...(queued ? { queueRevision: queued.revision } : {}),
     };
@@ -523,6 +526,12 @@ export class DesktopService {
       .prepare("SELECT * FROM dispatches WHERE id=? AND thread_id=?")
       .get(requestId, id);
     return row ? this.receipt(row) : { requestId, status: "not_found" };
+  }
+  async checkReceipt(id, requestId) {
+    const saved = this.getReceipt(id, requestId);
+    if (!saved.nativeStatus || ["accepted", "rejected"].includes(saved.nativeStatus)) return saved;
+    await this.officialQueue.check(id, requestId);
+    return this.getReceipt(id, requestId);
   }
   completeDispatch(id, requestId, result, fallbackStatus) {
     // A correlated native-history receipt outranks a late RPC response, including
@@ -621,7 +630,25 @@ export class DesktopService {
     const queueEpoch = this.queueEpoch;
     this.requireDispatchReady(id, { automatic });
     if (!input || Object.keys(input).some(k => k !== "expectedRevision")) throw new AppError("发送参数无效", 400);
-    this.queued(id, requestId, input.expectedRevision, automatic ? ["queued"] : ["queued", "rejected"]);
+    const initial = this.queued(id, requestId, input.expectedRevision, automatic ? ["queued"] : ["queued", "rejected"]);
+    if (initial.nativeDelivery === "queue-and-open") {
+      if (!this.officialQueue?.enabled) throw new AppError("此 Mac 的 Codex 队列当前不可用", 409);
+      if (!await this.uploadReservations.finalize(id, requestId)) throw new AppError("附件尚未上传齐，请完成上传或取消此消息", 409);
+      const mayClaim = () => !automatic || (queueEpoch === this.queueEpoch && this.outbox(id)[0]?.id === requestId);
+      try {
+        await this.officialQueue.sendReserved(id, requestId, input.expectedRevision, mayClaim);
+      } catch (error) {
+        if (error.status === 413 || error.dispatchCode === "attachment_unavailable") {
+          const code = error.status === 413 ? "attachment_native_size_limit" : error.dispatchCode;
+          this.store.db.prepare(`UPDATE dispatches SET status='rejected',code=?
+            WHERE id=? AND thread_id=? AND status='queued'
+            AND EXISTS (SELECT 1 FROM outgoing_messages WHERE id=? AND thread_id=? AND revision=?)`)
+            .run(code, requestId, id, requestId, id, input.expectedRevision);
+        }
+        throw error;
+      }
+      return this.getReceipt(id, requestId);
+    }
     // Missing uploads return immediately from finalize(). The lock covers only
     // actual verification/preflight, not the time a manifest waits for files.
     this.sending.add(id);
@@ -709,6 +736,11 @@ export class DesktopService {
     }
     const head = this.outbox(id)[0];
     if (!head || head.id !== initial.id || head.status !== "queued" || this.uploadReservations.blocked(head.id)) return;
+    if (head.nativeDelivery === "queue-and-open") {
+      try { await this.dispatchQueued(id, head.id, { expectedRevision:head.revision }, "auto"); }
+      catch { /* Unclaimed reservations remain editable and retain their chosen route. */ }
+      return;
+    }
     const history = await this.history(id);
     if (epoch !== this.queueEpoch) return;
     const stopped = this.stops.latest(id);
@@ -752,7 +784,9 @@ export class DesktopService {
       throw new AppError("请先恢复会话", 409);
     if (
       !input ||
-      Object.keys(input).some((k) => !["text", "requestId", "enqueue", "attachments", "attachmentUploads", "autoDirect"].includes(k)) ||
+      Object.keys(input).some((k) => !["text", "requestId", "enqueue", "attachments", "attachmentUploads", "autoDirect", "nativeDelivery"].includes(k)) ||
+      (input.nativeDelivery !== undefined && (input.nativeDelivery !== "queue-and-open" || !input.attachmentUploads?.length ||
+        typeof input.text !== "string" || !input.text.isWellFormed())) ||
       (input.attachments !== undefined && input.attachmentUploads !== undefined) ||
       (input.enqueue !== undefined && input.enqueue !== true) ||
       (input.autoDirect !== undefined && typeof input.autoDirect !== "boolean") ||
@@ -844,23 +878,37 @@ export class DesktopService {
         : "unknown";
     return this.completeDispatch(id, input.requestId, result, status);
   }
-  reserveAttachmentUploads(id, input) {
+  async reserveAttachmentUploads(id, input) {
     const text = input.text.trim(), descriptors = this.uploadReservations.validate(input.attachmentUploads);
-    const old = this.store.db.prepare("SELECT * FROM dispatches WHERE id=?").get(input.requestId);
     const intent = this.uploadReservations.intent(text, descriptors, input);
-    if (old) {
+    const existing = () => {
+      const old = this.store.db.prepare("SELECT * FROM dispatches WHERE id=?").get(input.requestId);
+      if (!old) return null;
       const manifest = this.uploadReservations.row(input.requestId);
       if (old.thread_id !== id || !manifest || manifest.intent_hash !== intent)
         throw new AppError("请求编号已用于另一条消息", 409);
       return this.receipt(old);
+    };
+    const old = existing();
+    if (old) return old;
+    if (input.nativeDelivery) {
+      const available = this.officialQueue?.enabled && await this.officialQueue.capable(id);
+      const duringProbe = existing();
+      if (duringProbe) return duringProbe;
+      if (!available)
+        throw new AppError("此 Mac 当前无法接收 Codex 附件消息，文件仍在草稿中", 409);
+      this.officialQueue.requireWritable(id);
     }
-    if (this.queueSize(id) >= 20) throw new AppError("这条任务最多保留 20 条待发消息", 409);
-    this.transaction(() => {
+    const prior = this.transaction(() => {
+      const previous = existing();
+      if (previous) return previous;
+      if (this.queueSize(id) >= 20) throw new AppError("这条任务最多保留 20 条待发消息", 409);
       this.store.db.prepare("INSERT INTO dispatches(id,thread_id,text_hash,status,code,created_at,auto_direct) VALUES(?,?,?,'queued','attachments_uploading',?,?)")
         .run(input.requestId, id, intent, Date.now(), Number(input.autoDirect === true));
       this.store.db.prepare("INSERT INTO outgoing_messages(id,thread_id,text) VALUES(?,?,?)").run(input.requestId, id, text);
       this.uploadReservations.reserve(id, input.requestId, text, descriptors, input);
     });
+    if (prior) return prior;
     this.cache.delete(id);
     const receipt = this.getReceipt(id, input.requestId);
     if (this.queueStarted) void this.processQueueForThread(id, true).catch(() => {});

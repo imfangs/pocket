@@ -34,14 +34,9 @@ function composer(items, extra = {}) {
 const submission = status => ({ threadId, requestId: 'submitted-one', text: '', attachments: [image, file], status, createdAt: 1 });
 const renderSubmitted = status => render(Submitted, { items: [submission(status)], connecting: false, paused: false, disabled: false, check: async () => {}, dismiss() {}, restore: async () => {} });
 
-test('attachment-only composer can submit a stable upload row while removal still blocks ownership transfer', () => {
-  assert.equal(buttons(composer([draftAttachment()])).find(button => button.text === '发送').disabled, false);
-  for (const status of ['queued', 'uploading', 'unknown', 'failed']) {
-    assert.equal(buttons(composer([draftAttachment(), { ...draftAttachment(status), id: file.id }])).find(button => button.text === '发送').disabled, false, status);
-  }
-  for (const extra of [{ status: 'removing' }, { status: 'unknown', deletePending: true }, { status: 'uploaded', deletePending: true }]) {
-    const status = JSON.stringify(extra);
-    assert.equal(buttons(composer([draftAttachment(), { ...draftAttachment(), ...extra, id: file.id }])).find(button => button.text === '发送').disabled, true, status);
+test('cached desktop history waits for current delivery capabilities before attachment-only submission', () => {
+  for (const status of ['uploaded', 'queued', 'uploading', 'unknown', 'failed', 'removing']) {
+    assert.equal(buttons(composer([draftAttachment(status)])).find(button => button.text === '正在检查发送方式…').disabled, true, status);
   }
   assert.equal(buttons(composer([])).find(button => button.text === '发送').disabled, true);
   assert.equal(buttons(composer([draftAttachment()], { thread: { id: threadId, archived: true, missing: false } })).find(button => button.text === '发送').disabled, true);

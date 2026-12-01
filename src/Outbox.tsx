@@ -5,7 +5,7 @@ import { createPortal } from "react-dom";
 import type { QueuedMessage } from "./conversationFeed";
 import type { QueryDraft } from "./queryDraft";
 import { api } from "./api";
-import { waitForSubmission, type SubmissionReceipt } from "./submissionReceipt";
+import { verifyNativeUploadReceipt, waitForSubmission, type SubmissionReceipt } from "./submissionReceipt";
 import { holdReload, useReloadGuard } from "./updateSafety";
 import { captureDraft } from "./draftTransaction";
 import { queueFeedbackState, queueHeadState } from "./submissionFeedback";
@@ -157,6 +157,7 @@ export default function Outbox({ threadId, items, paused, disabled, allowSend, c
         }
         const result = await api<SubmittedQueryReceipt>(`/api/tasks/${threadId}/messages/${item.id}`);
         if (result.requestId !== item.id) throw new Error("回执与这条待发消息不匹配，请核对状态。");
+        verifyNativeUploadReceipt(threadId, item.nativeDelivery, item.attachmentUploads, result);
         submissions?.receipt(threadId, result);
         if (currentView() && result.status === "accepted") {
           setAcceptedItems(previous => new Set(previous).add(item.id));
@@ -270,7 +271,7 @@ export default function Outbox({ threadId, items, paused, disabled, allowSend, c
         const accepted = item.status === "accepted" || acceptedItems.has(item.id);
         const uploadPending = !accepted && pendingSubmittedUpload(item);
         const uploadUnknown = uploadPending && submittedUploadNeedsCheck(item);
-        const mutable = !accepted && ["queued", "rejected", "editing"].includes(item.status);
+        const mutable = !accepted && !item.nativeStatus && ["queued", "rejected", "editing"].includes(item.status);
         const error = errors.get(item.id);
         const showError = !accepted && error && matchesError(error, item) && items.some(current => current.id === item.id) &&
           !(suppressNetworkErrors && isNetworkError(error.failure));
@@ -282,8 +283,11 @@ export default function Outbox({ threadId, items, paused, disabled, allowSend, c
             : !inlineTargets && <p className="outbox-text">{drafts.get(key(item.id))?.text ?? item.text}</p>}
           {!inlineTargets && <AttachmentList attachments={item.attachments} />}
           {uploadPending && <SubmittedUploadDetails items={item.attachmentUploads} />}
+          {item.nativeDelivery && !item.nativeStatus && item.status === "queued" && <small>{t("附件上传后发往 Codex")}</small>}
           <div className="outbox-actions">
-            <small>{accepted ? t("已发送") : item.status === "unknown" ? t("结果待确认，不会自动重发") : uploadPending ? uploadUnknown ? t("上传结果待核对")
+            <small>{accepted ? t("已发送") : item.status === "unknown" ? t("结果待确认，不会自动重发") :
+              item.status === "rejected" && item.code === "attachment_native_size_limit" ? t("图片合计超过此 Mac 的发送上限，可取消后分开发送。") :
+              item.nativeStatus === "native_queued" ? t("已加入 Codex 队列，等待桌面接收") : uploadPending ? uploadUnknown ? t("上传结果待核对")
               : item.uploadProgress?.status === "failed" ? t("附件上传未完成") : t("上传中 {{uploaded}}/{{total}}", { uploaded: item.uploadProgress?.uploaded ?? 0, total: item.uploadProgress?.total ?? 0 })
               : busy === item.id || item.status === "pending" ? t("正在提交…") :
               item.status === "editing" ? editing?.id === item.id ? t("编辑中，已暂停发送") : t("已暂停") :

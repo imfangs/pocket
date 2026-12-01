@@ -24,12 +24,12 @@ async function fixture(t, enabled=true) {
         create:async()=>{state.creates++;present=true;return {status:'created',threadId,verified:true,processStopped:true};}},
       officialQueue:{enabled:flag,run:async data=>{
         assert.equal(data.threadId,threadId);state.calls.push(data);
-        if(data.operation==='probe')return {state:'available'};
+        if(data.operation==='probe')return {state:state.probeUnavailable?'unavailable':'available'};
         if(data.operation==='baseline')return state.baselineUnavailable?{state:'unavailable'}:{state:'available',baseline};
         if(data.operation==='add'&&state.loseAdd)throw Error('lost ACK after native enqueue');
         if(data.operation==='add')return {state:'native_queued',queueId:state.queueId};
         assert.equal(data.operation,'check');assert.deepEqual(data.baseline,baseline);
-        return state.checked==='accepted'?{state:'accepted',turnId:state.turnId}:{state:state.checked,queueId:state.queueId};
+        return state.checked==='accepted'?{state:'accepted',turnId:state.turnId,itemId:'synthetic-first-message'}:{state:state.checked,queueId:state.queueId};
       }}
     });
     await new Promise(done=>app.server.listen(0,'127.0.0.1',done));
@@ -43,6 +43,12 @@ async function fixture(t, enabled=true) {
   return {state,get app(){return app;},async restart(flag){await close();await start(flag);},
     async post(input,suffix=''){const r=await fetch(base+'/api/tasks'+suffix,{method:'POST',headers,body:JSON.stringify(input)});return {status:r.status,data:await r.json()};},
     async get(path){const r=await fetch(base+'/api/'+path,{headers});assert.equal(r.status,200);return r.json();},
+    async put(file,id,body){
+      return fetch(base+'/api/tasks/'+threadId+'/attachments/'+file.id+'?'+new URLSearchParams({name:file.name,requestId:id}),
+        {method:'PUT',headers:{...headers,'Content-Type':file.mime},body});
+    },
+    async cancel(id,revision){return fetch(base+'/api/tasks/'+threadId+'/outbox/'+id,
+      {method:'DELETE',headers,body:JSON.stringify({expectedRevision:revision})});},
     async settle(id){await app.lifecycle.running.get(id);return app.lifecycle.receipt(app.lifecycle.row(id));},
   };
 }
@@ -106,11 +112,96 @@ test('a definite preflight refusal preserves first text and the same verified th
   assert.equal(f.state.calls.filter(c=>c.operation==='add').length,1);
 });
 
-test('new attachment manifests retain their existing upload handoff on a machine with the official queue enabled',async t=>{
-  const f=await fixture(t),input={...newInput(),initialAttachmentUploads:[{id:randomUUID(),name:'note.txt',size:5,mime:'text/plain'}]};
+const note=name=>({id:randomUUID(),name,size:5,mime:'text/plain'});
+for(const text of ['First native message.',undefined])test('new chat with '+(text?'text and attachments':'attachments alone')+' reserves, resumes and receives one native first message',async t=>{
+  const f=await fixture(t),files=[note('first.txt'),note('second.txt')],input={...newInput(),initialQuery:text,initialAttachmentUploads:files};
   assert.equal((await f.post(input)).status,202);const created=await f.settle(input.requestId);
-  assert.equal(created.creationStatus,'created');assert.equal(created.initialMessage.route,undefined);
-  assert.ok(created.initialMessage.uploadProgress);
+  const msg=created.initialMessage,mid=msg.requestId;
+  assert.equal(created.status,'succeeded');assert.equal(created.creationStatus,'created');
+  assert.equal(msg.status,'queued');assert.equal(msg.nativeDelivery,'queue-and-open');assert.equal(msg.nativeStatus,undefined);
+  assert.deepEqual(msg.attachmentUploads.map(file=>file.id),files.map(file=>file.id));
+  assert.equal(msg.uploadProgress.uploaded,0);assert.deepEqual(f.state.calls.map(c=>c.operation),['probe']);assert.deepEqual(f.state.opens,[]);
+  const payload=JSON.parse(f.app.lifecycle.row(input.requestId).payload);
+  assert.equal(Object.hasOwn(payload,'initialAttachmentUploads'),false);assert.equal(Object.hasOwn(payload,'initialQuery'),false);
+  assert.ok((await f.put(files[1],mid,'world')).ok);await f.app.lifecycle.desktop.processQueueForThread(threadId);
+  assert.equal((await f.get('task-operations/'+input.requestId)).initialMessage.uploadProgress.uploaded,1);
+  await f.restart(true);assert.equal((await f.post(input)).data.initialMessage.requestId,mid);
+  assert.deepEqual(f.state.opens,[]);assert.equal(f.state.calls.filter(c=>c.operation==='add').length,0);
+  assert.ok((await f.put(files[0],mid,'hello')).ok);await f.app.lifecycle.desktop.processQueueForThread(threadId);
+  const queued=(await f.get('task-operations/'+input.requestId)).initialMessage;
+  assert.equal(queued.nativeStatus,'native_queued');assert.equal(queued.status,'queued');assert.equal(queued.requestId,mid);
+  const adds=f.state.calls.filter(c=>c.operation==='add');assert.equal(adds.length,1);assert.equal(adds[0].requestId,mid);
+  assert.equal(adds[0].text,text??'');assert.deepEqual(adds[0].attachments.map(file=>file.id),files.map(file=>file.id));
+  assert.deepEqual(f.state.opens,[threadId]);assert.equal(f.state.legacy.includes('send'),false);
+  f.state.checked='accepted';await f.restart(true);
+  const accepted=(await f.get('task-operations/'+input.requestId)).initialMessage;
+  assert.equal(accepted.status,'accepted');assert.equal(accepted.nativeStatus,'accepted');assert.equal(accepted.turnId,f.state.turnId);
+  assert.deepEqual((await f.post(input)).data.initialMessage,accepted);
+  assert.equal(f.state.calls.filter(c=>c.operation==='add').length,1);assert.equal(f.state.opens.length,1);assert.equal(f.state.creates,1);
+});
+
+test('cancelled native first upload remains cancelled across restarts and late request-bound bytes',async t=>{
+  const f=await fixture(t),file=note('first.txt'),input={...newInput(),initialAttachmentUploads:[file]};
+  await f.post(input);const {initialMessage:msg}=await f.settle(input.requestId);
+  assert.ok((await f.cancel(msg.requestId,msg.queueRevision)).ok);await f.restart(true);
+  assert.equal((await f.put(file,msg.requestId,'hello')).status,409);await f.app.lifecycle.desktop.processQueueForThread(threadId);
+  const cancelled=(await f.get('task-operations/'+input.requestId)).initialMessage;
+  assert.equal(cancelled.status,'cancelled');assert.equal(cancelled.nativeDelivery,'queue-and-open');
+  assert.equal((await f.post(input)).data.initialMessage.status,'cancelled');
+  assert.equal(f.state.calls.filter(c=>c.operation==='add').length,0);assert.deepEqual(f.state.opens,[]);
+});
+
+test('a lost native attachment ACK recovers only the original claim and an accepted receipt with altered attachment identity stays unknown',async t=>{
+  const f=await fixture(t),file=note('first.txt'),input={...newInput(),initialAttachmentUploads:[file]};
+  await f.post(input);const {initialMessage:msg}=await f.settle(input.requestId);
+  f.state.loseAdd=true;f.state.checked='unknown';
+  assert.ok((await f.put(file,msg.requestId,'hello')).ok);await f.app.lifecycle.desktop.processQueueForThread(threadId);
+  assert.equal((await f.get('task-operations/'+input.requestId)).initialMessage.nativeStatus,'unknown');
+  await f.restart(false);assert.equal((await f.post(input)).data.initialMessage.status,'unknown');
+  f.state.checked='accepted';await f.restart(true);
+  assert.equal((await f.get('task-operations/'+input.requestId)).initialMessage.turnId,f.state.turnId);
+  const db=f.app.store.db;
+  db.prepare('UPDATE official_queue_items SET attachment_ids=? WHERE id=?').run(JSON.stringify([randomUUID()]),msg.requestId);
+  const conflict=(await f.get('task-operations/'+input.requestId)).initialMessage;
+  assert.equal(conflict.status,'unknown');assert.equal(conflict.code,'initial_message_conflict');assert.equal(conflict.turnId,undefined);
+  db.prepare('DELETE FROM official_queue_items WHERE id=?').run(msg.requestId);
+  const missing=(await f.get('task-operations/'+input.requestId)).initialMessage;
+  assert.equal(missing.status,'unknown');assert.equal(missing.code,'initial_message_receipt_missing');
+  assert.equal(f.state.calls.filter(c=>c.operation==='add').length,1);assert.equal(f.state.creates,1);
+  assert.deepEqual(f.state.opens,[]);assert.equal(f.state.legacy.includes('send'),false);
+});
+
+test('a new attachment first-message ID cannot be claimed by an older transport before the native reservation exists',async t=>{
+  const f=await fixture(t),file=note('first.txt'),input={...newInput(),initialAttachmentUploads:[file]};
+  f.state.probeUnavailable=true;await f.post(input);const {initialMessage:before}=await f.settle(input.requestId);
+  assert.equal(before.status,'not_queued');assert.equal(before.nativeDelivery,'queue-and-open');
+  const id=before.requestId,wrong=await f.post({requestId:id,text:input.initialQuery,attachmentUploads:[file],enqueue:true},'/'+threadId+'/messages');
+  assert.equal(wrong.status,409);assert.equal(f.app.lifecycle.desktop.uploadReservations.row(id),undefined);
+  f.state.probeUnavailable=false;await f.restart(true);
+  const textOnly=await f.post({requestId:id,intent:'queue-and-open',text:input.initialQuery},'/'+threadId+'/send');
+  assert.equal(textOnly.status,409);assert.equal(f.state.calls.filter(c=>c.operation==='add').length,0);
+  const recovered=await f.get('task-operations/'+input.requestId);
+  assert.equal(recovered.initialMessage.status,'queued');assert.equal(recovered.initialMessage.requestId,id);
+  assert.equal(recovered.initialMessage.uploadProgress.uploaded,0);assert.deepEqual(f.state.opens,[]);assert.equal(f.state.creates,1);
+});
+
+test('a recovered first-upload row with missing queued content cannot reroute the original message',async t=>{
+  const f=await fixture(t),input={...newInput(),initialAttachmentUploads:[note('first.txt')]};
+  await f.post(input);const {initialMessage:msg}=await f.settle(input.requestId);
+  f.app.store.db.prepare('DELETE FROM outgoing_messages WHERE id=?').run(msg.requestId);
+  await f.restart(true);
+  const recovered=(await f.get('task-operations/'+input.requestId)).initialMessage;
+  assert.equal(recovered.requestId,msg.requestId);assert.equal(recovered.status,'unknown');
+  assert.equal(recovered.code,'initial_message_receipt_missing');
+  assert.equal((await f.post(input)).data.initialMessage.status,'unknown');
+  assert.deepEqual(f.state.opens,[]);assert.equal(f.state.calls.filter(c=>c.operation==='add').length,0);
+});
+
+test('new and resumed attachment first messages admitted on an older host retain the legacy upload handoff',async t=>{
+  const f=await fixture(t,false),input={...newInput(),initialAttachmentUploads:[note('first.txt')]};
+  await f.post(input);const created=await f.settle(input.requestId);assert.equal(created.initialMessage.nativeDelivery,undefined);
+  await f.restart(true);const recovered=await f.get('task-operations/'+input.requestId);
+  assert.deepEqual(recovered.initialMessage,created.initialMessage);
   assert.deepEqual(f.state.calls,[]);assert.equal(f.state.creates,1);
 });
 

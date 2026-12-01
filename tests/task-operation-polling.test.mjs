@@ -169,6 +169,15 @@ test('created messages needing attention use slow reads and resume ordinary conf
   }
 });
 
+test('a native rejection of an uploaded first message ends creation polling',async()=>{
+  const queued={...pending,status:'succeeded',initialMessage:{requestId:'first',status:'queued',nativeDelivery:'queue-and-open'}};
+  const rejected={...queued,initialMessage:{...queued.initialMessage,status:'rejected',nativeStatus:'rejected'}};
+  const f=fixture(async()=>rejected);
+  f.observe(queued);await f.timer.advance(0);
+  assert.equal(f.operations.get(id).initialMessage.nativeStatus,'rejected');
+  await f.timer.advance(60000);assert.equal(f.calls.length,1);assert.equal(f.timer.size,0);f.reader.stop();
+});
+
 test('an existing unowned pending creation keeps its original confirmation path without following its later first message', async () => {
   const f = fixture(async () => ({ ...pending, status: 'succeeded', initialMessage: { requestId: 'first', status: 'queued' } }),
     { isCreationWatched: () => false });

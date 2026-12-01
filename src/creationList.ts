@@ -38,10 +38,9 @@ export function creationCue(operation: TaskOperation): CreationCue | null {
   const upload = operation.initialMessage?.uploadProgress;
   if (upload?.status === "failed") return cue("attention", "上传未完成");
   if (upload && upload.status !== "ready") return cue("pending", "上传中…");
-  if (operation.initialMessage?.route === "codex-queue") {
-    if (initial === "queued") return cue("pending", "已入 Codex 队列");
-    if (initial === "accepted") return cue("confirmed", "原会话已接收");
-  }
+  const { route, nativeStatus } = operation.initialMessage ?? {};
+  if (initial === "queued" && (route === "codex-queue" || nativeStatus === "native_queued")) return cue("pending", "已入 Codex 队列");
+  if (initial === "accepted" && (route === "codex-queue" || nativeStatus === "accepted")) return cue("confirmed", "原会话已接收");
   if (initial === "queued") return cue("pending", "待发送");
   if (initial === "pending") return cue("pending", "发送中");
   if (!operation.initialMessage || initial === "accepted") return cue("confirmed", initial === "accepted" ? "已发送" : "已创建");

@@ -20,7 +20,20 @@ for(const engine of engines){
   const h=await createHarness(engine,{feedbackEnabled:true});try{
    await setup(h,'granted');const page=await h.open(null);await openSettings(page);
    assert.equal(await toggle(page).getAttribute('aria-checked'),'true');await restore(page).waitFor();assert.equal(await page.evaluate(()=>motionRequests),0);
-   await page.evaluate(()=>{window.dispatchEvent(new Event('pageshow'));document.dispatchEvent(new Event('visibilitychange'));});assert.equal(await page.evaluate(()=>motionRequests),0);
+   // The explicit page events start a status read. Let that request finish in
+   // its original document before testing permission restoration after reload.
+   const origin = new URL(page.url()).origin;
+   const [statusRead] = await Promise.all([
+    page.waitForRequest(request => {
+     const url = new URL(request.url());
+     return request.method() === 'GET' && url.origin === origin && url.pathname === '/api/task-statuses';
+    }),
+    page.evaluate(()=>{window.dispatchEvent(new Event('pageshow'));document.dispatchEvent(new Event('visibilitychange'));}),
+   ]);
+   const statusResponse = await statusRead.response();
+   assert.equal(statusResponse?.status(),200);
+   assert.equal(await statusResponse.finished(),null);
+   assert.equal(await page.evaluate(()=>motionRequests),0);
    await page.reload();await page.locator('[data-thread-id]').first().waitFor();await openSettings(page);assert.equal(await page.evaluate(()=>motionRequests),0);
    await restore(page).click();await restore(page).waitFor({state:'detached'});assert.equal(await page.evaluate(()=>motionRequests),1);
    await page.evaluate(()=>window.dispatchEvent(new Event('blur')));await restore(page).waitFor();assert.equal(await page.evaluate(()=>motionRequests),1);

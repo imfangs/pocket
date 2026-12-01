@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { visibleContent, parseHistory } from './history.mjs';
 import { historyMessageProjection } from './history-message.mjs';
+import { HistoryRecordBuffer, RecentMediaBoundary, RECENT_BYTES, MEDIA_PROJECTION_THRESHOLD } from './history-inline-media.mjs';
 import { resolveHistorySource, iterateHistoryChunks, readHistoryRanges } from './history-source.mjs';
 import { AppError } from './store.mjs';
 import { POCKET_CONTENT } from './pocket-content.mjs';
@@ -73,17 +74,19 @@ function decodeCursor(value) {
 async function indexSource(source, prefixEnd = null, signal) {
   const rows = [], nativeIds = new Set(), summaries = new Set(), responses = new Map(), turns = new Map();
   let currentTurn = null, lastAssistant = null, records = 0, indexBytes = 0;
-  let parts = [], length = 0, offset = 0, byteEnd = 0;
+  let line = new HistoryRecordBuffer(limits.maxRecordBytes, MEDIA_PROJECTION_THRESHOLD), offset = 0, byteEnd = 0;
   const hash = digest(), prefixHash = prefixEnd == null ? null : digest();
   function remember(collection, key, value) {
     if (!collection.has(key)) indexBytes += Buffer.byteLength(String(key)) + 128;
     if (collection instanceof Map) collection.set(key, value);
     else collection.add(key);
   }
-  function record(bytes, start, end) {
+  function record(input, start, end) {
+    const data = input.finish();
+    if (!data) throw exceeded();
     if (++records > limits.maxRecords) throw exceeded();
     let value;
-    try { value = JSON.parse(bytes.toString('utf8')); }
+    try { value = JSON.parse(data.media?.json ?? data.bytes.toString('utf8')); }
     catch { return; } // A live append may finish with an incomplete record.
     const item = value.payload, timestamp = Date.parse(value.timestamp);
     const type = item?.type === 'turn_started' ? 'task_started' : item?.type === 'turn_complete' ? 'task_complete' : item?.type;
@@ -114,7 +117,7 @@ async function indexSource(source, prefixEnd = null, signal) {
     }
     const projected = historyMessageProjection(value), displayItem = projected?.item;
     if (displayItem && ['user', 'assistant'].includes(displayItem.role) && displayItem.phase !== 'analysis' && displayItem.channel !== 'analysis') {
-      const { text, hasMedia } = visibleContent(displayItem);
+      const { text, hasMedia, attachmentPaths } = visibleContent(displayItem);
       if (text || hasMedia) {
         const row = { offset: start, length: end - start,
           id: validId(displayItem.id) && displayItem.id ? displayItem.id : `rollout:${start}`, role: displayItem.role,
@@ -123,6 +126,9 @@ async function indexSource(source, prefixEnd = null, signal) {
           phase: validId(displayItem.phase) ? displayItem.phase : undefined,
           timestamp: Number.isFinite(timestamp) ? timestamp : null, textLength: Math.min(text.length, 24000),
           ...(projected.origin ? { origin: projected.origin } : {}) };
+        // Regular rows can reread their indexed bytes on demand. A large image
+        // may exceed the range budget by itself; retain only its visible metadata.
+        if (data.media) row.mediaProjection = displayedText(text, attachmentPaths);
         indexBytes += Buffer.byteLength(JSON.stringify(row)) + 128;
         if (rows.length >= limits.maxMessages || indexBytes > limits.maxIndexBytes) throw exceeded();
         rows.push(row);
@@ -140,15 +146,14 @@ async function indexSource(source, prefixEnd = null, signal) {
     while (begin < chunk.length) {
       const lf = chunk.indexOf(10, begin), end = lf < 0 ? chunk.length : lf + 1;
       const piece = chunk.subarray(begin, end);
-      length += piece.length;
-      if (length > limits.maxRecordBytes) throw exceeded();
-      parts.push(piece);
+      line.push(piece);
+      if (line.unreadable || (line.length > limits.maxRecordBytes && limits.maxRecordBytes < defaults.maxRecordBytes)) throw exceeded();
       if (lf < 0) break;
-      record(Buffer.concat(parts, length), offset, offset + length);
-      offset += length; parts = []; length = 0; begin = end;
+      record(line, offset, offset + line.length);
+      offset += line.length; line = new HistoryRecordBuffer(limits.maxRecordBytes, MEDIA_PROJECTION_THRESHOLD); begin = end;
     }
   }
-  if (length) record(Buffer.concat(parts, length), offset, offset + length);
+  if (line.length) record(line, offset, offset + line.length);
   const messages = rows.filter(row => row.textLength && (!summaries.has(row.offset) || nativeIds.has(row.id)));
   const marked = new Set();
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -159,6 +164,11 @@ async function indexSource(source, prefixEnd = null, signal) {
   }
   return { key: randomBytes(18).toString('hex'), source, messages, indexBytes, byteEnd,
     hash: hash.digest('hex'), prefixHash: prefixHash?.digest('hex'), validatedVersion: source.version, usedAt: Date.now() };
+}
+
+function displayedText(text, attachmentPaths) {
+  return { text: text.slice(0, 24000), truncated: text.length > 24000,
+    ...(text.length <= 24000 && attachmentPaths?.length ? { attachmentPaths } : {}) };
 }
 
 async function page({ codexHome, threadId, before: token, limit }, signal) {
@@ -192,18 +202,23 @@ async function page({ codexHome, threadId, before: token, limit }, signal) {
     selected.push(row); budget -= row.textLength; start = i;
   }
   selected.reverse();
-  const buffers = await readHistoryRanges(source, selected.map(row => ({ startOffset: row.offset, endOffset: row.offset + row.length })),
-    { limits: sourceLimits, signal });
-  const messages = selected.map((row, index) => {
+  const ranges = selected.filter(row => !row.mediaProjection)
+    .map(row => ({ startOffset: row.offset, endOffset: row.offset + row.length }));
+  // Even a page containing only cached image metadata must pass the ordinary
+  // before/after source-identity and file-version check before it is returned.
+  if (selected.length && !ranges.length) ranges.push({ startOffset: 0, endOffset: 0 });
+  const buffers = await readHistoryRanges(source, ranges, { limits: sourceLimits, signal });
+  let rangeIndex = 0;
+  const messages = selected.map(row => {
+    const { offset: _offset, length: _length, textLength: _textLength, mediaProjection, ...message } = row;
+    if (mediaProjection) return { ...message, ...mediaProjection };
     let record;
-    try { record = JSON.parse(buffers[index].toString('utf8')); }
+    try { record = JSON.parse(buffers[rangeIndex++].toString('utf8')); }
     catch { throw changed(); }
     const projected = historyMessageProjection(record);
     if (!projected) throw changed();
     const { text, attachmentPaths } = visibleContent(projected.item);
-    const { offset: _offset, length: _length, textLength: _textLength, ...message } = row;
-    return { ...message, text: text.slice(0, 24000), truncated: text.length > 24000,
-      ...(text.length <= 24000 && attachmentPaths?.length ? { attachmentPaths } : {}) };
+    return { ...message, ...displayedText(text, attachmentPaths) };
   });
   signal.throwIfAborted();
   retain(snapshot);
@@ -214,10 +229,10 @@ async function page({ codexHome, threadId, before: token, limit }, signal) {
 
 async function recent({ codexHome, threadId }, signal) {
   const source = await sourceFor(codexHome, threadId, signal);
-  const tail = [], maximum = 4 * 1024 * 1024 + 1;
+  const tail = [], maximum = RECENT_BYTES + 1, media = new RecentMediaBoundary();
   let kept = 0, size = 0;
   for await (const chunk of iterateHistoryChunks(source, { limits: sourceLimits, signal })) {
-    tail.push(chunk); kept += chunk.length; size += chunk.length;
+    media.push(chunk); tail.push(chunk); kept += chunk.length; size += chunk.length;
     while (kept > maximum) {
       const remove = Math.min(tail[0].length, kept - maximum);
       if (remove === tail[0].length) tail.shift();
@@ -227,11 +242,11 @@ async function recent({ codexHome, threadId }, signal) {
   }
   // Retain one byte before the legacy 4 MiB boundary, then skip the clipped
   // record before decoding UTF-8. Native and fallback IDs remain identical.
-  const buffer = Buffer.concat(tail, kept), start = Math.max(0, size - 4 * 1024 * 1024);
+  const buffer = Buffer.concat(tail, kept), start = Math.max(0, size - RECENT_BYTES);
   const end = start ? buffer.indexOf(10) : -1;
   const skip = start ? (end < 0 ? buffer.length : end + 1) : 0;
   const offset = size - buffer.length + skip;
-  const { [POCKET_CONTENT]: candidate, ...parsed } = parseHistory(buffer.subarray(skip).toString('utf8'), offset);
+  const { [POCKET_CONTENT]: candidate, ...parsed } = parseHistory(buffer.subarray(skip).toString('utf8'), offset, start && buffer[0] !== 10 ? media.before(offset) : null);
   return { data: { source: 'rollout', ...parsed, hasMore: start > 0 || parsed.hasMore,
     runtime: 'unavailable', canSend: false, hint: '历史已载入，连接后可发送。' },
   evidence: { candidate, file: source.file, version: source.contentVersion } };

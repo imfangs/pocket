@@ -82,6 +82,7 @@ export function makeApp(options = {}) {
   );
   const modernControl = desktop.modernControl;
   const officialQueue = new OfficialQueue(store, desktop, codexHome, options.officialQueue);
+  desktop.officialQueue = officialQueue;
   const unsupportedCoreControl = async () => ({ ok: false, sent: false, status: 'unavailable', code: 'core_operation_unsupported' });
   const readState = new ReadStateService(store, codexHome, { ...options.readState,
     ...(modernControl ? { write: unsupportedCoreControl } : {}) });
@@ -690,7 +691,7 @@ export function makeApp(options = {}) {
         /^\/api\/tasks\/([a-f0-9-]{36})\/messages\/([a-f0-9-]{36})$/i,
       );
       if (receipt && method === "GET")
-        return json(res, 200, desktop.getReceipt(receipt[1], receipt[2]));
+        return json(res, 200, await desktop.checkReceipt(receipt[1], receipt[2]));
       const outbox = path.match(/^\/api\/tasks\/([a-f0-9-]{36})\/outbox\/([a-f0-9-]{36})(\/(?:send|edit|resume))?$/i);
       const compact = path.match(/^\/api\/tasks\/([a-f0-9-]{36})\/compact$/i);
       const stop = path.match(/^\/api\/tasks\/([a-f0-9-]{36})\/stop$/i);

@@ -32,9 +32,11 @@ const initialMessageId = id => {
 // One closed synthetic service adds this lifecycle only. Native creation and
 // dispatch are not executed: their exact persistent receipt boundary is the
 // seam under test. All unrelated APIs/static CSP remain in createHarness.
-async function creationHarness(engine, { locale = 'zh-CN', width = 390, capability = true, unknownCreate = false, uploadOutcome } = {}) {
+async function creationHarness(engine, { locale = 'zh-CN', width = 390, capability = true, unknownCreate = false, uploadOutcome, nativeDelivery = false } = {}) {
   let harness, operation = null, input = null, created = false, accepted = false, metadataReady = false, cancelled = false;
   const creationGate = wait(), operationReadGate = wait(), puts = [], calls = [], stored = new Map(), failures = [];
+  const turnId = '55555555-5555-4555-8555-555555555555';
+  let nativeQueued = false;
   let holdOperationRead = false;
   let openCreation = false, closing = false;
   const selected = new Map([[image.name, image], [document.name, document]]);
@@ -50,18 +52,20 @@ async function creationHarness(engine, { locale = 'zh-CN', width = 390, capabili
       status: uploaded === attachmentUploads.length ? 'ready' : attachmentUploads.some(file => file.status === 'failed') ? 'failed' : 'uploading',
       ...(uploaded !== attachmentUploads.length ? { code: 'attachments_uploading' } : {}) } };
   };
-  const firstReceipt = () => ({ requestId: initialMessageId(input.requestId), status: accepted ? 'accepted' : 'queued', queueRevision: 0,
-    ...progress(), ...(!accepted ? { code: 'attachments_uploading' } : {}) });
+  const firstReceipt = () => ({ requestId: initialMessageId(input.requestId), status: accepted ? 'accepted' : 'queued',
+    ...(nativeDelivery ? { nativeDelivery: 'queue-and-open', ...(accepted ? { nativeStatus: 'accepted', turnId } :
+      nativeQueued ? { nativeStatus: 'native_queued' } : {}) } : {}),
+    ...progress(), ...(!accepted && !nativeQueued ? { queueRevision: 0, code: 'attachments_uploading' } : {}) });
   const creatorReceipt = () => cancelled ? { ...operation, status: 'cancelled' } : created ? { ...operation, status: 'succeeded', creationStatus: 'created', threadId: ids.empty,
     thread: harness.metadata(ids.empty), initialMessage: firstReceipt() } : operation;
-  const queue = () => created && !accepted ? [{ id: firstReceipt().requestId, text: input.initialQuery ?? '', revision: 0,
+  const queue = () => created && !accepted && !nativeQueued ? [{ id: firstReceipt().requestId, text: input.initialQuery ?? '', revision: 0,
     status: 'queued', autoDirect: input.autoDirect, createdAt: operation.createdAt,
-    attachments: [...stored.values()].map(value => value.metadata), ...progress() }] : [];
+    ...(nativeDelivery ? { nativeDelivery: 'queue-and-open' } : {}), attachments: [...stored.values()].map(value => value.metadata), ...progress() }] : [];
   const history = saved => ({ source: saved ? 'rollout' : 'desktop', resumeState: 'resumed', runtime: 'idle', canSend: !saved,
     canQueue: true, canAttemptSend: true, hint: '', checkedAt: Date.now(), messages: accepted ? [{ id: 'creation-echo', role: 'user',
       clientMessageId: firstReceipt().requestId, text: input.initialQuery ?? '', attachments: [...stored.values()].map(value => value.metadata),
-      timestamp: Date.now(), turnId: 'synthetic-creation-turn' }] : [], outbox: queue(), hasMore: false,
-    latestTurnId: accepted ? 'synthetic-creation-turn' : null, latestTurnStatus: accepted ? 'completed' : null,
+      timestamp: Date.now(), turnId }] : [], outbox: queue(), hasMore: false,
+    latestTurnId: accepted ? turnId : null, latestTurnStatus: accepted ? 'completed' : null,
     activeTurnId: null, pendingRequests: [], asyncQuestions: [], canStop: false, canCompact: false });
   const json = (route, body, status = 200) => route.fulfill({ status, contentType: 'application/json',
     headers: { 'Cache-Control': 'no-store', 'X-Pocket-Machine': 'ged' }, body: JSON.stringify(body) });
@@ -108,6 +112,14 @@ async function creationHarness(engine, { locale = 'zh-CN', width = 390, capabili
             return await json(route, snapshot);
           }
           const action = path.split(`/api/tasks/${ids.empty}/`)[1];
+          if (nativeDelivery && action?.startsWith('codex-queue') && method === 'GET') {
+            const items = nativeQueued ? [{ requestId: firstReceipt().requestId, text: accepted ? '' : input.initialQuery ?? '',
+              attachmentIds: input.initialAttachmentUploads.map(file => file.id), status: accepted ? 'accepted' : 'native_queued',
+              ...(accepted ? {turnId} : {}), openStatus: 'requested' }] : [];
+            return await json(route, action === 'codex-queue' ? {available: true, canSendAndOpen: true, items} : items[0] ?? {error: 'Missing receipt'});
+          }
+          if (nativeDelivery && method === 'POST' && ['send','codex-queue'].includes(action))
+            throw Error('The upload worker owns native first-message submission');
           if (['history', 'transcript'].includes(action) && method === 'GET') return await json(route, history(action === 'transcript'));
           if (action?.startsWith('messages/') && method === 'GET') {
             assert.equal(action.slice(9), firstReceipt().requestId); return await json(route, firstReceipt());
@@ -162,6 +174,7 @@ async function creationHarness(engine, { locale = 'zh-CN', width = 390, capabili
     metadataReady() { metadataReady = true; },
     holdReceiptRead() { holdOperationRead = true; },
     releaseReceiptRead() { holdOperationRead = false; operationReadGate.resolve(); },
+    queueNative() { assert.ok(nativeDelivery); assert.equal(stored.size, input.initialAttachmentUploads.length); nativeQueued = true; },
     accept() { assert.equal(stored.size, input.initialAttachmentUploads.length); accepted = true; },
     safety() { assert.deepEqual(failures, []); assert.equal(calls.filter(call => call.method === 'POST' && call.path.endsWith('/messages')).length, 0); assert.equal(calls.filter(call => call.method === 'POST' && call.path === '/api/tasks').length, 1); },
   } });
@@ -185,6 +198,20 @@ function flow(engine, locale, name, options, run) {
 }
 
 for (const engine of engines) {
+  flow(engine, 'zh-CN', 'native file-only creation reports upload then Codex queue and accepted separately', { nativeDelivery: true }, async h => {
+    const page=await h.open(null),dialog=await openCreation(page,'zh-CN'),service=h.creationService;
+    await choose(dialog,[document]);await submit(dialog,'zh-CN');await until(()=>!!service.input());
+    assert.equal(service.input().initialQuery,undefined);assert.equal(service.puts.length,0);
+    service.completeCreation();await until(()=>service.puts.length===1);
+    const row=creationRow(page);await row.getByText('上传中…',{exact:true}).waitFor();
+    assert.equal(service.puts[0].id,service.input().initialAttachmentUploads[0].id);
+    assert.equal(service.puts[0].requestId,service.receipt().initialMessage.requestId);
+    service.releaseUploads();await until(()=>service.puts[0].finished);
+    service.queueNative();await row.getByText('已入 Codex 队列',{exact:true}).waitFor();
+    assert.equal(await row.getAttribute('data-creation-state'),'pending');
+    service.accept();await until(async()=>await row.getAttribute('data-creation-state')==='confirmed');
+    assert.equal(service.puts.length,1);service.safety();
+  });
   for (const locale of ['zh-CN', 'en-US']) {
     flow(engine, locale, 'mixed first attachments preview locally and upload in the background only after verified creation', {}, async h => {
       const page = await h.open(null), dialog = await openCreation(page, locale), service = h.creationService;

@@ -75,10 +75,12 @@ run('add',[q.RpcError(-32602)],{'state':'rejected'})
 run('add',[BrokenPipeError()],unknown)
 assert run('check',[page([],'a'),page([queued])],native) == ['thread/queue/list'] * 2
 run('check',[page([queued,queued])],unknown)
+run('check',[page([queued],'more'),page([queued],'still-more')],unknown)
 run('check',[page([{**queued,'id':'unsafe-id'}])],unknown)
 run('check',[page([{**queued,'input':[{'type':'text','text':text,'text_elements':[{'byteRange':1}]}]}])],unknown)
 run('check',[page([]),page([row])],accepted)
 run('check',[page([]),page([row,row])],unknown)
+run('check',[page([]),page([row],'more'),page([{**row,'item':{**row['item'],'id':'another-user-item'}}],'still-more')],unknown)
 run('check',[page([]),page([{**row,'item':{**row['item'],'clientId':'missing'}}])],unknown)
 run('check',[page([]),page([{**row,'item':{**row['item'],'content':[{'type':'text','text':'other'}]}}])],unknown)
 run('check',[page([]),page([{**row,'turnId':'wrong'}])],unknown)
@@ -155,4 +157,66 @@ with tempfile.TemporaryDirectory() as d:
 `;
   const proc = spawnSync('python3', ['-c', source], { cwd: root, encoding: 'utf8', timeout: 10000 });
   assert.equal(proc.status, 0, proc.stderr || proc.error?.message);
+});
+
+test('registered mixed inputs require the exact original file envelope and every normalized image hash in order', () => {
+  const source = String.raw`
+import base64,hashlib,importlib.util,json,sys,tempfile,uuid
+from pathlib import Path
+sys.dont_write_bytecode=True
+sys.path.insert(0,'bin')
+spec=importlib.util.spec_from_file_location('q','bin/official-queue.py');q=importlib.util.module_from_spec(spec);spec.loader.exec_module(q)
+def uid():return str(uuid.uuid4())
+class Fixture:
+    def __init__(self,replies):self.replies=list(replies);self.methods=[]
+    def __enter__(self):return self
+    def __exit__(self,*_):pass
+    def call(self,method,params):
+        self.methods.append(method)
+        if method=='thread/queue/add':assert params['input']==expected
+        reply=self.replies.pop(0)
+        if isinstance(reply,Exception):raise reply
+        return reply
+def page(data,more=None):return {'data':data,'nextCursor':more}
+with tempfile.TemporaryDirectory() as d:
+    root=Path(d).resolve();docs=[];bytes_by_id={}
+    for name,data,kind,mime in [('a.PnG',b'\x89PNG\r\n\x1a\nA','image','image/png'),('note.txt',b'synthetic','file','text/plain'),('c.png',b'\x89PNG\r\n\x1a\nB','image','image/png')]:
+        f=root/name;f.write_bytes(data);i=uid();bytes_by_id[i]=data;docs.append({'id':i,'name':name,'path':str(f),'sha256':hashlib.sha256(data).hexdigest(),'size':len(data),'kind':kind,'mime':mime})
+    rid,tid,turn,qi,item_id=[uid() for _ in range(5)]
+    before={'anchors':[],'atStart':True}
+    for text in ['', '  Exact input\nwith a final newline\n']:
+        expected=q.submission_input(text,docs)
+        normalized=[expected[0]]+[{'type':'image','url':'data:'+a['mime']+';base64,'+base64.b64encode(bytes_by_id[a['id']]).decode(),'detail':None} for a in docs if a['kind']=='image']
+        def run(op, replies):
+            fx=Fixture(replies)
+            out=q.execute({'operation':op,'codexHome':d,'threadId':tid,'requestId':rid,'text':text,'attachments':docs,
+                           **({'baseline':before} if op=='check' else {})},lambda home:fx)
+            assert not fx.replies and fx.methods.count('thread/queue/add')==(op=='add')
+            return out
+        queued={'clientUserMessageId':rid,'id':qi,'input':normalized}
+        accepted={'state':'accepted','turnId':turn,'itemId':item_id}
+        def record(parts):return {'turnId':turn,'item':{'type':'userMessage','id':item_id,'clientId':rid,'content':parts}}
+        assert run('add',[{'queuedSubmission':queued}])=={'state':'native_queued','queueId':qi}
+        assert run('add',[BrokenPipeError()])=={'state':'unknown'}
+        assert run('check',[page([queued])])=={'state':'native_queued','queueId':qi}
+        assert run('check',[page([]),page([record(normalized)])])==accepted
+        for wrong in [[{**normalized[0],'text':normalized[0]['text']+' '},*normalized[1:]],
+                      [normalized[0],normalized[2],normalized[1]],normalized[:2],
+                      [normalized[0],{**normalized[1],'url':'https://example.invalid/same.png'},normalized[2]],
+                      [normalized[0],{**normalized[1],'detail':'high'},normalized[2]],
+                      [normalized[0],{**normalized[1],'url':normalized[2]['url']},normalized[2]]]:
+            assert run('check',[page([]),page([record(wrong)])])=={'state':'unknown'}
+        assert run('check',[page([]),page([record(normalized),{**record(normalized),'item':{**record(normalized)['item'],'id':uid()}}])])=={'state':'unknown'}
+    # A crowded read exceeding the bounded frame is retried only as a smaller read;
+    # a queue write with an oversized/lost acknowledgement is never retried.
+    assert run('check',[q.FrameTooLarge(),page([], 'more'),page([queued])])=={'state':'native_queued','queueId':qi}
+    assert run('add',[q.FrameTooLarge()])=={'state':'unknown'}
+    Path(docs[0]['path']).unlink()
+    assert run('check',[page([]),page([record(normalized)])])==accepted
+    fx=Fixture([])
+    assert q.execute({'operation':'add','codexHome':d,'threadId':tid,'requestId':uid(),'text':text,'attachments':docs}, lambda home:fx)['state']=='rejected'
+    assert fx.methods==[]
+`;
+  const proc=spawnSync('python3',['-c',source],{cwd:root,encoding:'utf8',timeout:10000});
+  assert.equal(proc.status,0,proc.stderr || proc.error?.message);
 });

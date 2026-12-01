@@ -1,5 +1,6 @@
 import type { Message, QueuedMessage } from "./conversationFeed";
 import { sameAttachments, validateAttachment, type PublicAttachment } from "./attachments.ts";
+import type { NativeUploadDelivery, SubmissionReceipt } from "./submissionReceipt.ts";
 
 import type { AttachmentUploadProgress, AttachmentUploadDescriptor } from "../shared/submission-contracts";
 export type { AttachmentUploadProgress, AttachmentUploadDescriptor } from "../shared/submission-contracts";
@@ -10,7 +11,7 @@ export type SubmittedUploadActions = {
   check: (requestId: string) => Promise<void> | void;
 };
 export type SubmittedQueryStatus = "uploading" | "upload_failed" | "submitting" | "connecting" | "pending" | "queued" | "editing" | "accepted" | "unknown" | "rejected" | "not_found" | "cancelled" | "not_queued";
-export type SubmittedQuery = Readonly<{
+export type SubmittedQuery = Readonly<NativeUploadDelivery & {
   threadId: string;
   requestId: string;
   text: string;
@@ -25,8 +26,8 @@ export type SubmittedQuery = Readonly<{
   uploadProgress?: AttachmentUploadProgress;
   attachmentUploads?: readonly AttachmentUploadDescriptor[];
 }>;
-export type SubmittedQuerySeed = Pick<SubmittedQuery, "threadId" | "requestId" | "text" | "status" | "attachments" | "uploadProgress" | "attachmentUploads"> & { createdAt?: number; code?: string };
-export type SubmittedQueryReceipt = { requestId: string; status: SubmittedQueryStatus; code?: string; uploadProgress?: AttachmentUploadProgress };
+export type SubmittedQuerySeed = Pick<SubmittedQuery, "threadId" | "requestId" | "text" | "status" | "attachments" | "uploadProgress" | "attachmentUploads" | "nativeDelivery"> & { createdAt?: number; code?: string };
+export type SubmittedQueryReceipt = Omit<SubmissionReceipt, "status"> & {status: SubmittedQueryStatus};
 export type SubmittedUploadUpdate = { progress?: AttachmentUploadProgress; descriptors?: readonly AttachmentUploadDescriptor[]; attachments?: readonly PublicAttachment[] };
 
 type UploadMetadata = Pick<SubmittedQuery, "uploadProgress" | "attachmentUploads" | "attachments">;
@@ -163,6 +164,7 @@ export function createSubmittedQueryStore() {
     const index = entries.findIndex(entry => entry.requestId === result.requestId);
     if (index < 0) return entries;
     const entry = entries[index];
+    if (entry.nativeStatus && (!result.nativeStatus || (["accepted", "rejected"].includes(entry.nativeStatus) && result.nativeStatus !== entry.nativeStatus))) return entries;
     if (result.status === "not_found" && activePosts.has(submissionKey(threadId, result.requestId))) result = { requestId: result.requestId, status: "unknown" };
     // A dismissed definite outcome may receive a late acceptance, but stale
     // queued/unknown snapshots cannot resurrect discarded text or controls.
@@ -175,8 +177,10 @@ export function createSubmittedQueryStore() {
     const uploadProgress = progressWithLocalFailure(preserveRecovery || entry.uploadProgress?.status === "ready" && result.uploadProgress?.status !== "ready" ? entry.uploadProgress
       : result.uploadProgress ? copyProgress(result.uploadProgress) : entry.uploadProgress, entry.attachmentUploads);
     const status = submittedQueryDisplayStatus({ status: result.status, uploadProgress });
-    if (entry.status === status && entry.code === result.code && JSON.stringify(entry.uploadProgress) === JSON.stringify(uploadProgress)) return entries;
-    return entries.map((value, i) => i === index ? Object.freeze({ ...entry, status, code: result.code, uploadProgress }) : value);
+    const nativeDelivery = result.nativeDelivery ?? entry.nativeDelivery, nativeStatus = result.nativeStatus ?? entry.nativeStatus;
+    if (entry.status === status && entry.code === result.code && entry.nativeDelivery === nativeDelivery && entry.nativeStatus === nativeStatus &&
+      JSON.stringify(entry.uploadProgress) === JSON.stringify(uploadProgress)) return entries;
+    return entries.map((value, i) => i === index ? Object.freeze({ ...entry, status, code: result.code, uploadProgress, nativeDelivery, nativeStatus }) : value);
   });
   return {
     getThread,
@@ -239,9 +243,11 @@ export function createSubmittedQueryStore() {
           const index = next.findIndex(entry => entry.requestId === item.id), entry = next[index];
           if (!entry) {
             next = [...next, Object.freeze({ threadId, requestId: item.id, text: item.text, status: submittedQueryDisplayStatus(item), createdAt: item.createdAt, queueRevision: item.revision, attachments: item.attachments,
-              uploadProgress: item.uploadProgress ? copyProgress(item.uploadProgress) : undefined, attachmentUploads: item.attachmentUploads ? copyDescriptors(item.attachmentUploads) : undefined })];
+              uploadProgress: item.uploadProgress ? copyProgress(item.uploadProgress) : undefined, attachmentUploads: item.attachmentUploads ? copyDescriptors(item.attachmentUploads) : undefined,
+              nativeDelivery:item.nativeDelivery, nativeStatus:item.nativeStatus })];
             continue;
           }
+          if (entry.nativeStatus) continue;
           if (entry.echoed || entry.dismissed || entry.bodyReleased || entry.status === "cancelled" || (entry.queueRevision ?? -1) > item.revision) continue;
           if (entry.status === "accepted") {
             // A saved edit can be acknowledged after auto-dispatch already
@@ -312,7 +318,8 @@ export function submittedOutbox(entries: readonly SubmittedQuery[], messages: re
     if (entry?.echoed || entry?.dismissed || entry?.status === "cancelled" || completeSubmittedEcho(entry ?? { requestId: item.id, text: item.text, status: item.status, attachments: item.attachments,
       uploadProgress: item.uploadProgress, attachmentUploads: item.attachmentUploads }, messages)) return [];
     if (!entry) return [item];
-    const display = { ...item, uploadProgress: entry.uploadProgress ?? item.uploadProgress, attachmentUploads: entry.attachmentUploads ?? item.attachmentUploads,
+    const display = { ...item, nativeDelivery: entry.nativeDelivery ?? item.nativeDelivery, nativeStatus: entry.nativeStatus ?? item.nativeStatus,
+      uploadProgress: entry.uploadProgress ?? item.uploadProgress, attachmentUploads: entry.attachmentUploads ?? item.attachmentUploads,
       attachments: entry.attachments ? [...entry.attachments] : item.attachments };
     if (entry.status === "accepted") return [{ ...display, text: entry.text, status: "accepted" as const }];
     if (["uploading", "upload_failed"].includes(entry.status)) return [{ ...display, text: entry.text, status: "queued" as const, revision: entry.queueRevision ?? item.revision }];
@@ -324,6 +331,9 @@ export function submittedOutbox(entries: readonly SubmittedQuery[], messages: re
 
 export function submittedQueryLabel(entry: SubmittedQuery, connecting = false) {
   if (entry.status === "accepted") return "已发送";
+  if (entry.status === "rejected" && entry.code === "attachment_native_size_limit")
+    return "图片合计超过此 Mac 的发送上限，可取消后分开发送。";
+  if (entry.status === "queued" && entry.nativeStatus === "native_queued") return "已加入 Codex 队列，等待桌面接收";
   if (entry.status === "cancelled" && entry.uploadProgress?.code === "attachment_recovery_pending") return "附件暂未取回";
   if (pendingSubmittedUpload(entry) && submittedUploadNeedsCheck(entry)) return "上传结果待核对";
   if (submittedQueryDisplayStatus(entry) === "upload_failed") return "附件上传未完成";

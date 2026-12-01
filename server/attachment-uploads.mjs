@@ -13,6 +13,14 @@ const active = "('uploading','failed','ready')";
 export class AttachmentUploadReservations {
   constructor(store, attachments, transaction, onChange) {
     Object.assign(this, { store, attachments, transaction, onChange });
+    if (!store.db.prepare('PRAGMA table_info(attachment_upload_messages)').all().some(column => column.name === 'native_delivery'))
+      store.db.exec('ALTER TABLE attachment_upload_messages ADD COLUMN native_delivery TEXT');
+    // A previous Pocket version can open this database after a rollback. It
+    // must not send a native reservation through its legacy worker.
+    store.db.exec(`CREATE TRIGGER IF NOT EXISTS attachment_upload_guard_native
+      BEFORE UPDATE OF status ON dispatches WHEN NEW.status='pending'
+      AND EXISTS (SELECT 1 FROM attachment_upload_messages WHERE request_id=NEW.id AND thread_id=NEW.thread_id AND native_delivery='queue-and-open')
+      BEGIN SELECT RAISE(ABORT,'native_attachment_reservation'); END;`);
     this.finalizing = new Map();
     attachments.reservations = this;
   }
@@ -20,7 +28,9 @@ export class AttachmentUploadReservations {
     return validateAttachmentUploadManifest(descriptors, this.attachments.maxBytes);
   }
   intent(text, descriptors, input) {
-    return hash(JSON.stringify(['pocket-upload-intent-v1', text, descriptors, input.autoDirect === true, input.enqueue === true]));
+    const intent = ['pocket-upload-intent-v1', text, descriptors, input.autoDirect === true, input.enqueue === true];
+    if (input.nativeDelivery) intent.push(input.nativeDelivery);
+    return hash(JSON.stringify(intent));
   }
   row(requestId) {
     return this.store.db.prepare('SELECT * FROM attachment_upload_messages WHERE request_id=?').get(requestId);
@@ -62,8 +72,8 @@ export class AttachmentUploadReservations {
       if (!stored && !claimed && !this.attachments.newUploads.has(descriptor.id)) additional++;
     }
     if (this.rowSlots() + additional > 2000) throw new AppError('附件空间已满，请先删除未发送的附件', 413);
-    this.store.db.prepare("INSERT INTO attachment_upload_messages(request_id,thread_id,intent_hash,descriptors,status,code) VALUES(?,?,?,?,'uploading','attachments_uploading')")
-      .run(requestId, threadId, intent, JSON.stringify(descriptors));
+    this.store.db.prepare("INSERT INTO attachment_upload_messages(request_id,thread_id,intent_hash,descriptors,status,code,native_delivery) VALUES(?,?,?,?,'uploading','attachments_uploading',?)")
+      .run(requestId, threadId, intent, JSON.stringify(descriptors), input.nativeDelivery ?? null);
     for (const descriptor of descriptors) {
       this.store.db.prepare('INSERT INTO attachment_upload_claims VALUES(?,?,?)').run(descriptor.id, requestId, threadId);
       if (this.store.db.prepare('SELECT 1 FROM attachments WHERE id=? AND thread_id=?').get(descriptor.id, threadId))
@@ -126,7 +136,7 @@ export class AttachmentUploadReservations {
       return { ...descriptor, status: complete ? 'uploaded' : this.attachments.uploads.has(descriptor.id) ? 'uploading' : row.status === 'failed' ? 'failed' : 'missing',
         ...(complete ? { attachment: this.attachments.public(data) } : {}) };
     });
-    return { attachmentUploads, uploadProgress: { total: descriptors.length, uploaded,
+    return { ...(row.native_delivery ? { nativeDelivery:row.native_delivery } : {}), attachmentUploads, uploadProgress: { total: descriptors.length, uploaded,
       status: row.status === 'ready' ? 'ready' : ['failed', 'cancelled'].includes(row.status) ? 'failed' : 'uploading',
       ...(row.code ? { code: row.code } : {}) } };
   }

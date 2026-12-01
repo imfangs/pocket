@@ -11,22 +11,68 @@ const id = 'aaaaaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaaa', requestId = 'bbbbbbbb-bbbb-7b
 const ready = item => ({ id: item.id, name: item.name, size: item.size, mime: item.mime, kind: 'file',
   url: attachmentPath(id, item.id), sha256: hash, sourceSha256: hash, sourceSize: item.size });
 async function until(check) { for (let n = 0; n < 80; n++) { if (check()) return; await setImmediate(); } assert.ok(check()); }
-function fixture(t, overrides = {}) {
+function fixture(t, overrides = {}, fileRequests = {}, intervalMs = 100000) {
   const drafts = new Map(), store = createSubmittedQueryStore(), started = [], releases = new Map();
   let accepted = false, reservations = 0, sends = 0;
   const uploads = createAttachmentDraftController(drafts, {
     upload: async (_thread, item, owner) => { started.push({ item, owner }); await new Promise(done => releases.set(item.id, done)); return ready(item); },
-    metadata: async (_thread, fileId) => ready(started.find(value => value.item.id === fileId).item), list: async () => ({ attachments: [] }), remove: async () => ({}),
+    metadata: async (_thread, fileId) => ready(started.find(value => value.item.id === fileId).item), list: async () => ({ attachments: [] }), remove: async () => ({}), ...fileRequests,
   }, async () => hash, createAttachmentUploadScheduler());
   const manager = createAttachmentSubmissionManager(drafts, store, uploads, {
     reserve: async () => { reservations++; return { requestId, status: 'queued', queueRevision: 0, uploadProgress: { total: 16, uploaded: 0, status: 'uploading' } }; },
     receipt: async () => { if (accepted) sends++; return { requestId, status: accepted ? 'accepted' : 'queued', queueRevision: 0,
       uploadProgress: { total: 16, uploaded: accepted ? 16 : 0, status: accepted ? 'ready' : 'uploading' } }; },
     cancel: async () => ({}), ...overrides,
-  }, { machine: () => 'ged', intervalMs: 100000 });
+  }, { machine: () => 'ged', intervalMs });
   t.after(() => { manager.dispose(); for (const finish of releases.values()) finish(); });
   return { drafts, store, uploads, manager, started, releases, setAccepted() { accepted = true; }, get reservations() { return reservations; }, get sends() { return sends; } };
 }
+
+for (const nativeStatus of ['native_queued','unknown','accepted','rejected']) {
+  test(`a verified ${nativeStatus} reservation retires its File owner and only the original receipt can restore a rejection`, async t => {
+    let submitted, reads=0, cancelled=0, outcome=nativeStatus, corrupt=false;
+    const descriptor=f=>({id:f.id,name:f.name,size:f.size,mime:f.mime}), nativeDelivery='queue-and-open';
+    const receipt=()=>({requestId, nativeDelivery, nativeStatus:outcome, status:outcome==='native_queued'?'queued':outcome,
+      ...(outcome==='accepted'?{turnId:'11000000-0000-4000-8000-000000000019'}:{}), uploadProgress:{total:2,uploaded:2,status:'ready'},
+      attachmentUploads:submitted.files.map(f=>({...descriptor(f),status:'uploaded',attachment:ready(f)}))});
+    const f=fixture(t,{
+      reserve:async intent=>{submitted=intent;return {requestId,nativeDelivery,status:'queued',queueRevision:0,
+        uploadProgress:{total:2,uploaded:0,status:'uploading'},attachmentUploads:intent.files.map(file=>({...descriptor(file),status:'missing'}))};},
+      receipt:async()=>{reads++;const value=receipt();if(corrupt)value.attachmentUploads.reverse();return value;},cancel:async()=>{cancelled++;},
+    },{list:async()=>({attachments:submitted.files.map(ready).reverse()})},10);
+    f.uploads.add(id,[new File(['first'],'z.txt',{type:'text/plain'}),new File(['second'],'a.txt',{type:'text/plain'})]);await until(()=>f.started.length===2);
+    await f.manager.submit({threadId:id,requestId,nativeDelivery,files:f.uploads.get(id),text:'Saved caption',autoDirect:true,enqueue:true});
+    corrupt=true;await assert.rejects(f.manager.actions(id).check(requestId),/不匹配/);
+    assert.ok(f.manager.hasSubmission(id,requestId));assert.equal(f.uploads.getSubmission(id,requestId).length,2);
+    assert.notEqual(f.store.getThread(id)[0].nativeStatus,nativeStatus);
+    corrupt=false;await f.manager.actions(id).check(requestId);
+    assert.equal(f.manager.hasSubmission(id,requestId),false);assert.equal(f.uploads.getSubmission(id,requestId).length,0);
+    const sealed=reads;await delay(40);assert.equal(reads,sealed);
+    assert.equal(f.store.getThread(id)[0].nativeStatus,nativeStatus);
+    if(nativeStatus==='accepted') return;
+    outcome='rejected';await f.manager.actions(id).check(requestId);
+    assert.equal(f.store.getThread(id)[0].nativeStatus,'rejected');
+    corrupt=true;await assert.rejects(f.manager.restore(id,requestId,'Saved caption'),/不匹配/);assert.ok(!f.drafts.get(id)?.text);
+    corrupt=false;const draft=await f.manager.restore(id,requestId,'Saved caption');
+    assert.equal(draft.text,'Saved caption');assert.deepEqual(draft.attachments.map(item=>item.id),submitted.files.map(item=>item.id));
+    assert.ok(draft.attachments.every(item=>item.status==='uploaded' && !item.file));
+    assert.equal(cancelled,0);assert.equal(f.started.length,2);
+  });
+}
+
+test('adoptReserved rejects a native route or manifest mismatch before claiming staged Files', t=>{
+  const f=fixture(t), file=new File(['test'],'a.txt',{type:'text/plain'});
+  const input={threadId:id,requestId,text:'First',autoDirect:true,enqueue:true,nativeDelivery:'queue-and-open',
+    files:[{id:'11000000-0000-4000-8000-000000000019',name:file.name,size:file.size,mime:file.type,kind:'file',file,status:'queued'}]};
+  const manifest=input.files.map(({id,name,size,mime})=>({id,name,size,mime,status:'missing'}));
+  const proof={threadId:id,machine:'ged',receipt:{requestId,status:'queued',queueRevision:0,uploadProgress:{total:1,uploaded:0,status:'uploading'},attachmentUploads:manifest}};
+  assert.throws(()=>f.manager.adoptReserved(input,proof),/不匹配/);
+  assert.equal(f.manager.hasSubmission(id,requestId),false);assert.equal(f.uploads.getSubmission(id,requestId).length,0);
+  const nativeProof={...proof,receipt:{...proof.receipt,nativeDelivery:input.nativeDelivery}};
+  assert.throws(()=>f.manager.adoptReserved(input,{...nativeProof,receipt:{...nativeProof.receipt,attachmentUploads:[{...manifest[0],name:'changed'}]}}),/不匹配/);
+  f.manager.adoptReserved(input,nativeProof);
+  assert.throws(()=>f.manager.adoptReserved({...input,nativeDelivery:undefined},proof),/不匹配/);
+});
 
 test('sending an in-progress batch keeps one immutable request while uploads finish independently of its next draft', async t => {
   const f = fixture(t);

@@ -76,3 +76,30 @@ test('a newer cancellation invalidates scheduled adoption even before the input 
   const waiting = handoff.observe(operation); await handoff.observe({ ...operation, status: 'cancelled' }); await waiting;
   assert.equal(calls, 0); assert.equal(arrival.hasAttachmentFiles(), true);
 });
+
+test('native first upload adopts its original route and selected files without reposting', async () => {
+  const adopted=[];
+  const { arrival, handoff }=setup((intent,proof)=>adopted.push({intent,proof}));
+  const message={...operation.initialMessage,nativeDelivery:'queue-and-open'};
+  await handoff.observe({...operation,initialMessage:message});
+  assert.equal(adopted.length,1);assert.equal(adopted[0].intent.nativeDelivery,'queue-and-open');
+  assert.equal(adopted[0].intent.text,'');assert.equal(adopted[0].intent.files[0].file,file.file);
+  assert.equal(adopted[0].proof.receipt.requestId,messageId);assert.equal(arrival.hasAttachmentFiles(),false);
+});
+
+test('a cancelled first upload invalidates an in-flight handoff even when the conversation was successfully created', async () => {
+  let calls=0;const {handoff}=setup(()=>{calls++;});
+  const waiting=handoff.observe(operation);
+  await handoff.observe({...operation,initialMessage:{...operation.initialMessage,status:'cancelled'}});
+  await waiting;await handoff.observe(operation);
+  assert.equal(calls,0);
+});
+
+test('a conflicting route readback holds a scheduled transfer until the original route is verified again',async()=>{
+  let calls=0;const {arrival,handoff}=setup(()=>{calls++;});
+  const native={...operation,initialMessage:{...operation.initialMessage,nativeDelivery:'queue-and-open'}};
+  const scheduled=handoff.observe(native);
+  await handoff.observe({...native,initialMessage:{...native.initialMessage,status:'unknown',code:'initial_message_conflict'}});
+  await scheduled;assert.equal(calls,0);assert.equal(arrival.hasAttachmentFiles(),true);
+  await handoff.observe(native);assert.equal(calls,1);assert.equal(arrival.hasAttachmentFiles(),false);
+});

@@ -8,10 +8,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { NavigatorStore } from '../server/store.mjs';
 import { DesktopService } from '../server/desktop.mjs';
+import { OfficialQueue } from '../server/official-queue.mjs';
 import { messageFingerprint } from '../server/attachments.mjs';
 import http from 'node:http';
 import { makeApp } from '../server/index.mjs';
-import { execFileSync } from 'node:child_process';
 
 const thread = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const other = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
@@ -235,11 +235,7 @@ test('an unknown original dispatch is retained across worker ticks and restart w
 
 test('a converted HEIC seals the declared original hash and size while dispatch retains the canonical JPEG hash', { skip: process.platform !== 'darwin' }, async t => {
   const f = fixture(t);
-  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6SAAAAABJRU5ErkJggg==', 'base64');
-  const sourcePath = join(f.directory, 'source.png'), heicPath = join(f.directory, 'source.heic');
-  writeFileSync(sourcePath, png);
-  execFileSync('/usr/bin/sips', ['-s', 'format', 'heic', sourcePath, '--out', heicPath], { stdio: 'ignore' });
-  const original = readFileSync(heicPath);
+  const original = readFileSync(new URL('./fixtures/attachment-square.heic', import.meta.url));
   const image = { id: uid(1), name: 'photo.heic', size: original.length, mime: 'image/heic', sourceSha256: sha(original) };
   await f.submit(1, [image], { text: '' });
   const uploaded = await f.service.attachments.uploadReserved(thread, rid(1), image.id, image.name, image.mime, Readable.from([original]));
@@ -367,4 +363,76 @@ test('authenticated HTTP manifest, receipt and sixteen-slot upload paths dispatc
   assert.equal((await fetch(base + `/api/tasks/${thread}/attachments`, { headers: auth }).then(response => response.json())).attachments.length, 0);
   assert.equal((await fetch(base + path(100) + `?name=other.txt&requestId=${rid(1)}`, { method: 'PUT', headers: { ...headers, 'Content-Type': 'text/plain' }, body: bytes })).status, 409);
   assert.equal(calls.filter(call => call.operation === 'send').length, 1);
+});
+
+function enableNativeReservation(f, responses) {
+  const service = f.service;
+  service.openThread = async id => { responses.opens.push(id); };
+  service.officialQueue = new OfficialQueue(f.store, service, f.directory, { enabled:true, run:async payload => {
+    responses.calls.push(payload);
+    if (payload.operation === 'probe') return {state:'available'};
+    if (payload.operation === 'baseline') {
+      if (responses.beforeClaim) await responses.beforeClaim();
+      return {state:'available',baseline:{anchors:[],atStart:true}};
+    }
+    if (payload.operation === 'add') return responses.add ?? {state:'native_queued',queueId:uid(991)};
+    assert.equal(payload.operation,'check');
+    return responses.check;
+  }});
+}
+
+test('unfinished native upload keeps its intent through restart and hands off the original receipt exactly once', async t => {
+  const f = fixture(t), responses = {calls:[],opens:[],check:{state:'unknown'}};
+  const choice = {nativeDelivery:'queue-and-open'};
+  enableNativeReservation(f,responses);
+  const initial = await f.submit(1, [descriptor(1)], choice);
+  assert.equal(initial.status,'queued'); assert.equal(initial.nativeDelivery,choice.nativeDelivery);
+  assert.equal(initial.uploadProgress.uploaded,0);
+  assert.throws(() => f.store.db.prepare("UPDATE dispatches SET status='pending' WHERE id=?").run(rid(1)), /native_attachment_reservation/);
+  await assert.rejects(f.submit(1,[descriptor(1)]),/请求编号已用于另一条消息/);
+  await f.restart(); enableNativeReservation(f,responses);
+  await f.upload(1); await f.service.uploadReservations.finalize(thread,rid(1));
+  await Promise.all([f.service.processQueueForThread(thread),f.service.processQueueForThread(thread)]);
+  const native = f.service.getReceipt(thread,rid(1));
+  assert.equal(native.status,'queued'); assert.equal(native.nativeStatus,'native_queued'); assert.equal(native.uploadProgress.status,'ready');
+  assert.equal(native.queueRevision,undefined); assert.deepEqual(f.service.outbox(thread),[]);
+  assert.deepEqual(responses.opens,[thread]);
+  const adds = responses.calls.filter(call => call.operation==='add');
+  assert.equal(adds.length,1); assert.equal(adds[0].requestId,rid(1)); assert.equal(adds[0].attachments[0].id,uid(1));
+  assert.equal(f.state.calls.filter(call => call.operation==='send').length,0);
+  assert.equal((await f.submit(1,[descriptor(1)],choice)).nativeStatus,'native_queued');
+  assert.equal((await f.service.checkReceipt(thread,rid(1))).status,'unknown');
+  responses.check={state:'accepted',turnId:turn,itemId:'native-user-item'};
+  await f.restart(); enableNativeReservation(f,responses);
+  const delivered=await f.service.checkReceipt(thread,rid(1));
+  assert.equal(delivered.status,'accepted'); assert.equal(delivered.turnId,turn);
+  assert.equal((await f.service.checkReceipt(thread,rid(1))).nativeStatus,'accepted');
+  assert.equal(responses.calls.filter(call => call.operation==='add').length,1);
+  assert.deepEqual(responses.opens,[thread]);
+});
+
+test('cancelling a finalized native upload while its baseline read is in flight sends nothing', async t => {
+  const f=fixture(t), responses={calls:[],opens:[]};enableNativeReservation(f,responses);
+  await f.submit(1,[descriptor(1)],{nativeDelivery:'queue-and-open'});
+  await f.upload(1);await f.service.uploadReservations.finalize(thread,rid(1));
+  let resume;
+  responses.beforeClaim=()=>new Promise(resolve=>{resume=resolve;});
+  const running=f.service.processQueueForThread(thread);
+  await eventually(()=>resume);
+  f.service.cancelQueued(thread,rid(1),{expectedRevision:0}); resume(); await running;
+  assert.equal(f.service.getReceipt(thread,rid(1)).status,'cancelled');
+  assert.equal(responses.calls.filter(call=>call.operation==='add').length,0);assert.deepEqual(responses.opens,[]);
+});
+
+test('Codex refusing a completed reserved upload returns the file to drafts while keeping the old request terminal', async t => {
+  const f=fixture(t), responses={calls:[],opens:[],add:{state:'rejected'}};
+  enableNativeReservation(f,responses);
+  const choice={nativeDelivery:'queue-and-open'};
+  await f.submit(1,[descriptor(1)],choice);await f.upload(1);
+  await f.service.uploadReservations.finalize(thread,rid(1));await f.service.processQueueForThread(thread);
+  const receipt=await f.service.checkReceipt(thread,rid(1));assert.equal(receipt.status,'rejected');
+  assert.deepEqual(f.service.attachments.list(thread).attachments.map(file=>file.id),[uid(1)]);
+  assert.equal((await f.submit(1,[descriptor(1)],choice)).status,'rejected');
+  assert.equal(responses.calls.filter(call=>call.operation==='add').length,1);assert.deepEqual(responses.opens,[]);
+  f.service.attachments.remove(thread,uid(1)); assert.equal(f.service.attachments.list(thread).attachments.length,0);
 });

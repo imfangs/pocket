@@ -18,7 +18,7 @@ export type TaskOperation = {
   creationStatus?: "created";
   initialMessage?: { requestId: string; status: "not_queued" | "queued" | "pending" | "accepted" | "unknown" | "rejected" | "editing" | "cancelled"; code?: string;
     route?: "codex-queue"; turnId?: string }
-    & Pick<SubmissionReceipt, "attachmentUploads" | "uploadProgress" | "queueRevision">;
+    & Pick<SubmissionReceipt, "attachmentUploads" | "uploadProgress" | "queueRevision" | "nativeDelivery" | "nativeStatus">;
 };
 export type CreateLocation = { id: string; label: string; cwd: string; projectId?: string | null; projectName?: string | null };
 type OperationFailure = { status?: number; code?: string; message?: string; name?: string };
@@ -58,18 +58,28 @@ export function creationRecoveryIds(operations: Iterable<TaskOperation>, watched
 }
 export const activeOperation = (operation?: TaskOperation) => !!operation && ["pending", "waiting", "unknown"].includes(operation.status);
 export const pollOperation = (operation: TaskOperation) => ["pending", "waiting"].includes(operation.status);
+export function finalFirstMessage(message: NonNullable<TaskOperation["initialMessage"]>) {
+  return ["accepted", "cancelled"].includes(message.status) || message.status === "rejected" &&
+    (message.route === "codex-queue" || message.nativeStatus === "rejected");
+}
 export function mergeOperation(current: TaskOperation | undefined, incoming: TaskOperation): TaskOperation {
   if (!current) return incoming;
   if (current.requestId !== incoming.requestId || current.operation !== incoming.operation) return current;
   if (current.threadId && incoming.threadId && current.threadId !== incoming.threadId) return current;
   if (current.updatedAt !== undefined && incoming.updatedAt !== undefined && incoming.updatedAt < current.updatedAt) return current;
   if (current.initialMessage && incoming.initialMessage) {
-    if (current.initialMessage.requestId !== incoming.initialMessage.requestId) return current;
+    const previous = current.initialMessage, next = incoming.initialMessage;
+    if (previous.requestId !== next.requestId) return current;
     // Lifecycle timestamps do not advance with the independent dispatch ledger.
     // A late list therefore cannot undo an exact first-message terminal receipt.
-    if (["accepted", "cancelled"].includes(current.initialMessage.status) ||
-        (current.initialMessage.route === "codex-queue" && current.initialMessage.status === "rejected"))
-      incoming = { ...incoming, initialMessage: current.initialMessage };
+    // After the one-way handoff a late upload-slot projection cannot put the
+    // message back into Pocket's editable queue.
+    const changedUploadRoute = (previous.nativeDelivery || previous.uploadProgress) && previous.nativeDelivery !== next.nativeDelivery;
+    if (finalFirstMessage(previous)) incoming = { ...incoming, initialMessage: previous };
+    else if (changedUploadRoute) incoming = { ...incoming, initialMessage: { ...previous, status: "unknown",
+      code: "initial_message_conflict", nativeStatus: undefined, turnId: undefined } };
+    else if (previous.nativeStatus && !next.nativeStatus && ["queued", "editing"].includes(next.status))
+      incoming = { ...incoming, initialMessage: previous };
   }
   if (["succeeded", "cancelled", "changed", "rejected"].includes(current.status)) {
     if (current.status === "succeeded" && incoming.status === "succeeded" && incoming.initialMessage &&
@@ -83,17 +93,16 @@ export function operationText(operation: TaskOperation) {
   const action = operation.operation === "create" ? "新建" : operation.operation === "restore" ? "取消归档" : "归档";
   if (operation.operation === "create" && operation.creationStatus === "created" && operation.initialMessage && operation.status !== "cancelled") {
     const status = operation.initialMessage.status;
-    if (operation.initialMessage.route === "codex-queue") {
-      if (status === "queued") return "已加入 Codex 队列，等待桌面接收";
-      if (status === "accepted") return "原会话已接收";
-    }
+    const { route, nativeStatus } = operation.initialMessage;
+    if (status === "queued" && (route === "codex-queue" || nativeStatus === "native_queued")) return "已加入 Codex 队列，等待桌面接收";
+    if (status === "accepted" && (route === "codex-queue" || nativeStatus === "accepted")) return "原会话已接收";
     if (status === "accepted") return "会话已创建，首条消息已发送。";
+    if (status === "cancelled") return "会话已创建，首条消息已取消。";
+    if (status === "editing") return "会话已创建，首条消息正在编辑。";
     if (operation.initialMessage.uploadProgress?.status === "failed") return "会话已创建，附件上传未完成。";
     if (operation.initialMessage.uploadProgress && operation.initialMessage.uploadProgress.status !== "ready") return "会话已创建，附件正在上传。";
     if (status === "queued") return "会话已创建，首条消息待发送。";
     if (status === "pending") return "会话已创建，首条消息正在提交。";
-    if (status === "editing") return "会话已创建，首条消息正在编辑。";
-    if (status === "cancelled") return "会话已创建，首条消息已取消。";
     if (status === "rejected") return "会话已创建，首条消息发送未完成，请打开处理。";
     if (status === "unknown") return "会话已创建，首条消息结果待确认，请打开核对。";
     return "会话已创建，首条消息尚未入队，请核对。";

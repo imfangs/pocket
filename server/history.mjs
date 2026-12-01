@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 import { AppError } from "./store.mjs";
 import { POCKET_CONTENT, EMPTY_CONTENT_VERSION, assistantContentVersion, contentFileVersion, contentEvidence } from './pocket-content.mjs';
 import { historyMessageProjection } from './history-message.mjs';
+import { HistoryRecordBuffer, MAX_MEDIA_RECORD, MEDIA_PROJECTION_THRESHOLD, RECENT_BYTES, originalBoundaryResponse } from './history-inline-media.mjs';
 import { turnFailureFromError } from '../shared/turn-failure.mjs';
 import { userAttachmentEnvelope } from '../shared/user-attachment-envelope.mjs';
 
@@ -86,7 +87,7 @@ export function parseHistoryLines(text, startOffset = 0) {
   return parseHistory(text, startOffset).messages;
 }
 
-export function parseHistory(text, startOffset = 0) {
+export function parseHistory(text, startOffset = 0, recovered = null) {
   const messages = [];
   const contentVersions = new Map();
   const turns = new Map();
@@ -96,7 +97,10 @@ export function parseHistory(text, startOffset = 0) {
   let currentTurnId = null, latestTurnId = null, observedAt = null;
   const number = value => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
   let offset = startOffset;
-  for (const line of text.split("\n")) {
+  const lines = text.split("\n");
+  if (recovered) lines.unshift(recovered.json);
+  for (const [index,line] of lines.entries()) {
+    const fromRecovery = index === 0 && recovered !== null;
     try {
       const record = JSON.parse(line),
         item = record.payload;
@@ -140,7 +144,7 @@ export function parseHistory(text, startOffset = 0) {
         displayItem.phase !== "analysis" && displayItem.channel !== "analysis") {
         const { text: value, hasMedia, attachmentPaths } = visibleContent(displayItem);
         if (value || hasMedia) {
-          const id = displayItem.id || `rollout:${offset}`;
+          const id = displayItem.id || `rollout:${fromRecovery ? recovered.start : offset}`;
           const message = {
             id,
             role: displayItem.role,
@@ -161,7 +165,7 @@ export function parseHistory(text, startOffset = 0) {
     } catch {
       /* An active append may end with an incomplete JSON record. */
     }
-    offset += Buffer.byteLength(line) + 1;
+    if (!fromRecovery) offset += Buffer.byteLength(line) + 1;
   }
   const visibleMessages = messages.filter(m => !summaryIds.has(m.id) || nativeMessageIds.has(m.id));
   const lastMessageAt = visibleMessages.at(-1)?.timestamp ?? null;
@@ -260,11 +264,52 @@ export function readHistorySourceVersion(codexHome, threadId) {
   } finally { closeSync(fd); }
 }
 
+// A recent read normally costs only the tail. If it cut through an oversized
+// native image record, inspect just that physical record and at most its
+// immediate predecessor. A bounded cache holds only verified image metadata.
+const mediaCache = new Map();
+function recoverBoundary(fd, file, stat, clippedAt, end) {
+  const version = contentFileVersion(stat) + ":" + stat.ctimeNs, cached = mediaCache.get(file);
+  if (cached?.version === version && cached.end === end) return cached.row;
+  const scratch = Buffer.allocUnsafe(64 * 1024);
+  function read(position, length) {
+    if (readSync(fd, scratch, 0, length, position) !== length)
+      throw new AppError('会话历史正在变化，请稍后重试',409);
+    return scratch.subarray(0,length);
+  }
+  function previous(search, lineEnd) {
+    const floor = Math.max(0, lineEnd - MAX_MEDIA_RECORD - 1);
+    let cursor = search, start = null;
+    while (cursor > floor) {
+      const length = Math.min(scratch.length, cursor - floor);
+      cursor -= length;
+      const lf = read(cursor, length).lastIndexOf(10);
+      if (lf >= 0) { start = cursor + lf + 1; break; }
+    }
+    if (start === null && floor === 0) start = 0;
+    if (start === null || lineEnd - start > MAX_MEDIA_RECORD || lineEnd - start <= MEDIA_PROJECTION_THRESHOLD) return null;
+    const line = new HistoryRecordBuffer(0);
+    for (let position = start; position < lineEnd; position += scratch.length) {
+      line.push(read(position, Math.min(scratch.length, lineEnd - position)));
+      if (line.unreadable) return null;
+    }
+    const media = line.finish()?.media;
+    return media ? { ...media, start } : null;
+  }
+  const cut = previous(clippedAt, end);
+  const prior = cut && !cut.response && cut.start ? previous(cut.start - 1, cut.start) : null;
+  const row = originalBoundaryResponse(cut, prior);
+  mediaCache.delete(file);
+  mediaCache.set(file, { version, end, row });
+  if (mediaCache.size > 12) mediaCache.delete(mediaCache.keys().next().value);
+  return row;
+}
+
 export function readPersistedHistory(codexHome, threadId) {
   const { fd, stat, file } = openHistorySource(codexHome, threadId);
   try {
     const size = Number(stat.size);
-    const start = Math.max(0, size - 4 * 1024 * 1024);
+    const start = Math.max(0, size - RECENT_BYTES);
     const readStart = Math.max(0, start - 1);
     const buffer = Buffer.alloc(size - readStart);
     if (readSync(fd, buffer, 0, buffer.length, readStart) !== buffer.length)
@@ -275,8 +320,10 @@ export function readPersistedHistory(codexHome, threadId) {
     const skip = start ? (end < 0 ? buffer.length : end + 1) : 0;
     const offset = readStart + skip;
     const text = buffer.subarray(skip).toString("utf8");
-    const parsed = parseHistory(text, offset);
-    const stable = contentFileVersion(stat) === contentFileVersion(fstatSync(fd, { bigint: true }));
+    const recovered = start && buffer[0] !== 10 ? recoverBoundary(fd, file, stat, readStart, offset) : null;
+    const after = fstatSync(fd, { bigint: true });
+    const stable = stat.ctimeNs === after.ctimeNs && contentFileVersion(stat) === contentFileVersion(after);
+    const parsed = parseHistory(text, offset, stable ? recovered : null);
     const content = stable ? contentEvidence(parsed[POCKET_CONTENT], file, contentFileVersion(stat))
       : contentEvidence({ known: false }, file, contentFileVersion(stat));
     return {

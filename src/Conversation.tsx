@@ -10,7 +10,8 @@ import QuestionPrompts from "./QuestionPrompts";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ArchiveRestore, ArrowDown, ChevronDown, RefreshCw, Send, LoaderCircle } from "lucide-react";
 import { api } from "./api";
-import { useCodexQueue } from "./codexQueue";
+import { sameQueueFiles, useCodexQueue } from "./codexQueue";
+import { forgetUploadReservation, queueFingerprint, reservationFingerprints, sameQueueDraft } from "./queueRequestIdentity";
 import { CodexQueueReceipts } from "./CodexQueueReceipts";
 import { captureDraft } from "./draftTransaction";
 import { readableRequestError } from "./requestError";
@@ -52,7 +53,7 @@ import type { AcceptedFeedback } from "./submissionFeedback";
 import SubmittedQueryCards from "./SubmittedQueryCards";
 import { createSubmittedQueryStore, submittedOutbox, visibleSubmittedQueries, withSubmittedQueryPost } from "./submittedQueries";
 import type { SubmittedQuery, SubmittedQueryStore, SubmittedQueryReceipt } from "./submittedQueries";
-import { attachmentDraftController, attachmentRefs, hasDraftAttachments, MAX_ATTACHMENTS, readyAttachments, sameAttachments } from "./attachments";
+import { attachmentDraftController, attachmentRefs, attachmentSize, hasDraftAttachments, MAX_ATTACHMENTS, readyAttachments, sameAttachments } from "./attachments";
 import { attachmentSubmissionManager } from "./attachmentSubmissionManager";
 import { AttachmentPicker, DraftAttachmentList } from "./AttachmentList";
 import { useReadingComposer } from "./useReadingComposer";
@@ -405,7 +406,17 @@ export default function Conversation({
   const targetAvailable = !thread.archived && !thread.missing && !managementBlocked;
   const eligibleQueueTarget = targetAvailable && !thread.sourceExcluded && !thread.separator;
   const codexQueue = useCodexQueue(thread.id, runScope, eligibleQueueTarget || history?.codexQueueSupported === true, online);
-  const newPlainText = eligibleQueueTarget && !draft.requestId && !attachments.length && !!draft.text.trim();
+  useEffect(() => {
+    // A draft-list read can finish on either side of the native receipt read.
+    // Mark its confirmed files claimed even when this inspector did not send them.
+    const released = new Set(submitted.filter(item => item.nativeStatus === "rejected").map(item => item.requestId));
+    const confirmed = codexQueue.items.flatMap(row => !released.has(row.requestId) &&
+      (row.status === "native_queued" || row.status === "accepted") ? row.attachmentIds ?? [] : []);
+    uploads.consumeDraftFiles(thread.id, confirmed);
+  }, [codexQueue.items, thread.id, uploads, submitted]);
+  const newMessage = eligibleQueueTarget && !draft.requestId && (!!draft.text.trim() || !!attachments.length);
+  const selectedIds = attachments.map(item => item.id);
+  const filesReady = readyAttachments(attachments);
   const canDeliverText = eligibleQueueTarget && codexQueue.available;
   const canOpenOnMac = online && eligibleQueueTarget && codexQueue.canSendAndOpen;
   useEffect(() => { onMacOpenCapability?.(canOpenOnMac); }, [onMacOpenCapability, canOpenOnMac]);
@@ -432,11 +443,15 @@ export default function Conversation({
   const freshDesktop = () => online && activityObserved && !showingDiskPreview && !connecting && !connectionFailed &&
     !compatibilityCode && !historyError && history?.source === "desktop" && history.canSend &&
     liveSample.current?.scope === runScope && performance.now() - liveSample.current.receivedAt <= runtimeObservationFreshMs;
-  const useDeliveryQueue = newPlainText && !freshDesktop();
-  const nativePrimary = useDeliveryQueue && canDeliverText;
-  const discoveringDelivery = useDeliveryQueue && !canDeliverText && codexQueue.discovery === "checking";
-  const pocketOnly = useDeliveryQueue && !canDeliverText && !discoveringDelivery;
-  const uncertainSameText = newPlainText && codexQueue.items.some(row => !!row.text && row.text === draft.text.trim() &&
+  const useDeliveryQueue = newMessage && !freshDesktop();
+  const nativePrimary = useDeliveryQueue && canDeliverText && (!attachments.length || codexQueue.canSendAttachments);
+  const waitingForUploads = nativePrimary && !filesReady && !codexQueue.canReserveNativeAttachments;
+  const imageBytesExceeded = nativePrimary && attachments.reduce((bytes, file) => bytes +
+    (file.attachment?.kind === "image" ? file.attachment.size : 0), 0) > codexQueue.maxNativeImageBytes;
+  const discoveringDelivery = useDeliveryQueue && !nativePrimary && codexQueue.discovery === "checking";
+  const pocketOnly = useDeliveryQueue && !nativePrimary && !discoveringDelivery;
+  const uncertainSameText = newMessage && codexQueue.items.some(row => (!!row.text || !!row.attachmentIds?.length) &&
+    row.text === draft.text.trim() && sameQueueFiles(row.attachmentIds, selectedIds) &&
     (codexQueue.busy.has(row.requestId) || row.status === "pending" || row.status === "unknown"));
   const working = conversationIsWorking(history, { observed: activityObserved,
     online, available: targetAvailable && !compatibilityCode && !showingDiskPreview && !earlier.active,
@@ -521,7 +536,9 @@ export default function Conversation({
   const checkSubmissionReceipt = useCallback(async (requestId: string, options: { automatic?: boolean } = {}) => {
     if (checkingSubmissions.current.has(requestId)) return;
     const entry = submissions.getThread(thread.id).find(item => item.requestId === requestId);
-    if (entry?.status === "unknown" && !submissionReadPolicy.current.claimUnknown(thread.id, requestId, !options.automatic)) return;
+    if (entry?.nativeStatus && options.automatic) {
+      if (document.visibilityState !== "visible" || !submissionReadPolicy.current.claimNative(thread.id, requestId, entry.nativeStatus)) return;
+    } else if (entry?.status === "unknown" && !submissionReadPolicy.current.claimUnknown(thread.id, requestId, !options.automatic)) return;
     const controller = new AbortController();
     checkingSubmissions.current.set(requestId, controller);
     try {
@@ -733,22 +750,55 @@ export default function Conversation({
     if (!online || sending || composer.composing || checkingNativeDraft.current || codexQueue.preparing || (!draft.requestId && ((!draft.text.trim() && !attachments.length) || attachments.length > MAX_ATTACHMENTS ||
       attachments.some(item => item.status === "removing" || item.deletePending)))) return;
     if (!draft.requestId && !targetAvailable) return;
-    if (!draft.requestId && !attachments.length && codexQueue.items.some(row => row.status === "unknown" || row.status === "pending")) {
-      const original = captureDraft(drafts, thread.id);
-      const generation = readViewGeneration.current;
+    const original = captureDraft(drafts, thread.id), generation = readViewGeneration.current;
+    const owns = () => original.current() && generation === readViewGeneration.current && runScopeRef.current === runScope;
+    const consumeNativeDraft = () => {
+      if (owns()) updateDraft({text:""}, false);
+      else if (original.current()) original.clear();
+      uploads.consumeDraftFiles(thread.id, selectedIds);
+    };
+    const reservations = !draft.requestId && selectedIds.length ? reservationFingerprints(runScope) : null;
+    if (!draft.requestId && (reservations?.size || codexQueue.items.some(row => row.status === "unknown" || row.status === "pending"))) {
       checkingNativeDraft.current = true;
       try {
-        const existing = await codexQueue.matchUnknown(draft.text.trim());
-        if (!original.current() || generation !== readViewGeneration.current || runScopeRef.current !== runScope) return;
-        if (existing) { await codexQueue.check(existing); return; }
+        if (reservations?.size) {
+          const hash = await queueFingerprint(runScope, draft.text.trim(), selectedIds);
+          const prior = [...reservations].find(([, value]) => sameQueueDraft(value, hash));
+          if (!owns()) return;
+          if (prior) {
+            const [id, expected] = prior;
+            try {
+              const receipt = await api<Receipt>(`/api/tasks/${thread.id}/messages/${id}`, "GET");
+              const receivedFiles = receipt.attachmentUploads?.map(file => file.id) ?? [];
+              const received = await queueFingerprint(runScope, draft.text.trim(), receivedFiles);
+              if (!owns()) return;
+              if (receipt.requestId !== id || receipt.nativeDelivery !== "queue-and-open" ||
+                  receipt.status === "accepted" && (receipt.nativeStatus !== "accepted" || !/^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(receipt.turnId ?? "")) ||
+                  received !== expected) throw Error();
+              if (["accepted", "cancelled", "rejected"].includes(receipt.status)) {
+                forgetUploadReservation(runScope, id);
+                if (receipt.status === "accepted") consumeNativeDraft();
+              }
+              setNotice(receipt.status === "accepted" ? "原会话已接收" : receipt.status === "rejected" ? "未能发送" :
+                receipt.status === "cancelled" ? "已取消发送" : "已找到原附件提交，等待更新。");
+            } catch { if (generation === readViewGeneration.current && runScopeRef.current === runScope) setNotice("暂未查到新的回执，可以稍后再核对。"); }
+            return;
+          }
+        }
+        const existing = await codexQueue.matchUnknown(draft.text.trim(), selectedIds);
+        if (!owns()) return;
+        if (existing) {
+          if (selectedIds.length) codexQueue.claimVerifiedDraft(existing.requestId, consumeNativeDraft);
+          await codexQueue.check(existing); return;
+        }
       } finally { checkingNativeDraft.current = false; }
     }
-    if (newPlainText && !freshDesktop() && !saveInPocket) {
-      if (!canDeliverText) return;
-      const original = captureDraft(drafts, thread.id), generation = readViewGeneration.current;
-      const owns = () => original.current() && generation === readViewGeneration.current && runScopeRef.current === runScope;
+    const native = newMessage && !freshDesktop() && !saveInPocket;
+    if (native && (!canDeliverText || (attachments.length > 0 && (!codexQueue.canSendAttachments || imageBytesExceeded ||
+      !filesReady && !codexQueue.canReserveNativeAttachments)))) return;
+    if (native && filesReady) {
       earlierWindow.leave(); nearBottom.current = true;
-      await codexQueue.add(draft.text, owns, () => { if (owns()) updateDraft({ text: "" }); });
+      await codexQueue.add(draft.text, attachmentRefs(attachments), owns, consumeNativeDraft);
       return;
     }
     earlierWindow.leave();
@@ -765,7 +815,8 @@ export default function Conversation({
       feedbackTracker.trackQueued(requestId, { uploadProgress: { total: attachments.length,
         uploaded: attachmentRefs(attachments).length, status: "uploading" } });
       usage.submit(thread.id, requestId, { action: "send", mode: enqueue ? "queue" : "direct", attachment_count: attachments.length });
-      const submitted = uploadSubmissions.submit({ threadId: thread.id, requestId, text: submittedText, files: attachments, autoDirect, enqueue });
+      const submitted = uploadSubmissions.submit({ threadId: thread.id, requestId, text: submittedText, files: attachments, autoDirect, enqueue,
+        ...(native ? {nativeDelivery:"queue-and-open" as const, nativeScope:runScope} : {}) });
       if (uploadSubmissions.hasSubmission(thread.id, requestId)) { updateDraft({ text: "" }, false); setAttachmentError(""); }
       try {
         const receipt = await submitted;
@@ -872,8 +923,8 @@ export default function Conversation({
     catch (failure) { if (generation === readViewGeneration.current) setError((failure as Error).message || "取消归档未完成，请重试。"); }
     finally { restorePending.current = false; release(); if (generation === readViewGeneration.current) setRestoring(false); }
   };
-  const deferImplicitOpen = !attachments.length && !draft.requestId &&
-    (canDeliverText || eligibleQueueTarget && codexQueue.discovery === "checking");
+  const deferImplicitOpen = !draft.requestId && ((!attachments.length || codexQueue.canSendAttachments) && canDeliverText ||
+    eligibleQueueTarget && codexQueue.discovery === "checking");
   const preconnectBlocked = !!thread.sourceExcluded || thread.separator || !!draft.requestId || sending || restoring || !!compatibilityCode || history?.canAttemptSend === false || !!history?.pendingRequests?.length ||
     !!history?.compaction?.active || !!history?.queuePaused ||
     ["pending", "accepted", "unknown"].includes(history?.compactionRequest?.status ?? "") ||
@@ -1039,7 +1090,9 @@ export default function Conversation({
           disabled={loading || !!historyError || !targetAvailable || !history?.canSend} drafts={drafts} refresh={load} presentationStore={questionStore} />}
         <SubmittedQueryCards items={visibleSubmissions} inlineTargets={earlier.active ? emptyQueryTargets : queryTargets} connecting={connecting || history?.source !== "desktop"} paused={!!history?.queuePaused}
           disabled={!online || managementBlocked} suppressNetworkErrors={!!historyError || connectionFailed || !online} check={checkSubmitted} dismiss={requestId => uploadSubmissions.dismiss(thread.id, requestId)} restore={restoreSubmitted} uploadActions={uploadActions} />
-        <CodexQueueReceipts {...codexQueue} messages={shownMessages} online={online} canOpenOnMac={canOpenOnMac} />
+        <CodexQueueReceipts {...codexQueue} items={codexQueue.items.filter(row =>
+          !submitted.some(item => item.requestId === row.requestId && item.nativeDelivery && !item.dismissed && !item.echoed))}
+          messages={shownMessages} online={online} canOpenOnMac={canOpenOnMac} />
         {activityTurn && activityAvailable && <ConversationActivity key={activityKey} turnId={activityTurn} working={working}
           feedbackAt={activityFeedbackAt} authorityAt={activityAuthorityAt} refresh={load}
           onLayoutChange={prepareActivityLayout} onAuthorityChange={receiveRunAuthority} />}
@@ -1113,9 +1166,9 @@ export default function Conversation({
           onInput={(e) => updateDraft({ text: e.currentTarget.value })}
           onKeyDown={event => {
             if (event.key !== "Enter" || event.shiftKey || event.altKey || event.nativeEvent.isComposing ||
-              event.nativeEvent.keyCode === 229 || composer.composing || !newPlainText) return;
+              event.nativeEvent.keyCode === 229 || composer.composing || !newMessage) return;
             // When delivery is unavailable, keeping a draft in Pocket requires pressing that named action.
-            if (pocketOnly || discoveringDelivery || !online) return;
+            if (!online || !uncertainSameText && (pocketOnly || discoveringDelivery || waitingForUploads || imageBytesExceeded)) return;
             event.preventDefault();
             if (!event.repeat) event.currentTarget.form?.requestSubmit();
           }}
@@ -1153,7 +1206,10 @@ export default function Conversation({
         </div>
         </div>
         {nativePrimary && <small className="composer-delivery-hint" data-composer-reading-control="">
-          {codexQueue.canSendAndOpen ? t("可能在所选 Mac 打开此会话，忙时排队。") : t("通过 Codex 队列发送，等待原会话取件。")}
+          {imageBytesExceeded ? t("图片总量超过此 Mac 的 {{limit}} 上限，请移除部分图片。", {limit: attachmentSize(codexQueue.maxNativeImageBytes)}) :
+            attachments.length ? waitingForUploads ? t("附件上传完成后即可发送到 Codex。") :
+              t("附件和消息将一起发到所选 Mac 的原会话，忙时排队。") :
+            codexQueue.canSendAndOpen ? t("可能在所选 Mac 打开此会话，忙时排队。") : t("通过 Codex 队列发送，等待原会话取件。")}
         </small>}
         <div className="composer-actions">
           <AttachmentPicker disabled={!targetAvailable || !!draft.requestId || attachments.length >= MAX_ATTACHMENTS} onFiles={addFiles} onPickingChange={composer.setPicking} preserveFocus />
@@ -1180,7 +1236,7 @@ export default function Conversation({
             onClick={restoreOnlyAction ? () => { void restore(); } : connectionOnlyAction && retryConnection ? () => { void connect(); }
               : pocketOnly && !uncertainSameText ? event => { void submit(event, true); } : undefined}
             disabled={
-              restoreOnlyAction ? !online || thread.missing || managementBlocked || restoring || sending : connectionOnlyAction ? !online || connecting || preconnectBlocked : sending || restoring || codexQueue.preparing || discoveringDelivery || composer.composing ||
+              restoreOnlyAction ? !online || thread.missing || managementBlocked || restoring || sending : connectionOnlyAction ? !online || connecting || preconnectBlocked : sending || restoring || codexQueue.preparing || !uncertainSameText && (discoveringDelivery || waitingForUploads || imageBytesExceeded) || composer.composing ||
               !online ||
               (!draft.requestId && (!hasComposerContent || attachments.length > MAX_ATTACHMENTS || attachments.some(item => item.status === "removing" || item.deletePending) ||
                 (!nativePrimary && !uncertainSameText && (enqueue ? !canQueue : !targetAvailable || !history?.canSend))))

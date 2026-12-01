@@ -1,15 +1,16 @@
 import { useEffect, useState } from "react";
 import { t } from "./i18n";
 import type { Message } from "./conversationFeed";
-import type { CodexQueueReceipt } from "./codexQueue";
+import { sameQueueFiles, type CodexQueueReceipt } from "./codexQueue";
 
 const labels = {
   pending: "正在提交到 Codex 队列", native_queued: "已加入 Codex 队列，等待桌面接收",
   unknown: "Codex 队列回执待核对", accepted: "原会话已接收", rejected: "未加入 Codex 队列",
 } as const;
 const feedbackMs = 10000;
-export function CodexQueueReceipts({ items, messages, busy, failedChecks, settledAt, online, canOpenOnMac, check }: {
+export function CodexQueueReceipts({ items, messages, attachmentNames, busy, failedChecks, settledAt, online, canOpenOnMac, check }: {
   items: readonly CodexQueueReceipt[]; messages: readonly Message[]; busy: ReadonlySet<string>;
+  attachmentNames: ReadonlyMap<string, readonly string[]>;
   failedChecks: ReadonlySet<string>; settledAt: ReadonlyMap<string, number>; online: boolean; canOpenOnMac: boolean;
   check: (item: CodexQueueReceipt) => Promise<void>;
 }) {
@@ -25,13 +26,17 @@ export function CodexQueueReceipts({ items, messages, busy, failedChecks, settle
   const visible = items.filter(item => {
     if (item.status !== "accepted") return item.status !== "rejected" || recent(item);
     return recent(item) && !messages.some(message => message.role === "user" && !message.truncated &&
-      message.clientMessageId === item.requestId && message.text.trim() === item.text && item.turnId && message.turnId === item.turnId);
+      message.clientMessageId === item.requestId && message.text.trim() === item.text && item.turnId && message.turnId === item.turnId &&
+      sameQueueFiles(item.attachmentIds, message.attachments?.map(file => file.id)));
   });
   const rejected = items.filter(item => item.status === "rejected" && !!item.text && !recent(item));
   if (!visible.length && !rejected.length) return null;
   return <section className="codex-queue-receipts" aria-label={t("Codex 队列回执")}>
     {visible.map(item => <div key={item.requestId} className="codex-queue-receipt" data-codex-request={item.requestId}>
       {item.text && <p dir="auto">{item.text}</p>}
+      {!!item.attachmentIds?.length && <small dir="auto">{attachmentNames.has(item.requestId)
+        ? t("发送到 Codex 的附件 · {{names}}", {names:attachmentNames.get(item.requestId)!.join("、")})
+        : t("发送到 Codex 的附件 · {{count}} 个", {count:item.attachmentIds.length})}</small>}
       <div><span role="status">{t(labels[item.status])}</span>
         {item.status !== "accepted" && item.status !== "rejected" && <button type="button" disabled={!online || busy.has(item.requestId)}
           onClick={() => { void check(item); }}>{t("核对状态")}</button>}

@@ -387,6 +387,11 @@ export function createAttachmentDraftController(drafts: Map<string, QueryDraft>,
       } finally { removing.delete(identity); }
     },
     claim(threadId: string, ids: readonly string[]) { if (!disposed) ids.forEach(id => claimed.add(key(threadId, id))); },
+    consumeDraftFiles(threadId: string, ids: readonly string[]) {
+      if (disposed || !ids.length) return;
+      controller.claim(threadId, ids);
+      change(threadId, items => items.some(item => ids.includes(item.id)) ? items.filter(item => !ids.includes(item.id)) : items);
+    },
     unclaim(threadId: string, ids: readonly string[]) { if (!disposed) ids.forEach(id => claimed.delete(key(threadId, id))); },
     async releaseQueued(threadId: string, ids: readonly string[]) {
       requireOwner();
@@ -410,11 +415,13 @@ export function createAttachmentDraftController(drafts: Map<string, QueryDraft>,
         return { id: attachment.id, name: attachment.name, size: attachment.size, mime: attachment.mime, kind: attachment.kind, status: "uploaded" as const, attachment };
       });
     },
-    async restoreDraft(threadId: string, submission: { status: string; text: string; attachments?: readonly PublicAttachment[] }, currentView = () => true) {
+    async restoreDraft(threadId: string, submission: { status: string; text: string; nativeStatus?: string; attachments?: readonly PublicAttachment[] }, currentView = () => true) {
       requireOwner();
       if (!["rejected", "not_found"].includes(submission.status)) throw new Error("请先核对原消息的发送结果。");
       const previous = drafts.get(threadId);
-      if (previous?.text || previous?.requestId || hasDraftAttachments(previous)) throw new Error("输入框已有新草稿，请先处理后再重新编辑这条消息。");
+      const recoveredOriginals = submission.nativeStatus === "rejected" && previous?.attachments?.every(item =>
+        item.status === "uploaded" && !!item.attachment && submission.attachments?.some(file => file.id === item.id && file.sha256 === item.attachment!.sha256));
+      if (previous?.text || previous?.requestId || hasDraftAttachments(previous) && !recoveredOriginals) throw new Error("输入框已有新草稿，请先处理后再重新编辑这条消息。");
       const owner = captureDraft(drafts, threadId);
       const restored = await controller.restoreFiles(threadId, submission.attachments ?? []);
       const value: QueryDraft = { text: submission.text, attachments: restored.length ? restored : undefined };

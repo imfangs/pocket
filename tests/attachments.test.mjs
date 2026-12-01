@@ -104,9 +104,8 @@ test("ordinary HTML and SVG are downloadable files, while image decode and HEIC 
   assert.equal(svg.kind, "file"); assert.equal(svg.mime, "application/octet-stream");
   assert.equal(svg.previewUrl, undefined);
   await assert.rejects(f.service.attachments.read(id, uid(3), true), e => e.status === 404);
-  const original = f.service.attachments.row(id, uid(1)).path, heic = join(f.directory, "converted.heic");
-  execFileSync("/usr/bin/sips", ["-s", "format", "heic", original, "--out", heic], { stdio: "pipe" });
-  const heicBytes = readFileSync(heic);
+  // A synthetic 16px HEIC input exercises the production decoder and converter.
+  const heicBytes = readFileSync(new URL('./fixtures/attachment-square.heic', import.meta.url));
   const converted = await f.upload(4, heicBytes, "手机照片.heic", "image/heic");
   assert.equal(converted.mime, "image/jpeg"); assert.equal(converted.kind, "image");
   assert.equal(converted.sourceSize, heicBytes.length);

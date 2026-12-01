@@ -22,6 +22,30 @@ test('new native first-message receipts distinguish queued, consumed and termina
   assert.equal(mergeOperation(native('rejected'),native('queued')).initialMessage.status,'rejected');
 });
 
+test('attachment first-message cues follow upload, native queue and acceptance independently',()=>{
+  const stage=(status,uploaded,nativeStatus)=>({...operation(),initialMessage:{requestId:'first-request',status,nativeDelivery:'queue-and-open',
+    ...(nativeStatus?{nativeStatus}:{}),uploadProgress:{total:1,uploaded:uploaded?1:0,status:uploaded?'ready':'uploading'}}});
+  assert.equal(creationCue(stage('queued',false)).label,'上传中…');
+  assert.equal(creationCue(stage('queued',true)).label,'待发送');
+  assert.equal(creationCue(stage('queued',true,'native_queued')).label,'已入 Codex 队列');
+  assert.equal(operationText(stage('queued',true,'native_queued')),'已加入 Codex 队列，等待桌面接收');
+  assert.equal(creationCue(stage('accepted',true,'accepted')).label,'原会话已接收');
+  assert.equal(operationText(stage('accepted',true,'accepted')),'原会话已接收');
+  assert.equal(operationText(stage('cancelled',false)),'会话已创建，首条消息已取消。');
+  assert.equal(mergeOperation(stage('rejected',true,'rejected'),stage('queued',false)).initialMessage.status,'rejected');
+  assert.equal(mergeOperation(stage('queued',true,'native_queued'),stage('queued',false)).initialMessage.nativeStatus,'native_queued');
+  assert.equal(mergeOperation(stage('queued',true,'native_queued'),stage('unknown',true,'unknown')).initialMessage.status,'unknown');
+  const legacy=stage('queued',false);delete legacy.initialMessage.nativeDelivery;
+  const native=stage('queued',false);
+  for(const [original,other] of [[native,legacy],[legacy,native]]){
+    const conflict=mergeOperation(original,other);
+    assert.equal(conflict.initialMessage.status,'unknown');assert.equal(conflict.initialMessage.code,'initial_message_conflict');
+    assert.equal(conflict.initialMessage.nativeDelivery,original.initialMessage.nativeDelivery);
+    assert.equal(mergeOperation(conflict,other).initialMessage.status,'unknown');
+    assert.equal(mergeOperation(conflict,original).initialMessage.status,'queued');
+  }
+});
+
 test('only a successful lifecycle with no first message or an accepted first message is confirmed', () => {
   for (const status of ['pending', 'waiting', 'unknown', 'rejected', 'changed']) {
     for (const initialStatus of [undefined, 'queued', 'pending', 'accepted']) {

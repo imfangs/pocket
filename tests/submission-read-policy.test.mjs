@@ -27,6 +27,33 @@ test('an unknown submission is accepted by a GET of its existing original receip
   assert.equal(current(store).text, 'Immutable submitted query'); assert.equal(current(store).requestId, requestId);
 });
 
+test('a native upload reservation requires its ordered original files and a confirmed native turn before an automatic receipt read can accept it', async () => {
+  const store = createSubmittedQueryStore(), nativeDelivery = 'queue-and-open';
+  const files = ['notes.txt', 'notes-2.txt'].map((name, i) => ({id: '11000000-0000-4000-8000-00000000000' + i, name, mime:'text/plain', size:12}));
+  store.seed({threadId, requestId, text:'', status:'queued', nativeDelivery, attachmentUploads:files,
+    uploadProgress:{total:2, uploaded:2, status:'ready'}});
+  const receipt = {requestId, status:'accepted', nativeDelivery, nativeStatus:'accepted', uploadProgress:{status:'ready', total:2, uploaded:2},
+    attachmentUploads:files.map(f=>({...f,status:'uploaded',attachment:{...f,kind:'file',sha256:'a'.repeat(64),url:`/api/tasks/${threadId}/attachments/${f.id}`}})),
+    turnId:'11000000-0000-4000-8000-000000000019'};
+  for (const patch of [{nativeStatus:undefined}, {turnId:null}, {attachmentUploads:[...files].reverse()}]) {
+    await assert.rejects(readOriginalSubmissionReceipt(threadId, requestId, store, async () => ({...receipt, ...patch}), options()), /不匹配/);
+    assert.equal(current(store).status, 'queued');
+  }
+  await readOriginalSubmissionReceipt(threadId, requestId, store, async () => receipt, options());
+  assert.equal(current(store).status, 'accepted');
+});
+
+test('a visible native reservation gets two automatic original-ID checks per opened scope', () => {
+  let now = 0;
+  const policy = createSubmissionReadPolicy(() => now);
+  assert.ok(policy.claimNative(threadId, requestId, 'native_queued')); assert.equal(policy.claimNative(threadId, requestId, 'unknown'), false);
+  now += unknownReceiptReadIntervalMs; assert.ok(policy.claimNative(threadId, requestId, 'unknown'));
+  now += unknownReceiptReadIntervalMs * 100; assert.equal(policy.claimNative(threadId, requestId, 'unknown'), false);
+  policy.reset();
+  for (const status of ['accepted','rejected']) assert.equal(policy.claimNative(threadId, requestId, status), false);
+  assert.ok(policy.claimNative(threadId, requestId, 'native_queued'));
+});
+
 test('repeated missing automatic receipts preserve unknown and have a ten-second per-request cooldown', async () => {
   const store = fixture(), calls = []; let now = 0;
   store.receipt(threadId, { requestId, status: 'unknown', code: 'submission_interrupted' });
