@@ -342,6 +342,9 @@ export default function App({
     setSearchOpen(false); setMobile(false);
   };
   const seedCreationMessage = (operation: TaskOperation, force = false) => {
+    // Codex queue receipts are already displayed and checked by the original
+    // thread's native queue view; never register them as legacy submissions.
+    if (operation.initialMessage?.route === "codex-queue") return;
     // Background creation is already durable on the Mac. A local transcript
     // copy is only needed when the user actually opens this conversation.
     if (!force && selectedRef.current !== operation.threadId) return;

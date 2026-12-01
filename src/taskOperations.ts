@@ -16,7 +16,8 @@ export type TaskOperation = {
   createdAt?: number;
   updatedAt?: number;
   creationStatus?: "created";
-  initialMessage?: { requestId: string; status: "not_queued" | "queued" | "pending" | "accepted" | "unknown" | "rejected" | "editing" | "cancelled"; code?: string }
+  initialMessage?: { requestId: string; status: "not_queued" | "queued" | "pending" | "accepted" | "unknown" | "rejected" | "editing" | "cancelled"; code?: string;
+    route?: "codex-queue"; turnId?: string }
     & Pick<SubmissionReceipt, "attachmentUploads" | "uploadProgress" | "queueRevision">;
 };
 export type CreateLocation = { id: string; label: string; cwd: string; projectId?: string | null; projectName?: string | null };
@@ -66,7 +67,8 @@ export function mergeOperation(current: TaskOperation | undefined, incoming: Tas
     if (current.initialMessage.requestId !== incoming.initialMessage.requestId) return current;
     // Lifecycle timestamps do not advance with the independent dispatch ledger.
     // A late list therefore cannot undo an exact first-message terminal receipt.
-    if (["accepted", "cancelled"].includes(current.initialMessage.status))
+    if (["accepted", "cancelled"].includes(current.initialMessage.status) ||
+        (current.initialMessage.route === "codex-queue" && current.initialMessage.status === "rejected"))
       incoming = { ...incoming, initialMessage: current.initialMessage };
   }
   if (["succeeded", "cancelled", "changed", "rejected"].includes(current.status)) {
@@ -81,6 +83,10 @@ export function operationText(operation: TaskOperation) {
   const action = operation.operation === "create" ? "新建" : operation.operation === "restore" ? "取消归档" : "归档";
   if (operation.operation === "create" && operation.creationStatus === "created" && operation.initialMessage && operation.status !== "cancelled") {
     const status = operation.initialMessage.status;
+    if (operation.initialMessage.route === "codex-queue") {
+      if (status === "queued") return "已加入 Codex 队列，等待桌面接收";
+      if (status === "accepted") return "原会话已接收";
+    }
     if (status === "accepted") return "会话已创建，首条消息已发送。";
     if (operation.initialMessage.uploadProgress?.status === "failed") return "会话已创建，附件上传未完成。";
     if (operation.initialMessage.uploadProgress && operation.initialMessage.uploadProgress.status !== "ready") return "会话已创建，附件正在上传。";

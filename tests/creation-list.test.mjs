@@ -5,11 +5,21 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer } from 'vite';
 import { fileURLToPath } from 'node:url';
 import { creationCue, creationNeedsAttention, withCreatedThread } from '../src/creationList.ts';
+import { mergeOperation, operationText } from '../src/taskOperations.ts';
 
 const operation = (status = 'succeeded', initialStatus) => ({
   requestId: 'create-request', operation: 'create', status,
   threadId: 'native-thread', creationStatus: 'created', createdAt: Date.now(),
   ...(initialStatus ? { initialMessage: { requestId: 'first-request', status: initialStatus } } : {}),
+});
+
+test('new native first-message receipts distinguish queued, consumed and terminal rejection', () => {
+  const native = status => ({...operation(),initialMessage:{requestId:'first-request',route:'codex-queue',status}});
+  assert.deepEqual(creationCue(native('queued')),{requestId:'create-request',phase:'pending',label:'已入 Codex 队列'});
+  assert.equal(operationText(native('queued')),'已加入 Codex 队列，等待桌面接收');
+  assert.equal(creationCue(native('accepted')).label,'原会话已接收');
+  assert.equal(operationText(native('accepted')),'原会话已接收');
+  assert.equal(mergeOperation(native('rejected'),native('queued')).initialMessage.status,'rejected');
 });
 
 test('only a successful lifecycle with no first message or an accepted first message is confirmed', () => {

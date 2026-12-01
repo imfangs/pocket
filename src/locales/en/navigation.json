@@ -24,6 +24,7 @@
   "会话已创建，首条消息已发送。": "Conversation created and first message sent.",
   "会话已创建，首条消息已取消。": "Conversation created. The first message was canceled.",
   "会话已创建，首条消息待发送。": "Conversation created. The first message is queued.",
+  "已入 Codex 队列": "Queued in Codex",
   "会话已创建，首条消息正在提交。": "Conversation created. Sending the first message.",
   "会话已创建，首条消息正在编辑。": "Conversation created. The first message is paused for editing.",
   "会话已创建，首条消息结果待确认，请打开核对。": "Conversation created. Open it to check whether the first message was sent.",

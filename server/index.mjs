@@ -106,7 +106,7 @@ export function makeApp(options = {}) {
     catch { /* Notification bookkeeping must not change an accepted send receipt. */ }
   };
   const readSource = options.readSource || (() => readCodexSource(codexHome));
-  const lifecycle = new LifecycleService(store, desktop, codexHome, sync, options.lifecycle);
+  const lifecycle = new LifecycleService(store, desktop, codexHome, sync, { ...options.lifecycle, officialQueue });
   const rename = new RenameService(store, codexHome, sync, {
     ...options.rename, lifecycleBlocked: id => lifecycle.blocked.has(id) || desktop.models.pending(id),
   });

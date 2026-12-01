@@ -19,7 +19,8 @@ const confirmedCreation = (operation: TaskOperation) => pendingCreation(operatio
 // A succeeded lifecycle only reads its independent first-message receipt.
 // Never include lifecycle unknown here: its GET can perform creation recovery.
 const awaitingFirstMessage = (operation: TaskOperation) => operation.operation === "create" && operation.status === "succeeded" &&
-  !!operation.initialMessage && !["accepted", "cancelled"].includes(operation.initialMessage.status);
+  !!operation.initialMessage && !["accepted", "cancelled"].includes(operation.initialMessage.status) &&
+  !(operation.initialMessage.route === "codex-queue" && operation.initialMessage.status === "rejected");
 const needsSlowRead = (operation: TaskOperation) => awaitingFirstMessage(operation) &&
   !["queued", "pending"].includes(operation.initialMessage!.status);
 

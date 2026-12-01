@@ -81,6 +81,7 @@ export function creationLocations(store,codexHome) {
 export class LifecycleService {
   constructor(store,desktop,codexHome,sync,options={}) {
     Object.assign(this,{store,desktop,codexHome,sync});
+    this.officialQueue=options.officialQueue;
     this.locations=options.locations||(()=>creationLocations(store,codexHome));
     this.create=options.create||(payload=>nativeRequest('create-thread.py',payload));
     this.archive=options.archive||(payload=>nativeRequest('archive-thread.py',payload));
@@ -92,6 +93,20 @@ export class LifecycleService {
     store.db.exec(`CREATE TABLE IF NOT EXISTS lifecycle_operations(
       id TEXT PRIMARY KEY,operation TEXT NOT NULL,thread_id TEXT,input_hash TEXT NOT NULL,
       payload TEXT NOT NULL,status TEXT NOT NULL,code TEXT,plan TEXT,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)`);
+    // Older binaries also write first messages to dispatches. Reserve the new
+    // operation's deterministic ID before creation, even across a rollback
+    // that occurs before OfficialQueue has had a chance to claim that ID.
+    const reservedFirstId="json_extract(CASE WHEN json_valid(plan) THEN plan END,'$.codexQueueFirstId') COLLATE NOCASE";
+    store.db.exec(`CREATE INDEX IF NOT EXISTS lifecycle_codex_first_id ON lifecycle_operations(${reservedFirstId})
+      WHERE ${reservedFirstId} IS NOT NULL;
+      CREATE TRIGGER IF NOT EXISTS lifecycle_codex_first_guard BEFORE INSERT ON dispatches
+      WHEN EXISTS(SELECT 1 FROM lifecycle_operations WHERE ${reservedFirstId}=NEW.id)
+      BEGIN SELECT RAISE(ABORT,'official_queue_id_reserved'); END;`);
+    if(this.officialQueue?.hasLedger)store.db.exec(`CREATE TRIGGER IF NOT EXISTS lifecycle_codex_first_identity
+      BEFORE INSERT ON official_queue_items WHEN EXISTS(SELECT 1 FROM lifecycle_operations WHERE ${reservedFirstId}=NEW.id
+        AND (NEW.id COLLATE BINARY != lower(NEW.id) OR thread_id IS NOT NEW.thread_id
+          OR json_extract(plan,'$.initialMessageHash') IS NOT NEW.text_hash OR NEW.open_status IS NOT 'not_attempted'))
+      BEGIN SELECT RAISE(ABORT,'official_queue_id_reserved'); END;`);
     store.db.exec("UPDATE lifecycle_operations SET status='unknown',code='operation_interrupted' WHERE status='pending'");
     this.refreshBlocked();
     desktop.lifecycleBlocked=id=>this.blocked.has(id);
@@ -131,13 +146,28 @@ export class LifecycleService {
     if(row.operation==='create'){
       if(plan.creationStatus==='created'||row.status==='succeeded')result.creationStatus='created';
       const payload=JSON.parse(row.payload);
-      if(payload.initialQuery!==undefined)result.initialMessage=this.initialMessage(row);
+      if(plan.codexQueueFirstId!=null||payload.initialQuery!==undefined)result.initialMessage=this.initialMessage(row);
     }
     return result;
   }
   initialMessage(row) {
     const requestId=initialMessageId(row.id);
+    const plan=planOf(row);
     const saved=this.store.db.prepare('SELECT thread_id,status,code FROM dispatches WHERE id=?').get(requestId);
+    if(plan.codexQueueFirstId!=null){
+      const base={requestId,route:'codex-queue'};
+      const native=this.officialQueue?.row(requestId);
+      if(plan.codexQueueFirstId!==requestId||saved)return {...base,status:'unknown',code:'initial_message_conflict'};
+      if(native){
+        const receipt=this.officialQueue.receipt(native);
+        if(native.thread_id!==row.thread_id||native.id!==requestId||native.text_hash!==plan.initialMessageHash||!receipt.openStatus||receipt.attachmentIds?.length)
+          return {...base,status:'unknown',code:'initial_message_conflict'};
+        return {...base,status:receipt.status==='native_queued'?'queued':receipt.status,
+          ...(receipt.turnId?{turnId:receipt.turnId}:{}),...(receipt.openStatus?{openStatus:receipt.openStatus}:{})};
+      }
+      if(plan.initialMessageStarted||plan.initialMessagePersisted)return {...base,status:'unknown',code:'initial_message_receipt_missing'};
+      return {...base,status:'not_queued'};
+    }
     if(saved&&saved.thread_id!==row.thread_id)return {requestId,status:'unknown',code:'initial_message_conflict'};
     if(saved){
       const progress=this.desktop.uploadReservations?.progress(row.thread_id,requestId);
@@ -153,22 +183,24 @@ export class LifecycleService {
     const rows=this.store.db.prepare("SELECT * FROM lifecycle_operations ORDER BY CASE WHEN status IN('pending','waiting','unknown') THEN 0 ELSE 1 END,created_at DESC LIMIT 100").all();
     return {operations:rows.map(row=>this.receipt(row))};
   }
-  reserve(id,operation,threadId,payload) {
+  reserve(id,operation,threadId,payload,plan=null) {
     if(typeof id!=='string'||!uuid.test(id))throw new AppError('需要有效的请求编号',400);
     const hash=digest([operation,threadId,payload]);
     const old=this.store.db.prepare('SELECT * FROM lifecycle_operations WHERE id=?').get(id);
     if(old){if(old.input_hash!==hash)throw new AppError('请求编号已用于另一项操作',409);return {row:old,created:false};}
     if(threadId&&this.blocked.has(threadId))throw new AppError('此会话已有待完成操作，请先核对或取消',409);
     const now=Date.now();
-    this.store.db.prepare("INSERT INTO lifecycle_operations VALUES(?,?,?,?,?,'pending',NULL,NULL,?,?)").run(id,operation,threadId,hash,JSON.stringify(payload),now,now);
+    this.store.db.prepare("INSERT INTO lifecycle_operations VALUES(?,?,?,?,?,'pending',NULL,?,?,?)")
+      .run(id,operation,threadId,hash,JSON.stringify(payload),plan?JSON.stringify(plan):null,now,now);
     this.refreshBlocked();
     return {row:this.row(id),created:true};
   }
   update(id,status,code=null,extra={}) {
     if(this.stopped)return;
     const row=this.row(id);
-    this.store.db.prepare('UPDATE lifecycle_operations SET status=?,code=?,thread_id=?,plan=?,updated_at=? WHERE id=?')
-      .run(status,safeCode(code),extra.threadId??row.thread_id,extra.plan===undefined?row.plan:JSON.stringify(extra.plan),Date.now(),id);
+    this.store.db.prepare('UPDATE lifecycle_operations SET status=?,code=?,thread_id=?,plan=?,payload=COALESCE(?,payload),updated_at=? WHERE id=?')
+      .run(status,safeCode(code),extra.threadId??row.thread_id,extra.plan===undefined?row.plan:JSON.stringify(extra.plan),
+        extra.payload?JSON.stringify(extra.payload):null,Date.now(),id);
     this.refreshBlocked();
   }
   work(id,task) {
@@ -199,7 +231,12 @@ export class LifecycleService {
       ...(input.autoDirect===undefined?{}:{autoDirect:input.autoDirect})};
     const oldPayload=existing?JSON.parse(existing.payload):null;
     const full={...payload,cwd:selected?.cwd??oldPayload?.cwd,...((selected?.projectId??oldPayload?.projectId)?{projectId:selected?.projectId??oldPayload?.projectId}:{})};
-    const reserved=this.reserve(input.requestId,'create',null,full);
+    // Select the route at admission. Older operations always keep their
+    // original transport, even after this Mac enables the Codex queue.
+    const nativeText=!existing&&!!payload.initialQuery&&!uploads&&this.officialQueue?.enabled&&typeof this.desktop.openThread==='function';
+    if(nativeText&&!payload.initialQuery.isWellFormed())throw new AppError('首条消息包含无效文字',400);
+    const firstPlan=nativeText?{codexQueueFirstId:initialMessageId(input.requestId),initialMessageHash:createHash('sha256').update(payload.initialQuery).digest('hex')}:null;
+    const reserved=this.reserve(input.requestId,'create',null,full,firstPlan);
     if(reserved.created)void this.work(input.requestId,()=>this.createStep(input.requestId));
     return this.receipt(reserved.row);
   }
@@ -223,6 +260,9 @@ export class LifecycleService {
     const row=this.row(id),payload=JSON.parse(row.payload),plan=planOf(row);
     if(this.stopped||!['pending','unknown'].includes(row.status)||plan.creationStatus!=='created'||!row.thread_id)return;
     this.sync();this.store.thread(row.thread_id);
+    if(plan.codexQueueFirstId!=null){
+      await this.finishOfficialInitial(row,payload,plan);return;
+    }
     if(payload.initialQuery===undefined){this.update(id,'succeeded');return;}
     let message=this.initialMessage(row),attempted=false;
     if(message.status==='not_queued'){
@@ -248,6 +288,31 @@ export class LifecycleService {
       try { this.desktop.connectForSubmission(row.thread_id); }
       catch { /* The durable queue and its ordinary retry controls remain intact. */ }
     }
+  }
+  async finishOfficialInitial(row,payload,plan) {
+    const id=row.id;
+    let message=this.initialMessage(row);
+    if(message.status==='not_queued'){
+      if(!this.officialQueue?.enabled){this.update(id,'unknown','initial_message_not_queued');return;}
+      // After a crash, never issue another write if its proof is missing.
+      this.update(id,'pending',null,{plan:{...plan,initialMessageStarted:true}});
+      try {
+        await this.officialQueue.send(row.thread_id,{requestId:message.requestId,text:payload.initialQuery,intent:'queue-and-open'});
+      } catch(error) {
+        if(this.stopped)return;
+        // A known preflight refusal happened before a native write was claimed.
+        if(error instanceof AppError&&error.status>=400&&error.status<500&&!this.officialQueue.row(message.requestId)){
+          this.update(id,'unknown','initial_message_not_queued',{plan});return;
+        }
+      }
+      if(this.stopped)return;
+      message=this.initialMessage(this.row(id));
+    }
+    if(message.code){this.update(id,'unknown',message.code);return;}
+    // The native ledger now owns text until it is settled. Keep only the
+    // original fingerprint with the creation, including across same-ID retries.
+    const {initialQuery,...retained}=payload;
+    this.update(id,'succeeded',null,{plan:{...plan,initialMessagePersisted:true},payload:retained});
   }
   archiveBlock(id) {
     if(this.renamePending?.(id))return 'rename_in_progress';
@@ -333,6 +398,12 @@ export class LifecycleService {
         const achieved=row.operation==='archive'?state.status==='archived'&&state.verified===true:state.rootArchived===false;
         if(!this.stopped&&achieved){this.sync();this.update(id,'succeeded');}
       });
+    }
+    const latest=this.row(id);
+    if(latest.operation==='create'&&latest.status==='succeeded'&&planOf(latest).codexQueueFirstId!=null){
+      const message=this.initialMessage(latest);
+      if(!message.code&&['queued','pending','unknown'].includes(message.status))
+        await this.officialQueue.check(latest.thread_id,message.requestId);
     }
     return this.receipt(this.row(id));
   }
