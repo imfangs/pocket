@@ -14,6 +14,21 @@ async function installDirectory(page,h,rows,scope='smoke-ged'){
  });
  return catalog;
 }
+async function refreshDirectory(page, catalog) {
+ const delivered = page.waitForResponse(async response => {
+  if (response.status() !== 200 || !/\/api\/(?:machines\/ged\/)?sync$/.test(new URL(response.url()).pathname)) return false;
+  const body = await response.json().catch(() => null);
+  return body?.sourceInfo?.pocketRead?.scope === catalog.sourceInfo.pocketRead.scope &&
+   body.threads.map(thread => thread.id).join() === catalog.threads.map(thread => thread.id).join();
+ }, {timeout:5000});
+ // An online event can join an older sync. Request the installed directory
+ // again after that read settles, until its own response has actually arrived.
+ const retry = setInterval(() => void refresh(page).catch(() => {}), 100);
+ try {
+  const [response] = await Promise.all([delivered, refresh(page)]);
+  assert.equal(await response.finished(), null);
+ } finally { clearInterval(retry); }
+}
 async function swipeBack(page){
  await page.locator('.inspector').evaluate(async panel=>{
   const root=panel.querySelector('.conversation-messages'),box=root.getBoundingClientRect(),y=box.top+Math.min(70,box.height/2);
@@ -53,16 +68,20 @@ for(const engine of engines){
   const h=await createHarness(engine);try{
    h.patchHistory(ids.regular,{messages:[message('unknown',ref(third))]});const page=await h.open();
    await page.route('**/api/sync',route=>route.fulfill({status:503,contentType:'application/json',headers:{'X-Pocket-Machine':'ged'},body:'{"error":"Synthetic weak connection"}'}));
-   await page.locator('.message-task-card').click();await page.waitForTimeout(120);await current(page,'合成已有会话');
+   await page.locator('.message-task-card').click();await page.waitForURL(url=>url.searchParams.get('task')===third);await current(page,'合成已有会话');
    await page.evaluate(id=>window.dispatchEvent(new CustomEvent('pocket-open-task',{detail:id})),ids.empty);await current(page,'合成空会话');
    const c={...h.metadata(ids.empty),id:third,title:'Late third',pocketContent:{...h.metadata(ids.empty).pocketContent,messageId:'third-answer'}};
-   await installDirectory(page,h,[h.metadata(ids.regular),h.metadata(ids.empty),c]);await refresh(page);await page.waitForTimeout(160);await current(page,'合成空会话');
+   const rows=[h.metadata(ids.regular),h.metadata(ids.empty)];
+   const thirdRow=page.locator(`[data-thread-id="${third}"]`);
+   await refreshDirectory(page,await installDirectory(page,h,[...rows,c]));
+   await thirdRow.waitFor({state:'attached'});await current(page,'合成空会话');
    await page.locator('[data-inspector-close]').click();await page.locator('.inspector').waitFor({state:'detached'});
    await page.locator(`[data-thread-id="${ids.regular}"]`).click();await current(page,'合成已有会话');
-   await installDirectory(page,h,[h.metadata(ids.regular),h.metadata(ids.empty)]);await refresh(page);await page.waitForTimeout(120);
+   await refreshDirectory(page,await installDirectory(page,h,rows));await thirdRow.waitFor({state:'detached'});
    await page.locator('.message-task-card').click();
    await page.evaluate(()=>{const remove=Storage.prototype.removeItem;Storage.prototype.removeItem=function(key){if(this===sessionStorage&&key.includes('pending-task'))throw new Error('Synthetic blocked session removal');return remove.call(this,key);};});
-   await installDirectory(page,h,[h.metadata(ids.regular),h.metadata(ids.empty),c],'new-source');await refresh(page);await page.waitForTimeout(180);await current(page,'合成已有会话');
+   await refreshDirectory(page,await installDirectory(page,h,[...rows,c],'new-source'));
+   await thirdRow.waitFor({state:'attached'});await page.waitForURL(url=>url.searchParams.get('task')===ids.regular);await current(page,'合成已有会话');
    assert.equal(await page.evaluate(()=>new URL(location.href).searchParams.get('task')),ids.regular);noWrites(h);
   }finally{await h.close();}
  });
