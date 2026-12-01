@@ -127,12 +127,17 @@ function attachmentFixture(t) {
 }
 test("desktop timing uses native duration for completed turns and start time for active turns", async (t) => {
   const turns = [
-    { turnId: "old", status: "completed", turnStartedAtMs: 1000, durationMs: 12345, items: [{ type: "agentMessage", id: "a", phase: "final_answer", text: "Done" }] },
+    { turnId: "old", status: "completed", turnStartedAtMs: 1000, durationMs: 12345, items: [
+      { type: "agentMessage", id: "a", phase: "final_answer", text: "Done" },
+      { type: "agentMessage", id: "q", phase: "final_answer", delivery: "async", text: "Continue?", questions: [{ title: "Continue?" }] },
+    ] },
     { turnId: "new", status: "inProgress", turnStartedAtMs: 900000, durationMs: 123, items: [] },
   ];
   const f = await fakeDesktop(t, [{ ...idle, threadRuntimeStatus: { type: "active" }, turns }]);
   const data = await desktopRequest({ operation: "history", threadId: id, codexHome: f.home });
   assert.equal(data.messages[0].turnDurationMs, 12345);
+  assert.equal(data.messages[1].isQuestion, true);
+  assert.equal(data.messages[1].turnDurationMs, undefined);
   assert.equal(data.turnTiming.startedAt, 900000);
   assert.equal(data.turnTiming.durationMs, null);
   assert.equal(data.turnTiming.turnId, "new");

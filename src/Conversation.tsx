@@ -62,6 +62,7 @@ import { AttachmentPicker, DraftAttachmentList } from "./AttachmentList";
 import { useReadingComposer } from "./useReadingComposer";
 import { bindMessageScrollDismiss } from "./messageScrollDismiss";
 import { useEarlierConversation } from "./useEarlierConversation";
+import { earlierMessageKey } from "./earlierHistory";
 import EarlierHistoryMessage from "./earlierHistoryMessage";
 import "./earlierHistory.css";
 import type { ReadingCache } from "./readingCache";
@@ -1131,7 +1132,7 @@ export default function Conversation({
           onLayoutChange={prepareActivityLayout} onAuthorityChange={receiveRunAuthority} />}
         </div>
         {earlier.active && <div className="earlier-history-messages">
-          {earlier.messages.map(message => <EarlierHistoryMessage key={message.id} threadId={thread.id} message={message} />)}
+          {earlier.messages.map(message => <EarlierHistoryMessage key={earlierMessageKey(message)} threadId={thread.id} message={message} />)}
           {earlier.hasNewer && <div className="earlier-history-boundary earlier-history-newer">
             <span>{t("较新消息未显示")}</span>
             {earlier.canLoadNewer && <button type="button" disabled={!online || earlier.loading || earlier.expired}

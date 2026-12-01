@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore, type RefObject } from "react";
 import { api } from "./api";
 import type { Message } from "./conversationFeed";
-import { createEarlierHistoryReader, type EarlierHistoryChange } from "./earlierHistory";
+import { createEarlierHistoryReader, earlierMessageKey, type EarlierHistoryChange } from "./earlierHistory";
 import { captureEarlierHistoryAnchor, restoreEarlierHistoryAnchor, type EarlierHistoryAnchor } from "./earlierHistoryAnchor";
 import { bindEarlierHistoryScroll } from "./earlierHistoryScroll";
 import { hasMessageSelection } from "./useProgressMessages";
@@ -57,7 +57,7 @@ export function useEarlierConversation(options: Options) {
     // A background read cannot replace the live view after the user moved away.
     if (automatic.current && element.scrollTop > 48) return false;
     const visibleAnchor = captureEarlierHistoryAnchor(element);
-    const candidateIds = new Set(next.map(message => message.id));
+    const candidateIds = new Set(next.map(earlierMessageKey));
     const keepsAnchor = !!visibleAnchor && candidateIds.has(visibleAnchor.id);
     const sharedAnchor = captureEarlierHistoryAnchor(element, candidateIds);
     // Keep an in-use page instead of evicting the anchor while a read is pending.

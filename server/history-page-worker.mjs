@@ -1,7 +1,7 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { visibleContent, parseHistory, registeredRolloutPath, currentRecordedHistory } from './history.mjs';
-import { historyMessageProjection } from './history-message.mjs';
+import { historyMessageProjection, selectHistoryQuestions } from './history-message.mjs';
 import { HistoryRecordBuffer, RecentMediaBoundary, RECENT_BYTES, MEDIA_PROJECTION_THRESHOLD } from './history-inline-media.mjs';
 import { resolveHistorySource, iterateHistoryChunks, readHistoryRanges } from './history-source.mjs';
 import { AppError } from './store.mjs';
@@ -68,7 +68,7 @@ function decodeCursor(value) {
 // bounded record, and for the last assistant while resolving compacted wrappers.
 async function indexSource(source, prefixEnd = null, signal) {
   const rows = [], nativeIds = new Set(), summaries = new Set(), responses = new Map(), turns = new Map();
-  let currentTurn = null, lastAssistant = null, records = 0, indexBytes = 0;
+  let currentTurn = null, lastAssistant = null, records = 0, indexBytes = 0, questionReferences = 0;
   let line = new HistoryRecordBuffer(limits.maxRecordBytes, MEDIA_PROJECTION_THRESHOLD), offset = 0, byteEnd = 0;
   const hash = digest(), prefixHash = prefixEnd == null ? null : digest();
   function remember(collection, key, value) {
@@ -76,7 +76,7 @@ async function indexSource(source, prefixEnd = null, signal) {
     if (collection instanceof Map) collection.set(key, value);
     else collection.add(key);
   }
-  function record(input, start, end) {
+  function record(input, start, end, complete = true) {
     const data = input.finish();
     if (!data) throw exceeded();
     if (++records > limits.maxRecords) throw exceeded();
@@ -110,7 +110,7 @@ async function indexSource(source, prefixEnd = null, signal) {
         remember(turns, id, turn);
       }
     }
-    const projected = historyMessageProjection(value), displayItem = projected?.item;
+    const projected = historyMessageProjection(value, complete ? source.threadId : null), displayItem = projected?.item;
     if (displayItem && ['user', 'assistant'].includes(displayItem.role) && displayItem.phase !== 'analysis' && displayItem.channel !== 'analysis') {
       const { text, hasMedia, attachmentPaths } = visibleContent(displayItem);
       if (text || hasMedia) {
@@ -120,17 +120,22 @@ async function indexSource(source, prefixEnd = null, signal) {
             ? displayItem.internal_chat_message_metadata_passthrough.turn_id : currentTurn,
           phase: validId(displayItem.phase) ? displayItem.phase : undefined,
           timestamp: Number.isFinite(timestamp) ? timestamp : null, textLength: Math.min(text.length, 24000),
+          ...(projected.isQuestion && { isQuestion: true }),
           ...(projected.origin ? { origin: projected.origin } : {}) };
         // Regular rows can reread their indexed bytes on demand. A large image
         // may exceed the range budget by itself; retain only its visible metadata.
         if (data.media) row.mediaProjection = displayedText(text, attachmentPaths);
+        if (row.isQuestion) {
+          indexBytes += Buffer.byteLength(JSON.stringify([row.turnId, row.id])) + 128;
+          questionReferences++;
+        }
         indexBytes += Buffer.byteLength(JSON.stringify(row)) + 128;
         if (rows.length >= limits.maxMessages || indexBytes > limits.maxIndexBytes) throw exceeded();
         rows.push(row);
-        if (displayItem.role === 'assistant') lastAssistant = { row, text };
+        if (displayItem.role === 'assistant' && !row.isQuestion) lastAssistant = { row, text };
       }
     }
-    if (indexBytes > limits.maxIndexBytes || responses.size + nativeIds.size + turns.size + summaries.size > limits.maxReferences)
+    if (indexBytes > limits.maxIndexBytes || responses.size + nativeIds.size + turns.size + summaries.size + questionReferences > limits.maxReferences)
       throw exceeded();
   }
   for await (const chunk of iterateHistoryChunks(source, { limits: sourceLimits, signal })) {
@@ -148,12 +153,13 @@ async function indexSource(source, prefixEnd = null, signal) {
       offset += line.length; line = new HistoryRecordBuffer(limits.maxRecordBytes, MEDIA_PROJECTION_THRESHOLD); begin = end;
     }
   }
-  if (line.length) record(line, offset, offset + line.length);
-  const messages = rows.filter(row => row.textLength && (!summaries.has(row.offset) || nativeIds.has(row.id)));
+  if (line.length) record(line, offset, offset + line.length, false);
+  const messages = selectHistoryQuestions(rows.filter(row => row.textLength && (!summaries.has(row.offset) || nativeIds.has(row.id))),
+    (first, question) => first === question ? question : { ...question, offset: first.offset, contentOffset: question.offset });
   const marked = new Set();
   for (let i = messages.length - 1; i >= 0; i--) {
     const row = messages[i], duration = turns.get(row.turnId)?.durationMs;
-    if (row.role === 'assistant' && ['final', 'final_answer'].includes(row.phase) && duration != null && !marked.has(row.turnId)) {
+    if (row.role === 'assistant' && !row.isQuestion && ['final', 'final_answer'].includes(row.phase) && duration != null && !marked.has(row.turnId)) {
       row.turnDurationMs = duration; marked.add(row.turnId);
     }
   }
@@ -198,19 +204,19 @@ async function page({ codexHome, threadId, before: token, limit }, signal) {
   }
   selected.reverse();
   const ranges = selected.filter(row => !row.mediaProjection)
-    .map(row => ({ startOffset: row.offset, endOffset: row.offset + row.length }));
+    .map(row => ({ startOffset: row.contentOffset ?? row.offset, endOffset: (row.contentOffset ?? row.offset) + row.length }));
   // Even a page containing only cached image metadata must pass the ordinary
   // before/after source-identity and file-version check before it is returned.
   if (selected.length && !ranges.length) ranges.push({ startOffset: 0, endOffset: 0 });
   const buffers = await readHistoryRanges(source, ranges, { limits: sourceLimits, signal });
   let rangeIndex = 0;
   const messages = selected.map(row => {
-    const { offset: _offset, length: _length, textLength: _textLength, mediaProjection, ...message } = row;
+    const { offset: _offset, contentOffset: _contentOffset, length: _length, textLength: _textLength, mediaProjection, ...message } = row;
     if (mediaProjection) return { ...message, ...mediaProjection };
     let record;
     try { record = JSON.parse(buffers[rangeIndex++].toString('utf8')); }
     catch { throw changed(); }
-    const projected = historyMessageProjection(record);
+    const projected = historyMessageProjection(record, source.threadId);
     if (!projected) throw changed();
     const { text, attachmentPaths } = visibleContent(projected.item);
     return { ...message, ...displayedText(text, attachmentPaths) };

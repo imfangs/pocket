@@ -73,3 +73,12 @@ test('conflicting identities remain visible but are excluded from timeline place
   assert.deepEqual(model.unplacedQuestions, [question]);
   assert.equal(model.pocketContent, null);
 });
+
+test('a live form cannot replace an older saved question with the same item ID', () => {
+  const saved = row('reused', { turnId: 'earlier', isQuestion: true });
+  const question = { id: 'q', key: 'q-key', turnId: 'turn', sourceMessageId: saved.id, title: 'Current question', options: [] };
+  const model = conversationReadModel(input({ history: history([saved], { asyncQuestions: [question] }) }));
+  assert.deepEqual(model.shownMessages, [saved]);
+  assert.equal(model.questionsByMessage.size, 0);
+  assert.deepEqual(model.unplacedQuestions, [question]);
+});

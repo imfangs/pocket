@@ -32,6 +32,8 @@ Pocket reports an unavailable desktop connection and preserves the original requ
 
 ## Known product limits
 
+When the live connection is unavailable, Pocket can show an asynchronous question and its options from the saved Codex conversation, including on earlier history pages. A submitted answer appears at its original place in the conversation. Answering requires a current request from the original desktop.
+
 When the desktop's live connection is unavailable, the conversation can show the time and kind of the last activity that Codex recorded for a specific turn. A recorded completion, failure or interruption is displayed with its original time. Live controls still require a connection to the executor.
 
 With notifications enabled, Pocket can use a recorded completion or failure for a watched conversation. When a user sends through the official queue and immediately closes Pocket, the Mac can match the original request to its Codex turn before notifying. If a receipt or the matching end of that turn is missing, delivery can remain unconfirmed. The bounded history window and notification expiry apply. Push service acceptance and the alert appearing on a physical phone require separate verification.

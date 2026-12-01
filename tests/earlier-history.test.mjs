@@ -157,3 +157,12 @@ test('resource limit errors explain the unavailable history without dropping alr
   assert.equal(reader.getSnapshot().messages, before);
   assert.equal(reader.getSnapshot().error, '这份历史较大，暂时无法继续加载。');
 });
+
+test('overlapping pages keep one copy of each question from two turns that reused an item ID', async () => {
+  const question = turnId => message('reused', { turnId, isQuestion: true });
+  const reader = createEarlierHistoryReader({ read: async cursor => cursor
+    ? page([question('A'), question('B')], null)
+    : page([question('B')], 'before', 'recent') });
+  await reader.older();
+  assert.deepEqual(reader.getSnapshot().messages.map(item => item.turnId), ['A', 'B']);
+});

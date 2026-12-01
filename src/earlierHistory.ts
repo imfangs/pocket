@@ -39,11 +39,18 @@ export function readEarlierHistoryPage(value: unknown, inputCursor: string | nul
   return { source: "rollout", messages, hasMore: data.hasMore, nextCursor: data.nextCursor!, page: { kind: data.page.kind }, inputCursor };
 }
 
+// A native question item is scoped to its turn. Other transcript rows retain
+// the ordinary message-ID identity shared with the live window.
+export function earlierMessageKey(message: Pick<Message, "id" | "turnId" | "isQuestion">) {
+  return JSON.stringify([message.id, message.isQuestion ? message.turnId ?? null : null]);
+}
+
 function visibleMessages(pages: LoadedPage[]) {
   const seen = new Set<string>();
   return pages.flatMap(page => page.messages).filter(message => {
-    if (seen.has(message.id)) return false;
-    seen.add(message.id); return true;
+    const key = earlierMessageKey(message);
+    if (seen.has(key)) return false;
+    seen.add(key); return true;
   });
 }
 function prepend(window: Window, page: LoadedPage): Window {
@@ -74,7 +81,8 @@ export function createEarlierHistoryReader({ read, canApply = () => true, timeou
   };
   const apply = (next: Window, change: EarlierHistoryChange) => {
     const messages = visibleMessages(next.pages);
-    if (!canApply(messages, change, next.pages.at(-1)?.messages[0]?.id ?? null)) {
+    const boundary = next.pages.at(-1)?.messages[0];
+    if (!canApply(messages, change, boundary ? earlierMessageKey(boundary) : null)) {
       prepared = { window: next, change };
       publish({ loading: false, ready: change, error: "", expired: false }); return;
     }

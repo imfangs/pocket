@@ -1,3 +1,4 @@
+import { earlierMessageKey } from "./earlierHistory";
 import { AppIcon } from "./ui/AppIcon";
 import { t, useLocale } from "./i18n";
 import { Check } from "lucide-react";
@@ -31,7 +32,7 @@ export default function ConversationMessage({ message, threadId, recentlySent = 
   queryDelivery?: { requestId: string; state?: string; controls: ReactNode; hasControls: boolean };
 }) {
   const locale = useLocale();
-  const notification = useMemo(() => subagentNotification(message.text), [message.text]);
+  const notification = useMemo(() => message.isQuestion ? null : subagentNotification(message.text), [message.isQuestion, message.text]);
   const unavailableAttachments = useMemo(() => message.role === "user"
     ? sanitizeUnavailableAttachments(message.unavailableAttachments) : [], [message.role, message.unavailableAttachments]);
   const userText = unavailableAttachmentText(message.text, unavailableAttachments.length,
@@ -43,13 +44,13 @@ export default function ConversationMessage({ message, threadId, recentlySent = 
     return { text, copyText: text, annotations: [], automationInstructions: undefined };
   }, [message.role, message.text, userText, message.truncated, message.attachmentEnvelope, notification, locale]);
   const displayText = presentation.text;
-  const taskParts = useMemo(() => message.role === "assistant" && !notification
-    ? createdThreadParts(message.text) : [], [message.role, message.text, notification]);
+  const taskParts = useMemo(() => message.role === "assistant" && !message.isQuestion && !notification
+    ? createdThreadParts(message.text) : [], [message.role, message.isQuestion, message.text, notification]);
   const taskCards = taskParts.some(part => part.kind === "created-thread");
   const definitions = useMemo(() => taskCards ? messageReferenceDefinitions(displayMessageMarkdown(displayText)) : "", [taskCards, displayText]);
   const progress =
-    message.role === "assistant" && message.phase === "commentary";
-  const final = message.phase === "final_answer" || message.phase === "final";
+    message.role === "assistant" && !message.isQuestion && message.phase === "commentary";
+  const final = !message.isQuestion && (message.phase === "final_answer" || message.phase === "final");
   const kind =
     notification ? "notification" : message.role === "user" ? "user" : progress ? "progress" : "answer";
   const label =
@@ -72,6 +73,7 @@ export default function ConversationMessage({ message, threadId, recentlySent = 
     <article
       className={`conversation-message ${message.role} message-${kind}${confirmed ? " is-recently-sent" : ""}${queryDelivery ? " query-message" : ""}`}
       data-message-id={message.id}
+      data-history-position={message.isQuestion && message.turnId ? earlierMessageKey(message) : undefined}
       data-query-id={queryDelivery?.requestId}
       data-query-state={queryDelivery?.state}
       tabIndex={queryDelivery ? -1 : undefined}

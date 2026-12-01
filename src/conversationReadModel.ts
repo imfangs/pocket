@@ -63,16 +63,25 @@ export function conversationReadModel(input: ConversationReadInput, previousDesk
     canAdoptReadingPreview(cachedPreview, history, transcript, input.readingScope));
   const shownMessages = showingDiskPreview ? uniqueDisplayMessages(cachedPreview.messages) : readable.messages;
   const hasEarlierMessages = showingDiskPreview ? cachedPreview.hasMore : readable.hasMore;
-  const seen = new Set<string>(), ambiguousMessageIds = new Set<string>();
+  const seen = new Map<string, (typeof shownMessages)[number]>(), ambiguousMessageIds = new Set<string>();
   for (const message of shownMessages) {
-    if (seen.has(message.id)) ambiguousMessageIds.add(message.id); else seen.add(message.id);
+    if (seen.has(message.id)) ambiguousMessageIds.add(message.id); else seen.set(message.id, message);
   }
   const timelineMessages = shownMessages.filter(message => !ambiguousMessageIds.has(message.id));
   const questions = currentQuestions(history, transcript);
   const questionsByMessage = new Map<string, typeof questions>();
-  for (const question of questions)
-    questionsByMessage.set(question.sourceMessageId, [...(questionsByMessage.get(question.sourceMessageId) ?? []), question]);
-  const unplacedQuestions = questions.filter(question => ambiguousMessageIds.has(question.sourceMessageId) || !seen.has(question.sourceMessageId));
+  const unplacedQuestions: typeof questions = [];
+  for (const question of questions) {
+    const row = seen.get(question.sourceMessageId);
+    // Older desktop snapshots omit turnId on the displayed message. The
+    // current owner's exact row can still anchor its separate live request.
+    const sameTurn = row && (row.turnId ? row.turnId === question.turnId : history?.messages.includes(row));
+    if (!row || row.role !== "assistant" || !sameTurn || ambiguousMessageIds.has(row.id)) {
+      unplacedQuestions.push(question);
+    } else {
+      questionsByMessage.set(row.id, [...(questionsByMessage.get(row.id) ?? []), question]);
+    }
+  }
   // An authenticated cached body may advance only its own local read version.
   // The exact cached source must belong to the active catalog's reading scope.
   const readSource = showingDiskPreview

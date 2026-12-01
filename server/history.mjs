@@ -12,7 +12,7 @@ import { join, isAbsolute, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { AppError } from "./store.mjs";
 import { POCKET_CONTENT, EMPTY_CONTENT_VERSION, assistantContentVersion, contentFileVersion, contentEvidence } from './pocket-content.mjs';
-import { historyMessageProjection } from './history-message.mjs';
+import { historyMessageProjection, selectHistoryQuestions } from './history-message.mjs';
 import { HistoryRecordBuffer, MAX_MEDIA_RECORD, MEDIA_PROJECTION_THRESHOLD, RECENT_BYTES, originalBoundaryResponse } from './history-inline-media.mjs';
 import { turnFailureFromError } from '../shared/turn-failure.mjs';
 import { userAttachmentEnvelope } from '../shared/user-attachment-envelope.mjs';
@@ -90,8 +90,8 @@ export function parseHistoryLines(text, startOffset = 0) {
   return parseHistory(text, startOffset).messages;
 }
 
-export function parseHistory(text, startOffset = 0, recovered = null, threadId = null) {
-  const observations = threadId ? new RecordedTurnReader(threadId) : null;
+export function parseHistory(text, startOffset = 0, recovered = null, threadId = null, { observeTurns = true } = {}) {
+  const observations = observeTurns && threadId ? new RecordedTurnReader(threadId) : null;
   const messages = [];
   const contentVersions = new Map();
   const turns = new Map();
@@ -108,7 +108,8 @@ export function parseHistory(text, startOffset = 0, recovered = null, threadId =
     try {
       const record = JSON.parse(line),
         item = record.payload;
-      if (!fromRecovery && index < lines.length - 1) observations?.observe(record);
+      const completeRecord = !fromRecovery && index < lines.length - 1;
+      if (completeRecord) observations?.observe(record);
       const lifecycleType = item?.type === "turn_started" ? "task_started" : item?.type === "turn_complete" ? "task_complete" : item?.type;
       const timestamp = Date.parse(record.timestamp);
       if (Number.isFinite(timestamp)) observedAt = timestamp;
@@ -144,7 +145,7 @@ export function parseHistory(text, startOffset = 0, recovered = null, threadId =
           turns.set(id, turn);
         }
       }
-      const projected = historyMessageProjection(record), displayItem = projected?.item;
+      const projected = historyMessageProjection(record, completeRecord ? threadId : null), displayItem = projected?.item;
       if (displayItem && ["user", "assistant"].includes(displayItem.role) &&
         displayItem.phase !== "analysis" && displayItem.channel !== "analysis") {
         const { text: value, hasMedia, attachmentPaths } = visibleContent(displayItem);
@@ -158,13 +159,15 @@ export function parseHistory(text, startOffset = 0, recovered = null, threadId =
             phase: displayItem.phase,
             timestamp: Number.isFinite(timestamp) ? timestamp : null,
             truncated: value.length > 24000,
+            ...(projected.isQuestion && { isQuestion: true }),
             ...(projected.origin ? { origin: projected.origin } : {}),
             ...(attachmentPaths?.length ? { attachmentPaths } : {}),
           };
           messages.push(message);
           if (displayItem.role === "assistant" && value)
             contentVersions.set(message, assistantContentVersion(id, value, displayItem.phase));
-          if (displayItem.role === "assistant") lastAssistant = { id, fullText: value };
+          // Token usage and compaction identify the ordinary response stream.
+          if (displayItem.role === "assistant" && !projected.isQuestion) lastAssistant = { id, fullText: value };
         }
       }
     } catch {
@@ -172,7 +175,7 @@ export function parseHistory(text, startOffset = 0, recovered = null, threadId =
     }
     if (!fromRecovery) offset += Buffer.byteLength(line) + 1;
   }
-  const visibleMessages = messages.filter(m => !summaryIds.has(m.id) || nativeMessageIds.has(m.id));
+  const visibleMessages = selectHistoryQuestions(messages.filter(m => !summaryIds.has(m.id) || nativeMessageIds.has(m.id)));
   const lastMessageAt = visibleMessages.at(-1)?.timestamp ?? null;
   const textMessages = visibleMessages.filter(m => m.text);
   const lastReadableAssistant = textMessages.findLast(message => message.role === "assistant");
@@ -183,7 +186,7 @@ export function parseHistory(text, startOffset = 0, recovered = null, threadId =
   const marked = new Set();
   for (const message of [...textMessages].reverse()) {
     const duration = turns.get(message.turnId)?.durationMs;
-    if (message.role === "assistant" && ["final", "final_answer"].includes(message.phase) && duration != null && !marked.has(message.turnId)) {
+    if (message.role === "assistant" && !message.isQuestion && ["final", "final_answer"].includes(message.phase) && duration != null && !marked.has(message.turnId)) {
       message.turnDurationMs = duration;
       marked.add(message.turnId);
     }

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
-import { createEarlierHistoryReader } from '../src/earlierHistory.ts';
+import { createEarlierHistoryReader, earlierMessageKey } from '../src/earlierHistory.ts';
 import { captureEarlierHistoryAnchor, restoreEarlierHistoryAnchor } from '../src/earlierHistoryAnchor.ts';
 
 const source = ts.transpileModule(readFileSync(new URL('../src/useEarlierConversation.ts', import.meta.url), 'utf8'), {
@@ -42,7 +42,7 @@ function fixture() {
   runInNewContext(source, { module, exports: module.exports, require(name) {
     if (name === 'react') return react;
     if (name === './api') return { api: () => request.promise };
-    if (name === './earlierHistory') return { createEarlierHistoryReader };
+    if (name === './earlierHistory') return { createEarlierHistoryReader, earlierMessageKey };
     if (name === './earlierHistoryAnchor') return { captureEarlierHistoryAnchor, restoreEarlierHistoryAnchor };
     if (name === './earlierHistoryScroll') return { bindEarlierHistoryScroll: () => {} };
     if (name === './useProgressMessages') return { hasMessageSelection: () => false };

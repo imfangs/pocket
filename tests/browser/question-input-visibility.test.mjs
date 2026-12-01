@@ -122,3 +122,45 @@ for (const engine of engines) for (const width of [390, 320]) {
     },
   }));
 }
+
+for (const engine of engines) {
+  test(`${engine}: the saved question stays in its original place and only a live owner offers an answer`, async t => {
+    const h = await createHarness(engine); t.after(() => h.close());
+    const item = 'call_pocket_original_question', turn = '998897d6-3500-44da-b1b9-fb45e2905a9f';
+    const title = '下一轮测试选择哪个目录？', options = ['第一个目录', '第二个目录'];
+    const question = { id: item, turnId: turn, role: 'assistant', phase: 'final_answer', isQuestion: true,
+      timestamp: Date.now() - 5000, turnDurationMs: 16400, text: [title, ...options.map(v => '- ' + v)].join('\n') };
+    const reply = { id: 'recorded-choice', role: 'user', turnId: turn, text: '<send_user_message_question_reply>' +
+      JSON.stringify([{ questionItemId: JSON.stringify(['request_user_input_async', item, 0]), question: title, answer: options[1] }]) +
+      '</send_user_message_question_reply>' };
+    const recorded = { source: 'rollout', runtime: 'unavailable', canSend: false, canStop: false };
+    h.patchHistory(ids.regular, { ...recorded, messages: [question, reply], asyncQuestions: [] });
+    h.patchTranscript(ids.regular, { messages: [question, reply] });
+
+    const page = await h.open();
+    const historic = page.locator(`article[data-message-id="${item}"]`);
+    await historic.getByText(title, { exact: true }).waitFor();
+    assert.equal(await historic.getAttribute('aria-label'), 'Codex · 问题');
+    assert.deepEqual(await historic.locator('li').allTextContents(), options);
+    assert.equal(await historic.locator('.message-duration').count(), 0);
+    assert.equal(await page.locator('.question-prompts').count(), 0);
+    const answer = page.locator('article[data-message-id="recorded-choice"]');
+    await answer.getByText(options[1], { exact: true }).waitFor();
+    assert.equal(await answer.count(), 1);
+    assert.ok(!(await answer.innerText()).includes('<send_user_message_question_reply>'));
+
+    // The current owner can independently expose a new request for this item.
+    // The saved question alone must never enable a form, including on reload.
+    h.patchHistory(ids.regular, { source:'desktop', runtime:'active', canSend:true, messages:[question],
+      turnTiming:{turnId:turn, startedAt:question.timestamp - 500, status:'inProgress', durationMs:null, observedAt:Date.now()},
+      asyncQuestions:[{id:JSON.stringify(['request_user_input_async',item,0]),key:'f'.repeat(64),sourceMessageId:item,turnId:turn,title,options}] });
+    h.patchTranscript(ids.regular, { messages:[question] });
+    await refresh(page);
+    const live = page.locator('form.question-card').filter({has:page.getByText(title,{exact:true})});
+    await live.waitFor();
+    assert.equal(await live.count(),1);
+    await historic.waitFor({ state:'detached' });
+    assert.equal(await page.getByText(title,{exact:true}).count(),1);
+    assert.equal(h.calls.filter(call => call.method === 'POST' && /answer|respond/.test(call.action)).length,0);
+  });
+}

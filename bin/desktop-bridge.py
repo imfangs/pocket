@@ -372,7 +372,8 @@ def history(state):
         timing = turn_timing(turn, observed_at)
         if timing["durationMs"] is not None:
             final = next((m for m in reversed(messages) if m.get("turnId") == tid and
-                          m["role"] == "assistant" and m.get("phase") in ("final", "final_answer")), None)
+                          m["role"] == "assistant" and not m.get("isQuestion") and
+                          m.get("phase") in ("final", "final_answer")), None)
             if final is not None:
                 final["turnDurationMs"] = timing["durationMs"]
     has_more = has_more or len(messages) > 80

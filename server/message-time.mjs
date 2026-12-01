@@ -52,7 +52,7 @@ export function readMessageActivity(codexHome, threadId, rolloutPath) {
       const firstLineEnd = start ? buffer.indexOf(10) : -1;
       const skip = start ? (firstLineEnd < 0 ? buffer.length : firstLineEnd + 1) : 0;
       const text = buffer.subarray(skip).toString('utf8');
-      const parsed = parseHistory(text, readStart + skip);
+      const parsed = parseHistory(text, readStart + skip, null, threadId, { observeTurns: false });
       lastMessageAt = parsed.lastMessageAt;
       content = { ...parsed[POCKET_CONTENT], turnState: parseRecordedTurnState(text) };
       // A recent user query provides message activity, but cannot prove that
