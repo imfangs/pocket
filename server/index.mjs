@@ -12,7 +12,7 @@ import { DesktopService } from "./desktop.mjs";
 import { OfficialQueue } from "./official-queue.mjs";
 import { ReadStateService } from "./read-state.mjs";
 import { PocketContentService, POCKET_CONTENT } from "./pocket-content.mjs";
-import { HistoryPageReader } from "./history.mjs";
+import { HistoryPageReader, currentRecordedHistory, historyMayBeCompressed } from "./history.mjs";
 import { withReadRequest } from "./read-request.mjs";
 import { createPocketFeedback, isFeedbackMachineRoute } from "./feedback.mjs";
 import { ThreadAutomations } from "./thread-automations.mjs";
@@ -73,12 +73,14 @@ export function makeApp(options = {}) {
     join(homedir(), ".codex");
   const auth = new AccessControl(store.directory, store.db, { minimumPassphraseLength: deployment.minimumPassphraseLength });
   const openThread = options.openThread || (id => openDesktop({ threadId:id }));
+  const historyPages = options.historyPages || new HistoryPageReader(options.historyPageOptions);
   const desktop = new DesktopService(
     store,
     codexHome,
     options.desktopRequest,
     options.readHistory,
-    { openThread, connectionTimeoutMs: options.connectionTimeoutMs, connectionPollMs: options.connectionPollMs, attachmentOptions: options.attachments },
+    { openThread, connectionTimeoutMs: options.connectionTimeoutMs, connectionPollMs: options.connectionPollMs,
+      attachmentOptions: options.attachments, readCompressedHistory: (home, id) => historyPages.recent(home, id) },
   );
   const modernControl = desktop.modernControl;
   const officialQueue = new OfficialQueue(store, desktop, codexHome, options.officialQueue);
@@ -87,7 +89,6 @@ export function makeApp(options = {}) {
   const readState = new ReadStateService(store, codexHome, { ...options.readState,
     ...(modernControl ? { write: unsupportedCoreControl } : {}) });
   const pocketContent = new PocketContentService(store, codexHome, options.pocketContent);
-  const historyPages = options.historyPages || new HistoryPageReader(options.historyPageOptions);
   const feedback = createPocketFeedback({ store, desktop, machineId, config: options.feedbackConfig,
     ...(options.feedbackOptions || {}) });
   const automations = new ThreadAutomations(codexHome, options.automations);
@@ -101,6 +102,10 @@ export function makeApp(options = {}) {
   const stopVideoStreams = () => {
     acceptingVideos = false;
     for (const controller of [...videoRequests, ...previewRequests]) controller.abort();
+  };
+  officialQueue.onQueued = (threadId, requestId, createdAt) => {
+    try { notifications.followNativeSubmission(threadId, requestId, createdAt); }
+    catch { /* A notification watch cannot change the original enqueue receipt. */ }
   };
   desktop.onAccepted = (id, turnId) => {
     try { notifications.followSubmission(id, turnId); }
@@ -523,10 +528,11 @@ export function makeApp(options = {}) {
             return readState.observeTranscript(transcript[1], () => pocketContent.transcript(transcript[1], desktop.transcript(transcript[1])));
           }
           catch (error) {
-            if (error.code !== "ENOENT") throw error;
+            if (!historyMayBeCompressed(error)) throw error;
             const recent = await historyPages.recent(codexHome, transcript[1], { signal });
             const saved = desktop.attachments.enrich(transcript[1], { source: "rollout", messages: recent.messages,
               hasMore: !!recent.hasMore, turnTiming: recent.turnTiming || null, checkedAt: Date.now(),
+              ...(recent.recordedTurn && { recordedTurn: recent.recordedTurn }),
               [POCKET_CONTENT]: recent[POCKET_CONTENT] });
             // This source was read asynchronously. A later native before/after
             // pair cannot authorize marking a newer desktop snapshot as read.
@@ -534,7 +540,8 @@ export function makeApp(options = {}) {
           }
         });
         if (!observed) return;
-        const data = files.attach(thread, images.attach(thread, observed));
+        const current = currentRecordedHistory(codexHome, transcript[1], observed);
+        const data = files.attach(thread, images.attach(thread, current));
         res.setHeader("Server-Timing", `transcript;dur=${(performance.now() - start).toFixed(1)}`);
         return sendCatalog(res, data, req.headers["accept-encoding"], { path, method, machineId, headers: req.headers });
       }

@@ -2,7 +2,7 @@ import { readBridgeConfig } from "./bridge-config.mjs";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import { AppError } from "./store.mjs";
-import { readPersistedHistory } from "./history.mjs";
+import { readPersistedHistory, readPersistedHistoryRecent, currentRecordedHistory, historyMayBeCompressed } from "./history.mjs";
 import { POCKET_CONTENT } from "./pocket-content.mjs";
 import { ExecutionStops } from "./execution-stops.mjs";
 import { runBridge } from "./bridge-process.mjs";
@@ -37,12 +37,12 @@ export class DesktopService {
     codexHome,
     request,
     readHistory = readPersistedHistory,
-    { openThread, connectionTimeoutMs = 45000, connectionPollMs = 500, attachmentOptions } = {},
+    { openThread, connectionTimeoutMs = 45000, connectionPollMs = 500, attachmentOptions, readCompressedHistory = readPersistedHistoryRecent } = {},
   ) {
     const modern = request ? null : createCoreControl({ store, codexHome, config: readBridgeConfig() });
     request ||= modern?.request || desktopRequest;
     Object.assign(this, { store, codexHome, request, readHistory, modernControl: modern });
-    Object.assign(this, { openThread, connectionTimeoutMs, connectionPollMs });
+    Object.assign(this, { openThread, connectionTimeoutMs, connectionPollMs, readCompressedHistory });
     this.connections = new Map();
     this.cache = new Map();
     this.recentReads = new Map();
@@ -258,7 +258,7 @@ export class DesktopService {
     this.store.thread(id);
     if (this.isLifecycleBlocked(id)) {
       let data;
-      try { data = this.readHistory(this.codexHome, id); }
+      try { data = await this.savedHistory(id); }
       catch { data = { source: "rollout", messages: [], runtime: "unavailable" }; }
       return this.withActions(id, { ...data, canSend: false, canStop: false, canCompact: false,
         hint: "此会话有待完成的归档或管理操作；可以阅读历史，取消后可继续。", checkedAt: Date.now() });
@@ -286,9 +286,16 @@ export class DesktopService {
     // Display data only. Never promote saved text into live permissions or
     // reconcile pending sends/approvals from this fast path.
     return this.attachments.enrich(id, { source: "rollout", messages: saved.messages || [], hasMore: !!saved.hasMore,
-      turnFailures: saved.turnFailures || [],
+      turnFailures: saved.turnFailures || [], ...(saved.recordedTurn && { recordedTurn: saved.recordedTurn }),
       [POCKET_CONTENT]: saved[POCKET_CONTENT],
       turnTiming: saved.turnTiming || null, checkedAt: Date.now() });
+  }
+  async savedHistory(id) {
+    try { return this.readHistory(this.codexHome, id); }
+    catch (error) {
+      if (!historyMayBeCompressed(error)) throw error;
+      return this.readCompressedHistory(this.codexHome, id);
+    }
   }
   async loadHistory(id) {
     const actionObservation = this.historyActions.capture(id);
@@ -307,7 +314,7 @@ export class DesktopService {
     if (result.ok) data = { source: "desktop", ...result };
     else {
       try {
-        data = this.readHistory(this.codexHome, id);
+        data = await this.savedHistory(id);
       } catch {
         data = {
           source: "unavailable",
@@ -358,6 +365,8 @@ export class DesktopService {
     return { requestId, status: row?.status || "not_found", code: row?.code || null };
   }
   withActions(id, data) {
+    // The rollout or its registration can change during the short history cache.
+    if (data.source === 'rollout') data = currentRecordedHistory(this.codexHome, id, data);
     const action = this.compactionRequest(id);
     const modelOperation = this.models.active(id);
     const blocked = this.compactionPending(id) || this.stops.pending(id) || !!modelOperation;

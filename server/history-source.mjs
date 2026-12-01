@@ -94,7 +94,7 @@ export async function resolveHistorySource({ filePath, codexHome, threadId }, op
     file, requestedFile, codexHome: home, threadId,
     compression: file.endsWith('.zst') ? 'zstd' : 'none',
     identity: identityOf(file, value), version: versionOf(value),
-    contentVersion: contentFileVersion(value), size: Number(value.size),
+    contentVersion: contentFileVersion(value), ctimeNs: value.ctimeNs, size: Number(value.size),
   });
   try { await assertCurrent(source, handle); }
   finally { await handle.close(); }

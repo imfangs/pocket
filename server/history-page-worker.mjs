@@ -1,13 +1,12 @@
 import { parentPort, workerData } from 'node:worker_threads';
-import { DatabaseSync } from 'node:sqlite';
-import { join } from 'node:path';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { visibleContent, parseHistory } from './history.mjs';
+import { visibleContent, parseHistory, registeredRolloutPath, currentRecordedHistory } from './history.mjs';
 import { historyMessageProjection } from './history-message.mjs';
 import { HistoryRecordBuffer, RecentMediaBoundary, RECENT_BYTES, MEDIA_PROJECTION_THRESHOLD } from './history-inline-media.mjs';
 import { resolveHistorySource, iterateHistoryChunks, readHistoryRanges } from './history-source.mjs';
 import { AppError } from './store.mjs';
 import { POCKET_CONTENT } from './pocket-content.mjs';
+import { RECORDED_TERMINALS } from './recorded-turn.mjs';
 
 const defaults = Object.freeze({ maxMessages: 100000, maxReferences: 200000, maxRecords: 1000000,
   maxIndexBytes: 24 * 1024 * 1024, maxCachedIndexBytes: 32 * 1024 * 1024,
@@ -23,12 +22,8 @@ const finite = value => typeof value === 'number' && Number.isFinite(value) && v
 const validId = value => typeof value === 'string' && value.length <= 1024;
 
 async function sourceFor(codexHome, threadId, signal) {
-  const db = new DatabaseSync(join(codexHome, 'state_5.sqlite'), { readOnly: true });
-  let row;
-  try { row = db.prepare('SELECT rollout_path FROM threads WHERE id=?').get(threadId); }
-  finally { db.close(); }
-  if (!row?.rollout_path) throw new AppError('暂时没有可读取的会话历史', 404);
-  return resolveHistorySource({ filePath: row.rollout_path, codexHome, threadId }, { limits: sourceLimits, signal });
+  const filePath = registeredRolloutPath(codexHome, threadId);
+  return resolveHistorySource({ filePath, codexHome, threadId }, { limits: sourceLimits, signal });
 }
 
 function prune() {
@@ -246,10 +241,14 @@ async function recent({ codexHome, threadId }, signal) {
   const end = start ? buffer.indexOf(10) : -1;
   const skip = start ? (end < 0 ? buffer.length : end + 1) : 0;
   const offset = size - buffer.length + skip;
-  const { [POCKET_CONTENT]: candidate, ...parsed } = parseHistory(buffer.subarray(skip).toString('utf8'), offset, start && buffer[0] !== 10 ? media.before(offset) : null);
-  return { data: { source: 'rollout', ...parsed, hasMore: start > 0 || parsed.hasMore,
+  const parsed = parseHistory(buffer.subarray(skip).toString('utf8'), offset, start && buffer[0] !== 10 ? media.before(offset) : null, threadId);
+  const candidate = parsed[POCKET_CONTENT];
+  if (parsed[RECORDED_TERMINALS]) candidate.recordedCtimeNs = source.ctimeNs;
+  parsed[POCKET_CONTENT] = { ...candidate, source: { file: source.file, version: source.contentVersion } };
+  const { [POCKET_CONTENT]: privateSource, [RECORDED_TERMINALS]: terminals, ...current } = currentRecordedHistory(codexHome, threadId, parsed);
+  return { data: { source: 'rollout', ...current, hasMore: start > 0 || parsed.hasMore,
     runtime: 'unavailable', canSend: false, hint: '历史已载入，连接后可发送。' },
-  evidence: { candidate, file: source.file, version: source.contentVersion } };
+  evidence: { candidate, terminals, file: source.file, version: source.contentVersion } };
 }
 
 // Stream/decode work is async, but its per-source indexes and memory budget are

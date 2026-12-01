@@ -28,6 +28,13 @@ export type Message = {
   unavailableAttachmentPlaceholder?: boolean;
   attachmentEnvelope?: boolean;
 };
+export type RecordedTurn = {
+  turnId: string;
+  status: "started" | "activity" | "completed" | "failed" | "interrupted";
+  at: number;
+  startedAt?: number;
+  action?: "message" | "command" | "tool" | "file" | "delegation";
+};
 export type TurnTiming = {
   turnId: string | null;
   status: string;
@@ -59,6 +66,7 @@ export type History = {
   recentTurns?: { id: string; status: string }[];
   pocketContent?: PocketContent | null;
   turnTiming?: TurnTiming | null;
+  recordedTurn?: RecordedTurn;
   runtimeActivity?: RuntimeActivity | null;
   stopRequest?: StopReceipt | null;
   queuePaused?: { stopId: string } | null;
@@ -97,6 +105,7 @@ export type SavedTranscript = {
   messages: Message[];
   hasMore?: boolean;
   turnTiming?: TurnTiming | null;
+  recordedTurn?: RecordedTurn;
   turnFailures?: TurnFailure[];
   checkedAt: number;
   readObservation?: ReadObservation | null;

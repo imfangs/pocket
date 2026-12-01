@@ -354,3 +354,29 @@ for (const engine of engines) test(`${engine}: short running work has a keyboard
       assert.equal(h.calls.filter(call => call.method !== 'GET' && call.path !== '/api/sync').length, 0);
     }, record: result => results.push(result),
   }));
+
+for (const engine of engines) {
+  test(`${engine}: recorded turn activity and its end are visible without implying live control`, { timeout: 45000 }, async t => {
+    const h = await createHarness(engine); t.after(() => h.close());
+    const at = Date.now() - 6000, turnId = 'e1111111-1111-4111-8111-111111111111';
+    const unavailable = { source: 'rollout', runtime: 'unavailable', canSend: false, canStop: false, activeTurnId: null };
+    function stored(status, when, action) {
+      const recordedTurn = { turnId, status, at: when, ...(action ? { action } : {}) };
+      h.patchHistory(ids.regular, { ...unavailable, recordedTurn });
+      h.patchTranscript(ids.regular, { recordedTurn });
+    }
+    stored('activity', at, 'command');
+    const page = await h.open(), mark = page.locator('.recorded-turn-status');
+    await mark.getByText(/命令执行结束/).waitFor();
+    assert.equal(await mark.locator('time').getAttribute('datetime'), new Date(at).toISOString());
+    assert.equal(await page.locator('.conversation-working-dots:visible,.runtime-active:visible,.stop-execution button:visible').count(), 0);
+    stored('completed', at + 2000);
+    await nativeRefresh(page);
+    await mark.getByText(/轮次完成/).waitFor();
+    assert.equal(await mark.locator('time').getAttribute('datetime'), new Date(at + 2000).toISOString());
+    h.patchHistory(ids.regular, { ...unavailable });
+    h.patchTranscript(ids.regular, {});
+    await nativeRefresh(page); await mark.waitFor({ state: 'detached' });
+    assert.deepEqual(h.errors, []);
+  });
+}

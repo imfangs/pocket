@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, statSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, statSync, readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createECDH, randomBytes } from 'node:crypto';
@@ -8,6 +9,7 @@ import webpush from 'web-push';
 import { NavigatorStore } from '../server/store.mjs';
 import { AccessControl } from '../server/auth.mjs';
 import { Notifications, validateSubscription, notificationTitle } from '../server/notifications.mjs';
+import { RECORDED_TERMINALS } from '../server/recorded-turn.mjs';
 const id = 'aaaaaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaaa';
 function subscription(endpoint = 'https://web.push.apple.com/fixture') {
   const key = createECDH('prime256v1'); key.generateKeys();
@@ -137,4 +139,299 @@ test('direct and queued HTTP sends register notification tracking without openin
  assert.equal(connection.status,'connected');
  assert.equal((await post(`/api/tasks/${id}/outbox/${qid}/send`,{expectedRevision:0})).status,'accepted');assert.equal(read().turn,'accepted-turn');
  assert.equal(openThread.mock.callCount(),0);
+});
+
+const nativeA = '11111111-1111-7111-8111-111111111111';
+const nativeB = '22222222-2222-7222-8222-222222222222';
+const nativeRequest = '33333333-3333-7333-8333-333333333333';
+const recorded = (turnId,status,at,fields={}) => ({source:'rollout',runtime:'unavailable',
+  recordedTurn:{turnId,status,at,...fields}});
+
+test('verified saved start and activity transition once to a fresh native completion across source changes',async t=>{
+  const {service:s,store,state,desktop,options}=fixture(t);s.subscribe(subscription());
+  s.watch(id,recorded(nativeA,'started',state.now-5000));
+  state.now+=100;s.watch(id,recorded(nativeA,'activity',state.now,{action:'tool'}));
+  await s.deliver();assert.equal(state.sends.length,0);
+  state.now+=100;s.watch(id,recorded(nativeA,'completed',state.now));
+  s.watch(id,recorded(nativeA,'completed',state.now));await s.deliver();
+  const resumed=new Notifications(store,desktop,options);t.after(()=>resumed.stop());
+  resumed.watch(id,{source:'desktop',runtime:'active',latestTurnId:nativeA,latestTurnStatus:'inProgress'});
+  resumed.watch(id,{source:'desktop',runtime:'idle',latestTurnId:nativeA,latestTurnStatus:'completed'});
+  await resumed.deliver();
+  assert.deepEqual(state.sends.map(x=>JSON.parse(x[1]).body),['任务已完成']);
+});
+
+test('first saved terminal, wrong thread, stale, malformed, future and interrupted do not produce a terminal push',async t=>{
+  const {service:s,state}=fixture(t);s.subscribe(subscription());
+  s.watch(id,recorded(nativeA,'completed',state.now));
+  state.now+=20;
+  for(const value of [
+    {...recorded(nativeB,'completed',state.now),threadId:nativeA},
+    recorded(nativeB,'completed',state.now,{threadId:nativeA}),
+    {...recorded(nativeB,'completed',state.now),source:'unavailable'},
+    recorded(nativeB,'completed',state.now-21),recorded(nativeB,'completed',state.now+1),
+    recorded('unknown','completed',state.now),recorded(nativeB,'failed',state.now,{startedAt:state.now+1}),
+    {source:'rollout',recordedTurn:{turnId:nativeB,status:'completed'}},
+    recorded(nativeB,'interrupted',state.now),recorded(nativeB,'completed',state.now+1)
+  ]) s.watch(id,value);
+  state.now+=5;s.watch(id,recorded(nativeB,'completed',state.now));
+  state.now+=700000;s.watch(id,recorded(nativeRequest,'failed',state.now-650000));
+  await s.deliver();assert.equal(state.sends.length,0);
+});
+
+test('leaving immediately after a single queued input requires its exact receipt and native end, across offline reads and restart',async t=>{
+  const {service:s,state,store,desktop,options}=fixture(t);s.subscribe(subscription());
+  s.followNativeSubmission(id,nativeRequest,state.now);
+  const receipt={requestId:nativeRequest,status:'unknown'};
+  const checks=[];desktop.officialQueue={check:async(threadId,requestId)=>{checks.push([threadId,requestId]);return receipt;}};
+  state.history=recorded(nativeA,'completed',state.now-100);
+  state.now+=11000;await s.tick();assert.equal(checks.length,0);assert.equal(state.sends.length,0);
+  state.now+=11000;state.history=recorded(nativeA,'failed',state.now);await s.tick();
+  assert.deepEqual(checks,[[id,nativeRequest]]);assert.equal(state.sends.length,0);
+  Object.assign(receipt,{status:'accepted',turnId:nativeB});
+  state.now+=11000;await s.tick();assert.equal(state.sends.length,0,'another turn cannot satisfy this submission');
+  state.history={source:'unavailable'};state.now+=11000;await s.tick();assert.equal(state.sends.length,0);
+  s.stop();const resumed=new Notifications(store,desktop,options);t.after(()=>resumed.stop());
+  state.now+=11000;state.history=recorded(nativeB,'failed',state.now);await resumed.tick();
+  assert.deepEqual(state.sends.map(x=>JSON.parse(x[1]).body),['任务执行失败']);
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM push_native_submissions').get().n,0);
+  state.now+=11000;await resumed.tick();assert.equal(state.sends.length,1);
+});
+
+test('a queued native submission can be confirmed by the original live owner, with no browser history read',async t=>{
+  const {service:s,state,desktop}=fixture(t);s.subscribe(subscription());s.followNativeSubmission(id,nativeRequest,state.now);
+  desktop.officialQueue={check:async(threadId,requestId)=>({threadId,requestId,status:'accepted',turnId:nativeA})};
+  state.now+=11000;state.history={source:'desktop',runtime:'idle',latestTurnId:nativeA,latestTurnStatus:'completed'};
+  await s.tick();assert.equal(state.sends.length,1);
+  state.now+=11000;state.history=recorded(nativeA,'completed',state.now-11000);await s.tick();
+  assert.equal(state.sends.length,1);
+});
+
+test('rollout events, including an end, preserve pending owner attention and leave its retry for an owner read',async t=>{
+  const {service:s,state,store}=fixture(t);s.subscribe(subscription());s.watch(id,state.history);
+  const waiting={...state.history,asyncQuestions:[{key:'answer'}],pendingRequests:[{key:'approval'}]};
+  s.watch(id,waiting);state.history={source:'rollout'};await s.deliver();
+  state.now+=100;state.history=recorded(nativeA,'completed',state.now);
+  s.watch(id,state.history);await s.deliver();
+  assert.deepEqual(state.sends.map(x=>JSON.parse(x[1]).body),['任务已完成']);
+  const owner=JSON.parse(store.db.prepare('SELECT state FROM push_watches WHERE thread_id=?').get(id).state);
+  assert.deepEqual(owner.requests,['answer','approval']);
+  assert.equal(store.db.prepare("SELECT count(*) AS n FROM push_deliveries WHERE kind='attention' AND status='pending'").get().n,2);
+  state.now+=31000;state.history=waiting;await s.deliver();
+  assert.equal(state.sends.filter(x=>JSON.parse(x[1]).body==='任务需要你处理').length,2);
+});
+
+test('native tracking requires a subscribed device, ignores failed/shutdown reads and lets fresh queued checks retry',async t=>{
+  const {service:s,state,store,desktop}=fixture(t);
+  s.followNativeSubmission(id,nativeRequest,state.now);
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM push_watches').get().n,0);
+  s.subscribe(subscription());s.followNativeSubmission(id,nativeRequest,state.now);
+  state.now+=11000;state.history=recorded(nativeA,'completed',state.now);
+  desktop.officialQueue={check:async()=>{throw Error('offline')}};
+  await s.tick();assert.equal(state.sends.length,0);
+  let resolve;let signal;
+  const started=new Promise(done=>signal=done);
+  desktop.officialQueue={check:()=>new Promise(done=>{resolve=done;signal()})};
+  state.now+=11000;const attempt=s.tick();await started;s.stop();
+  resolve({requestId:nativeRequest,status:'accepted',turnId:nativeA});await attempt;
+  assert.equal(state.sends.length,0);
+  assert.equal(store.db.prepare('SELECT turn_id FROM push_native_submissions WHERE request_id=?').get(nativeRequest).turn_id,null);
+});
+
+test('an in-flight history read cannot overwrite a newer owner request or lose the later confirmed terminal',async t=>{
+  const {service:s,state,desktop,store}=fixture(t);s.subscribe(subscription());s.watch(id,state.history);state.now+=11000;
+  let resolveRead,begin;
+  const started=new Promise(done=>begin=done);
+  desktop.history=()=>new Promise(done=>{resolveRead=done;begin()});
+  const tick=s.tick();await started;
+  const waiting={...state.history,latestTurnId:nativeA,pendingRequests:[{key:'later'}]};
+  state.now++;s.watch(id,waiting);
+  desktop.history=async()=>waiting;
+  resolveRead({source:'desktop',runtime:'idle',latestTurnId:nativeB,latestTurnStatus:'completed',pendingRequests:[]});
+  await tick;
+  assert.deepEqual(JSON.parse(store.db.prepare('SELECT state FROM push_watches WHERE thread_id=?').get(id).state).requests,['later']);
+  assert.deepEqual(state.sends.map(row=>JSON.parse(row[1]).body),['任务需要你处理']);
+  state.now++;s.watch(id,recorded(nativeA,'completed',state.now));await s.deliver();
+  assert.deepEqual(state.sends.map(row=>JSON.parse(row[1]).body),['任务需要你处理','任务已完成']);
+});
+
+test('the original five-column watch table remains readable and writable and watch deletion clears the new state',t=>{
+  const {service:s,state,store}=fixture(t);s.subscribe(subscription());
+  assert.equal(store.db.prepare('PRAGMA table_info(push_watches)').all().length,5);
+  const legacy=JSON.stringify({turn:nativeA,status:'inProgress',active:true,requests:['prior']});
+  store.db.prepare('INSERT INTO push_watches VALUES(?,?,?,?,?)').run(id,legacy,1000,state.now,state.now);
+  s.watch(id,{source:'rollout'});s.followNativeSubmission(id,nativeRequest,state.now);
+  assert.equal(store.db.prepare('SELECT state FROM push_watches WHERE thread_id=?').get(id).state,legacy);
+  store.db.prepare('DELETE FROM push_watches WHERE thread_id=?').run(id);
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM push_recorded_watches').get().n,0);
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM push_native_submissions').get().n,0);
+});
+
+test('a later turn finishing between checks cannot replace or hide the queued request’s own earlier terminal',async t=>{
+  const {service:s,state,store,desktop,options}=fixture(t);s.subscribe(subscription());
+  s.followNativeSubmission(id,nativeRequest,state.now);
+  const b=recorded(nativeB,'failed',state.now+200).recordedTurn;
+  const c=recorded(nativeA,'completed',state.now+350).recordedTurn;
+  state.now+=11000;
+  state.history={source:'rollout',runtime:'unavailable',recordedTurn:c,[RECORDED_TERMINALS]:[b,c]};
+  desktop.officialQueue={check:async(threadId,requestId)=>({threadId,requestId,status:'accepted',turnId:nativeB})};
+  s.stop();const restored=new Notifications(store,desktop,options);t.after(()=>restored.stop());
+  await restored.tick();
+  assert.deepEqual(state.sends.map(args=>JSON.parse(args[1]).body),['任务执行失败']);
+  state.now+=11000;await restored.tick();assert.equal(state.sends.length,1);
+});
+
+test('HTTP native queue submission is followed after the client leaves without a history read',async t=>{
+  const {makeApp}=await import('../server/index.mjs');
+  const directory=mkdtempSync(join(tmpdir(),'pocket-native-queue-notify-'));
+  let scheduler, offset=0;
+  const file=join(directory,'sessions','isolated-rollout.jsonl');
+  mkdirSync(join(directory,'sessions'));
+  const registration=new DatabaseSync(join(directory,'state_5.sqlite'));
+  registration.exec('CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT)');
+  registration.prepare('INSERT INTO threads VALUES(?,?)').run(id,file);registration.close();
+  const row=(type,payload,at)=>JSON.stringify({type,payload,timestamp:new Date(at).toISOString()});
+  const meta=row('session_meta',{id},Date.now());
+  writeFileSync(file,meta+'\n');
+  const sends=[], operations=[];
+  t.mock.method(Notifications.prototype,'start',function(){scheduler=this});
+  const app=makeApp({dataDir:directory,codexHome:directory,
+    openThread:async()=>{},desktopRequest:async()=>({ok:false,code:'desktop_unavailable',sent:false}),
+    readSource:()=>({threads:[{id,title:'Synthetic notification fixture',archived:false}],projects:[],sourceInfo:{}}),
+    notifications:{now:()=>Date.now()+offset,send:async(_device,payload)=>sends.push(JSON.parse(payload))},
+    officialQueue:{enabled:true,run:async payload=>{
+      operations.push(payload);
+      if(payload.operation==='probe')return {state:'available'};
+      if(payload.operation==='baseline')return {state:'available',baseline:{anchors:[],atStart:true}};
+      if(payload.operation==='add')return {state:'native_queued',queueId:nativeA};
+      return {state:'accepted',turnId:nativeB};
+    }}});
+  await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
+  t.after(async()=>{app.server.closeAllConnections();await new Promise(done=>app.server.close(done));rmSync(directory,{recursive:true,force:true});});
+  const base='http://127.0.0.1:'+app.server.address().port;
+  const auth={Authorization:'Bearer '+app.auth.localToken};
+  const catalog=await fetch(base+'/api/catalog',{headers:auth}).then(r=>r.json());
+  const post=(path,body)=>fetch(base+path,{method:'POST',headers:{...auth,Origin:base,'Content-Type':'application/json',
+    'X-Navigator-Token':catalog.csrfToken},body:JSON.stringify(body)});
+  assert.equal((await post('/api/notifications/subscription',subscription())).status,200);
+  const message={requestId:nativeRequest,text:'Synthetic queue notification fixture'};
+  const result=await (await post('/api/tasks/'+id+'/send',{...message,intent:'queue-and-open'})).json();
+  assert.equal(result.status,'native_queued');
+  app.server.closeAllConnections(); // No history or receipt reads by the client.
+  const terminalAt=Date.now();
+  writeFileSync(file,[meta,row('event_msg',{type:'task_started',turn_id:nativeB},terminalAt),
+    row('event_msg',{type:'task_complete',turn_id:nativeB},terminalAt),
+    row('event_msg',{type:'task_started',turn_id:nativeA},terminalAt),
+    row('event_msg',{type:'task_complete',turn_id:nativeA,error:{message:'synthetic failure'}},terminalAt),''].join('\n'));
+  offset+=11000;await scheduler.tick();
+  assert.deepEqual(operations.map(item=>item.operation),['probe','baseline','add','check']);
+  assert.ok(operations.filter(item=>item.operation==='check').every(item=>item.threadId===id && item.requestId===message.requestId && item.text===message.text));
+  assert.deepEqual(sends.map(p=>[p.threadId,p.body]),[[id,'任务已完成']]);
+  offset+=11000;await scheduler.tick();assert.equal(sends.length,1);
+});
+
+test('a same-ID resume removes a provisional terminal before an outstanding queue receipt is confirmed',async t=>{
+  const {service:s,state,desktop,store}=fixture(t);s.subscribe(subscription());
+  s.followNativeSubmission(id,nativeRequest,state.now);
+  let status='unknown';
+  desktop.officialQueue={check:async(_id,requestId)=>({requestId,status,turnId:nativeB})};
+  state.now+=11000;
+  const first=recorded(nativeB,'completed',state.now).recordedTurn;
+  state.history={source:'rollout',recordedTurn:first,[RECORDED_TERMINALS]:[first]};await s.tick();
+  assert.equal(state.sends.length,0);
+  status='accepted';state.now+=11000;
+  const c=recorded(nativeA,'completed',state.now).recordedTurn;
+  state.history={source:'rollout',recordedTurn:c,[RECORDED_TERMINALS]:[c]};
+  await s.tick();assert.equal(state.sends.length,0);
+  assert.equal(store.db.prepare('SELECT turn_id FROM push_native_submissions').get().turn_id,nativeB);
+  state.now+=11000;
+  const last=recorded(nativeB,'failed',state.now,{startedAt:first.at+100}).recordedTurn;
+  state.history={source:'rollout',recordedTurn:last,[RECORDED_TERMINALS]:[c,last]};
+  await s.tick();assert.deepEqual(state.sends.map(row=>JSON.parse(row[1]).body),['任务执行失败']);
+});
+
+test('a verified later start suppresses the unsent old completion for the same UUID',async t=>{
+  const {service:s,state,store}=fixture(t);s.subscribe(subscription());
+  s.watch(id,recorded(nativeA,'started',state.now));state.now++;
+  s.watch(id,recorded(nativeA,'completed',state.now));state.now++;
+  s.watch(id,recorded(nativeA,'started',state.now));await s.deliver();assert.equal(state.sends.length,0);
+  assert.equal(store.db.prepare('SELECT status FROM push_deliveries').get().status,'superseded');
+  state.now++;s.watch(id,recorded(nativeA,'completed',state.now));await s.deliver();
+  assert.deepEqual(state.sends.map(row=>JSON.parse(row[1]).body),['任务已完成']);
+});
+
+test('a queue-only watch never reports a different owner turn, but an existing open watch keeps its transitions',async t=>{
+  const {service:s,state,desktop}=fixture(t);s.subscribe(subscription());
+  const live=(turn,status)=>({source:'desktop',runtime:status==='inProgress'?'active':'idle',latestTurnId:turn,latestTurnStatus:status,pendingRequests:[]});
+  desktop.officialQueue={check:async(_id,requestId)=>({requestId,status:'accepted',turnId:nativeB})};
+  s.followNativeSubmission(id,nativeRequest,state.now);
+  state.now+=11000;state.history=live(nativeA,'inProgress');await s.tick();
+  state.now+=11000;state.history=live(nativeA,'completed');await s.tick();
+  state.now+=11000;state.history=recorded(nativeA,'completed',state.now);await s.tick();
+  assert.deepEqual(state.sends,[]);
+  state.now+=11000;state.history=live(nativeB,'completed');await s.tick();
+  assert.equal(state.sends.length,1);
+  s.watch(id,live(nativeA,'inProgress'));
+  s.followNativeSubmission(id,nativeA,state.now);
+  state.now++;state.history={...live(nativeA,'completed'),pendingRequests:[{key:'needs-input'}]};s.watch(id,state.history);
+  await s.deliver();assert.deepEqual(state.sends.map(row=>JSON.parse(row[1]).body),['任务已完成','任务已完成','任务需要你处理']);
+});
+
+test('explicitly opening a previously queue-only watch starts ordinary watching without replaying previous activity',async t=>{
+  const {service:s,state}=fixture(t);s.subscribe(subscription());s.followNativeSubmission(id,nativeRequest,state.now);
+  state.history={source:'desktop',runtime:'active',latestTurnId:nativeA,latestTurnStatus:'inProgress'};
+  state.now+=11000;await s.tick();
+  s.watch(id,{...state.history,runtime:'idle',latestTurnStatus:'completed'});await s.deliver();assert.equal(state.sends.length,0);
+  state.now++;s.watch(id,state.history);
+  state.now++;s.watch(id,{...state.history,runtime:'idle',latestTurnStatus:'completed'});await s.deliver();assert.equal(state.sends.length,1);
+});
+
+test('revoking a second endpoint while the first push is in flight prevents the queued send to that device',async t=>{
+  const {service:s,state}=fixture(t);
+  const first=subscription('https://web.push.apple.com/first'),second=subscription('https://web.push.apple.com/second');
+  s.subscribe(first);s.subscribe(second);s.watch(id,state.history);
+  s.watch(id,{...state.history,latestTurnStatus:'completed'});
+  let start,finish;
+  const inflight=new Promise(resolve=>start=resolve);
+  const deliveries=[];s.send=async sub=>{deliveries.push(sub.endpoint);if(deliveries.length===1){start(sub.endpoint);await new Promise(done=>finish=done)}};
+  const send=s.deliver();const arrived=await inflight;const revoked=arrived===first.endpoint?second:first;
+  s.unsubscribe(revoked.endpoint);finish();await send;
+  assert.deepEqual(deliveries,[arrived]);assert.equal(s.subscriptionState(revoked.endpoint).enabled,false);
+});
+
+test('an expired binding starts a fresh eligibility window while a valid renewal preserves its original window',async t=>{
+  const {service:s,state,store}=fixture(t);const old=subscription('https://web.push.apple.com/renewed');
+  s.subscribe(old);state.now+=30*86400000+1;
+  assert.equal(s.subscriptionState(old.endpoint).enabled,false);
+  const active=subscription('https://web.push.apple.com/active');
+  s.subscribe(active);s.watch(id,{source:'rollout'});const activeStart=state.now;
+  state.now+=100;const terminal=recorded(nativeA,'completed',state.now);
+  state.now+=100;s.subscribe(old);s.subscribe(active);
+  assert.deepEqual(store.db.prepare('SELECT created_at FROM push_devices ORDER BY created_at').all().map(row=>row.created_at),[activeStart,state.now]);
+  s.watch(id,terminal);await s.deliver();
+  assert.deepEqual(state.sends.map(row=>row[0].endpoint),[active.endpoint]);
+});
+
+test('a gone response from an old in-flight binding cannot delete the endpoint’s replacement keys or its current job',async t=>{
+  const {service:s,state}=fixture(t);const binding=subscription();
+  s.subscribe(binding);s.watch(id,state.history);s.watch(id,{...state.history,latestTurnStatus:'completed'});
+  let start,fail;const inFlight=new Promise(done=>start=done);
+  s.send=async()=>{start();await new Promise((_done,reject)=>fail=reject)};
+  const sending=s.deliver();await inFlight;
+  state.now++;const replacement=subscription(binding.endpoint);s.subscribe(replacement);
+  fail({statusCode:410});await sending;
+  assert.equal(s.subscriptionState(replacement.endpoint).enabled,true);
+  assert.equal(JSON.parse(s.devices()[0].subscription).keys.p256dh,replacement.keys.p256dh);
+});
+
+test('a same-millisecond rebind with the same keys keeps its new event even if an old send returns 410',async t=>{
+  const {service:s,state,store}=fixture(t);const device=subscription();
+  s.subscribe(device);s.watch(id,state.history);s.watch(id,{...state.history,latestTurnStatus:'completed'});
+  let start,fail;const inFlight=new Promise(done=>start=done);
+  s.send=async()=>{start();await new Promise((_done,reject)=>fail=reject)};
+  const sending=s.deliver();await inFlight;
+  s.unsubscribe(device.endpoint);s.subscribe(device);s.enqueue(id,'completed',state.history.latestTurnId);
+  fail({statusCode:410});await sending;
+  assert.equal(s.subscriptionState(device.endpoint).enabled,true);
+  assert.equal(store.db.prepare('SELECT status FROM push_deliveries').get().status,'pending');
 });

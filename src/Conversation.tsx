@@ -28,6 +28,7 @@ import { isMessageReadingProtected, useProgressMessages } from "./useProgressMes
 import { rememberHistory, rememberTranscript, startConnectionFeed, startConversationFeed, startTranscriptFeed } from "./conversationFeed";
 import type { History, HistoryCache, SavedTranscript, Message } from "./conversationFeed";
 import { displayConversation } from "./transcript";
+import RecordedTurnStatus from "./RecordedTurnStatus";
 import { renderMessageKey } from "./displayMessageIdentity";
 import { useConversationReadModel } from "./useConversationReadModel";
 import { canAdoptReadingPreview } from "./conversationReadModel";
@@ -1093,6 +1094,8 @@ export default function Conversation({
         <CodexQueueReceipts {...codexQueue} items={codexQueue.items.filter(row =>
           !submitted.some(item => item.requestId === row.requestId && item.nativeDelivery && !item.dismissed && !item.echoed))}
           messages={shownMessages} online={online} canOpenOnMac={canOpenOnMac} />
+        {!(activityTurn && activityAvailable) && !showingDiskPreview && !thread.missing && !thread.sourceExcluded && <RecordedTurnStatus
+          history={networkObserved.current.history ? history : null} transcript={networkObserved.current.transcript ? transcript : null} />}
         {activityTurn && activityAvailable && <ConversationActivity key={activityKey} turnId={activityTurn} working={working}
           feedbackAt={activityFeedbackAt} authorityAt={activityAuthorityAt} refresh={load}
           onLayoutChange={prepareActivityLayout} onAuthorityChange={receiveRunAuthority} />}

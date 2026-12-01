@@ -5,6 +5,8 @@ import {
   readSync,
   fstatSync,
   realpathSync,
+  statSync,
+  constants as fsConstants,
 } from "node:fs";
 import { join, isAbsolute, sep } from "node:path";
 import { createHash } from "node:crypto";
@@ -14,6 +16,7 @@ import { historyMessageProjection } from './history-message.mjs';
 import { HistoryRecordBuffer, MAX_MEDIA_RECORD, MEDIA_PROJECTION_THRESHOLD, RECENT_BYTES, originalBoundaryResponse } from './history-inline-media.mjs';
 import { turnFailureFromError } from '../shared/turn-failure.mjs';
 import { userAttachmentEnvelope } from '../shared/user-attachment-envelope.mjs';
+import { RecordedTurnReader, RECORDED_TERMINALS } from './recorded-turn.mjs';
 
 const injectedKinds = new Set([
   "agents_md.instructions", "environments.environment_context", "hooks.additional_context",
@@ -87,7 +90,8 @@ export function parseHistoryLines(text, startOffset = 0) {
   return parseHistory(text, startOffset).messages;
 }
 
-export function parseHistory(text, startOffset = 0, recovered = null) {
+export function parseHistory(text, startOffset = 0, recovered = null, threadId = null) {
+  const observations = threadId ? new RecordedTurnReader(threadId) : null;
   const messages = [];
   const contentVersions = new Map();
   const turns = new Map();
@@ -104,6 +108,7 @@ export function parseHistory(text, startOffset = 0, recovered = null) {
     try {
       const record = JSON.parse(line),
         item = record.payload;
+      if (!fromRecovery && index < lines.length - 1) observations?.observe(record);
       const lifecycleType = item?.type === "turn_started" ? "task_started" : item?.type === "turn_complete" ? "task_complete" : item?.type;
       const timestamp = Date.parse(record.timestamp);
       if (Number.isFinite(timestamp)) observedAt = timestamp;
@@ -209,10 +214,12 @@ export function parseHistory(text, startOffset = 0, recovered = null) {
       : { known: false };
   return { messages: visible, hasMore: budgetTruncated || textMessages.length > visible.length, lastMessageAt, [POCKET_CONTENT]: content,
     turnFailures: [...failures.values()].slice(-30),
+    ...(observations?.value && { recordedTurn: observations.value }),
+    ...(observations && !observations.invalid && { [RECORDED_TERMINALS]: observations.terminals }),
     turnTiming: latestTurnId ? { ...turns.get(latestTurnId), observedAt } : null };
 }
 
-function openHistorySource(codexHome, threadId) {
+export function registeredRolloutPath(codexHome, threadId) {
   const db = new DatabaseSync(join(codexHome, "state_5.sqlite"), {
     readOnly: true,
   });
@@ -225,19 +232,42 @@ function openHistorySource(codexHome, threadId) {
     db.close();
   }
   if (!row?.rollout_path) throw new AppError("暂时没有可读取的会话历史", 404);
+  return isAbsolute(row.rollout_path) ? row.rollout_path : join(realpathSync(codexHome), row.rollout_path);
+}
+
+// An unchanged open file can survive rename, unlink, re-registration or a
+// switch from the compressed fallback to the original. Verify the selected
+// name and file version again before exposing the dated observation.
+export function currentRecordedHistory(codexHome, threadId, data) {
+  if (!data.recordedTurn && !data[RECORDED_TERMINALS]) return data;
+  const source = data[POCKET_CONTENT]?.source;
+  try {
+    const requested = registeredRolloutPath(codexHome, threadId);
+    let file;
+    try { file = realpathSync(requested); }
+    catch (error) {
+      if (error.code !== 'ENOENT' || requested.endsWith('.zst')) throw error;
+      file = realpathSync(requested + '.zst');
+    }
+    const stat = statSync(file, { bigint: true });
+    if (file === source?.file && stat.isFile() && contentFileVersion(stat) === source.version &&
+        stat.ctimeNs === data[POCKET_CONTENT]?.recordedCtimeNs) return data;
+  } catch { /* The historical messages can still be read without this observation. */ }
+  const { recordedTurn: ignored, [RECORDED_TERMINALS]: discarded, ...rest } = data;
+  return rest;
+}
+
+function openHistorySource(codexHome, threadId) {
   const home = realpathSync(codexHome);
-  const file = realpathSync(
-    isAbsolute(row.rollout_path)
-      ? row.rollout_path
-      : join(home, row.rollout_path),
-  );
+  const file = realpathSync(registeredRolloutPath(codexHome, threadId));
   if (
     !["sessions", "archived_sessions"].some((dir) =>
       file.startsWith(join(home, dir) + sep),
     )
   )
     throw new AppError("会话历史位置不在允许的来源目录", 403);
-  const fd = openSync(file, "r");
+  if (file.endsWith('.zst')) throw Object.assign(new AppError('会话历史需要解压读取', 409), { code: 'HISTORY_SOURCE_COMPRESSED' });
+  const fd = openSync(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd, { bigint: true });
     if (!stat.isFile()) throw new AppError("会话历史不是普通文件", 403);
@@ -263,6 +293,8 @@ export function readHistorySourceVersion(codexHome, threadId) {
     return createHash("sha256").update(JSON.stringify([stat.dev, stat.ino, stat.size, stat.mtimeNs].map(String))).digest("hex");
   } finally { closeSync(fd); }
 }
+
+export const historyMayBeCompressed = error => error?.code === 'ENOENT' || error?.code === 'HISTORY_SOURCE_COMPRESSED';
 
 // A recent read normally costs only the tail. If it cut through an oversized
 // native image record, inspect just that physical record and at most its
@@ -323,10 +355,11 @@ export function readPersistedHistory(codexHome, threadId) {
     const recovered = start && buffer[0] !== 10 ? recoverBoundary(fd, file, stat, readStart, offset) : null;
     const after = fstatSync(fd, { bigint: true });
     const stable = stat.ctimeNs === after.ctimeNs && contentFileVersion(stat) === contentFileVersion(after);
-    const parsed = parseHistory(text, offset, stable ? recovered : null);
+    const parsed = parseHistory(text, offset, stable ? recovered : null, stable ? threadId : null);
     const content = stable ? contentEvidence(parsed[POCKET_CONTENT], file, contentFileVersion(stat))
       : contentEvidence({ known: false }, file, contentFileVersion(stat));
-    return {
+    if (parsed[RECORDED_TERMINALS]) content.recordedCtimeNs = stat.ctimeNs;
+    return currentRecordedHistory(codexHome, threadId, {
       source: "rollout",
       ...parsed,
       [POCKET_CONTENT]: content,
@@ -334,7 +367,7 @@ export function readPersistedHistory(codexHome, threadId) {
       runtime: "unavailable",
       canSend: false,
       hint: "历史已载入，连接后可发送。",
-    };
+    });
   } finally {
     closeSync(fd);
   }

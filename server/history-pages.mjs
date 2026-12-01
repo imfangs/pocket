@@ -1,6 +1,7 @@
 import { Worker } from 'node:worker_threads';
 import { AppError } from './store.mjs';
 import { POCKET_CONTENT, contentEvidence } from './pocket-content.mjs';
+import { RECORDED_TERMINALS } from './recorded-turn.mjs';
 
 const cancelled = () => Object.assign(new AppError('会话历史读取已取消', 499), { name: 'AbortError', code: 'HISTORY_SOURCE_ABORTED' });
 
@@ -106,9 +107,11 @@ export class HistoryPageReader {
       if (!error) {
         // Worker transports cannot carry Symbol keys. Rebuild fresh evidence
         // here, keeping the file path outside all JSON responses and caches.
-        if (job.kind === 'recent' && evidence)
+        if (job.kind === 'recent' && evidence) {
           data[POCKET_CONTENT] = { ...evidence.candidate,
             source: { ...job.observation.source, file: evidence.file, version: evidence.version } };
+          if (Array.isArray(evidence.terminals)) data[RECORDED_TERMINALS] = evidence.terminals;
+        }
       }
       this.settle(job, data, error ? new AppError(error.message, error.status) : undefined);
     });

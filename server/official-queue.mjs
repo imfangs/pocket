@@ -129,7 +129,11 @@ export class OfficialQueue {
         text=CASE WHEN ? THEN '' ELSE text END,revision=revision+1
         WHERE id=? AND status NOT IN ('accepted','rejected') AND (revision=? OR ?)`).run(
         status, queueId, turn, row.text_hash ?? textHash(row.text), Number(terminal(status)), row.id, row.revision, Number(status === 'accepted'));
-      if (!changed.changes || !row.attachment_ids) return;
+      if (!changed.changes) return;
+      // Register the new enqueue in the same commit, before the desktop opener.
+      // Receipt checks and old queued requests must not create a new watch.
+      if (fromAdd && status === 'native_queued') this.onQueued?.(row.thread_id, row.id, row.created_at);
+      if (!row.attachment_ids) return;
       if (terminal(status))
         this.store.db.prepare("UPDATE dispatches SET status=?,turn_id=? WHERE id=? AND thread_id=? AND code='official_queue_owned' AND status='unknown'")
           .run(status, turn, row.id, row.thread_id);

@@ -32,6 +32,10 @@ Pocket reports an unavailable desktop connection and preserves the original requ
 
 ## Known product limits
 
+When the desktop's live connection is unavailable, the conversation can show the time and kind of the last activity that Codex recorded for a specific turn. A recorded completion, failure or interruption is displayed with its original time. Live controls still require a connection to the executor.
+
+With notifications enabled, Pocket can use a recorded completion or failure for a watched conversation. When a user sends through the official queue and immediately closes Pocket, the Mac can match the original request to its Codex turn before notifying. If a receipt or the matching end of that turn is missing, delivery can remain unconfirmed. The bounded history window and notification expiry apply. Push service acceptance and the alert appearing on a physical phone require separate verification.
+
 On a Mac with the official Codex queue enabled, **Send** and the first message of a newly created conversation can reach the original desktop when its live control connection is unavailable. A Mac advertising attachment support also accepts files and images uploaded to that conversation. After Codex acknowledges the enqueue, Pocket can ask the official app to open the chat. An older queue-only Mac may need the chat opened manually. A busy chat can wait until its current turn ends. Live steering, stopping and approvals each require their own working control channel.
 
 The native attachment route accepts up to 16 registered uploads, up to 20 MiB per file, with a combined limit of 20 MiB for images after conversion. Ordinary documents count toward the per-file and file-count limits. When a Mac supports upload reservations, the user can submit before uploads finish and leave the conversation. Completed uploads and a matching user item in the original Codex turn are reported separately.

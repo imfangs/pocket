@@ -101,3 +101,12 @@
   .conversation-working-dot { animation: none; transform: none; opacity: .7; }
   .conversation-activity-spinner { animation: none; }
 }
+
+.recorded-turn-status {
+  margin: 6px 0;
+  color: var(--muted);
+  text-align: center;
+  font-size: 12px;
+}
+
+.recorded-turn-status time { font-variant-numeric: tabular-nums; }
