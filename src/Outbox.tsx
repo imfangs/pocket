@@ -1,3 +1,4 @@
+import { QueueWithdrawalAction, withdrawalLabel, type WithdrawalFor } from "./QueueWithdrawalAction";
 import { t, useLocale } from "./i18n";
 import AutoTextarea from "./AutoTextarea";
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
@@ -23,7 +24,8 @@ type Action = "edit" | "save" | "cancel" | "send" | "check" | "resume";
 type OutboxError = { status: QueuedMessage["status"]; revision: number; failure: unknown };
 const matchesError = (error: OutboxError, item: QueuedMessage) => error.status === item.status && error.revision === item.revision;
 const outboxKey = (item: QueuedMessage) => item.id;
-export default function Outbox({ threadId, items, paused, disabled, allowSend, connectionPending, refresh, drafts, submissions, uploadActions, onActivity, onAccepted, onAttachmentRecovery, suppressNetworkErrors = false, exitIds = NO_HANDOFF_IDS, explicitExitIds = NO_HANDOFF_IDS, inlineTargets, focusRoot }: {
+export default function Outbox({ withdrawalFor, threadId, items, paused, disabled, allowSend, connectionPending, refresh, drafts, submissions, uploadActions, onActivity, onAccepted, onAttachmentRecovery, suppressNetworkErrors = false, exitIds = NO_HANDOFF_IDS, explicitExitIds = NO_HANDOFF_IDS, inlineTargets, focusRoot }: {
+  withdrawalFor?: WithdrawalFor;
   threadId: string;
   items: QueuedMessage[];
   paused?: { stopId: string } | null;
@@ -269,9 +271,10 @@ export default function Outbox({ threadId, items, paused, disabled, allowSend, c
         const target = inlineTargets?.get(item.id);
         if (inlineTargets && !target) return null;
         const accepted = item.status === "accepted" || acceptedItems.has(item.id);
-        const uploadPending = !accepted && pendingSubmittedUpload(item);
+        const withdraw = withdrawalFor?.(item.id);
+        const uploadPending = !withdraw?.receipt && !accepted && pendingSubmittedUpload(item);
         const uploadUnknown = uploadPending && submittedUploadNeedsCheck(item);
-        const mutable = !accepted && !item.nativeStatus && ["queued", "rejected", "editing"].includes(item.status);
+        const mutable = !withdraw?.receipt && !accepted && !item.nativeStatus && ["queued", "rejected", "editing"].includes(item.status);
         const error = errors.get(item.id);
         const showError = !accepted && error && matchesError(error, item) && items.some(current => current.id === item.id) &&
           !(suppressNetworkErrors && isNetworkError(error.failure));
@@ -285,13 +288,14 @@ export default function Outbox({ threadId, items, paused, disabled, allowSend, c
           {uploadPending && <SubmittedUploadDetails items={item.attachmentUploads} />}
           {item.nativeDelivery && !item.nativeStatus && item.status === "queued" && <small>{t("附件上传后发往 Codex")}</small>}
           <div className="outbox-actions">
-            <small>{accepted ? t("已发送") : item.status === "unknown" ? t("结果待确认，不会自动重发") :
+            <small>{withdrawalLabel(withdraw?.receipt) ?? (accepted ? t("已发送") : item.status === "unknown" ? t("结果待确认，不会自动重发") :
               item.status === "rejected" && item.code === "attachment_native_size_limit" ? t("图片合计超过此 Mac 的发送上限，可取消后分开发送。") :
               item.nativeStatus === "native_queued" ? t("已加入 Codex 队列，等待桌面接收") : uploadPending ? uploadUnknown ? t("上传结果待核对")
               : item.uploadProgress?.status === "failed" ? t("附件上传未完成") : t("上传中 {{uploaded}}/{{total}}", { uploaded: item.uploadProgress?.uploaded ?? 0, total: item.uploadProgress?.total ?? 0 })
               : busy === item.id || item.status === "pending" ? t("正在提交…") :
               item.status === "editing" ? editing?.id === item.id ? t("编辑中，已暂停发送") : t("已暂停") :
-              item.status === "rejected" ? t("发送未完成，可编辑后重试") : paused ? t("已暂停") : t("排队中")}</small>
+              item.status === "rejected" ? t("发送未完成，可编辑后重试") : paused ? t("已暂停") : t("排队中"))}</small>
+            <QueueWithdrawalAction action={withdraw} />
             {editing?.id === item.id ? <>
               <button disabled={!!busy || disabled || (!text.trim() && !item.attachments?.length)} onClick={() => void act(item, "save")}>{paused ? t("保存并保持暂停") : t("保存并排队")}</button>
               <button disabled={!!busy} onClick={() => discardEdit(item)}>{t("放弃修改")}</button>
@@ -306,7 +310,7 @@ export default function Outbox({ threadId, items, paused, disabled, allowSend, c
               <button data-outbox-action="edit" aria-label={t(item.status === "editing" ? "继续编辑第 {{index}} 条待发消息" : "编辑第 {{index}} 条待发消息", { index: index + 1 })} disabled={!!busy || disabled} onClick={() => void act(item, "edit")}>{item.status === "editing" ? t("继续编辑") : t("编辑")}</button>
               <button aria-label={t("删除第 {{value1}} 条待发消息", { value1: index + 1 })} disabled={!!busy || disabled} onClick={() => void act(item, "cancel")}>{t("删除")}</button>
               <button aria-label={t(item.status === "editing" ? "恢复排队第 {{index}} 条消息" : "直接发送第 {{index}} 条消息", { index: index + 1 })} disabled={!!busy || disabled || (!allowSend && item.status !== "editing")} onClick={() => void act(item, item.status === "editing" ? "resume" : "send")}>{item.status === "editing" ? t("恢复排队") : t("直接发送")}</button>
-            </> : <button disabled={!!busy || disabled} onClick={() => void act(item, "check")}>{t("核对状态")}</button>}
+            </> : !withdraw?.receipt && <button disabled={!!busy || disabled} onClick={() => void act(item, "check")}>{t("核对状态")}</button>}
           </div>
           {inlineTargets && item.id === firstInline && paused && <button className="resume-queue" disabled={disabled || !!busy || !allowSend} onClick={() => void resumeQueue()}>{t("恢复排队")}</button>}
           {showError && <p className="receipt-action-error" role="alert">{t(readableRequestError(error.failure))}</p>}

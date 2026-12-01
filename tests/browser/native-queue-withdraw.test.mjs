@@ -1,0 +1,142 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHarness, engines, ids } from './fixture.mjs';
+
+const original='a7100000-0000-4000-8000-000000000031';
+const turnId='a7100000-0000-4000-8000-000000000032';
+const offline={source:'rollout',runtime:'unavailable',canSend:false,canAttemptSend:false};
+const text='Original queued input';
+for (const engine of engines) {
+  test(`${engine}: native withdrawal keeps the draft, refuses a mismatched receipt and recovers the same operation across refresh`,{timeout:35000},async t=>{
+    const h=await createHarness(engine,{width:390});t.after(()=>h.close());h.patchHistory(ids.regular,offline);
+    const writes=[],reads=[];let allowRead=false;
+    await h.route('**/codex-queue**',async route=>{
+      const req=route.request(),path=new URL(req.url()).pathname;
+      const json=value=>route.fulfill({json:value});
+      const row={requestId:original,text,status:'native_queued',withdrawRevision:7};
+      if(path.endsWith('/codex-queue'))return json({available:true,canWithdrawOwnQueued:true,items:[row]});
+      if(path.endsWith('/withdraw') && req.method()==='POST'){
+        const body=req.postDataJSON();writes.push(body);
+        assert.deepEqual(Object.keys(body).sort(),['expectedRevision','operationId']);
+        assert.equal(body.expectedRevision,7);assert.match(body.operationId,/^[a-f\d-]{36}$/i);
+        assert.ok(path.endsWith('/'+original+'/withdraw'));return route.abort('failed');
+      }
+      if(path.includes('/withdrawals/')){
+        reads.push(path);assert.ok(path.endsWith('/'+original+'/withdrawals/'+writes[0].operationId));
+        return json({originalRequestId:allowRead?original:turnId,operationId:writes[0].operationId,status:'withdrawn'});
+      }
+      return json(row);
+    });
+    const page=await h.open(), row=page.locator('[data-codex-request="'+original+'"]');
+    const input=page.getByRole('textbox',{name:'发送消息',exact:true});await input.fill('Independent next draft');
+    await row.getByRole('button',{name:'撤回',exact:true}).click();
+    await row.getByText('撤回结果待核对',{exact:true}).waitFor();
+    await row.getByRole('button',{name:'核对撤回',exact:true}).click();
+    assert.equal(await row.getByText('已撤回',{exact:true}).count(),0);
+    assert.equal(await input.inputValue(),'Independent next draft');
+    await input.fill('');allowRead=true;await page.reload();await row.getByText('已撤回',{exact:true}).waitFor();
+    assert.equal(writes.length,1);assert.ok(reads.length>=2);
+    assert.equal(await row.getByRole('button',{name:'撤回',exact:true}).count(),0);
+    assert.equal(await row.getByText('已加入 Codex 队列，等待桌面接收').count(),0);
+    assert.deepEqual(h.errors,[]);assert.deepEqual(h.unexpected,[]);
+  });
+  test(`${engine}: older services and unrelated receipts cannot grant withdrawal; accepted input reports the race`,{timeout:35000},async t=>{
+    const h=await createHarness(engine,{width:390});t.after(()=>h.close());h.patchHistory(ids.regular,offline);
+    let capable=false,showRevision=true,operation;const writes=[];
+    await h.route('**/codex-queue**',async route=>{
+      const req=route.request(),path=new URL(req.url()).pathname;
+      const json=value=>route.fulfill({json:value});
+      const row={requestId:original,text,status:'native_queued',...(showRevision?{withdrawRevision:0}:{}),...(operation?{withdrawal:operation}:{})};
+      if(path.endsWith('/codex-queue'))return json({available:true,...(capable?{canWithdrawOwnQueued:true}:{}),items:[row]});
+      if(req.method()==='POST'){const body=req.postDataJSON();writes.push(body);operation={originalRequestId:original,operationId:body.operationId,status:'not_removed',code:'already_consumed',turnId};return json(operation);}
+      return json(row);
+    });
+    const page=await h.open(),row=page.locator('[data-codex-request="'+original+'"]');await row.waitFor();
+    const button=row.getByRole('button',{name:'撤回',exact:true});assert.equal(await button.count(),0);
+    capable=true;showRevision=false;await page.reload();await row.waitFor();assert.equal(await button.count(),0);
+    showRevision=true;await page.reload();await button.click();
+    await row.getByText('原会话已接收，未能撤回',{exact:true}).waitFor();
+    assert.equal(await row.getByText('已撤回',{exact:true}).count(),0);assert.equal(writes.length,1);
+    await page.reload();await row.getByText('原会话已接收，未能撤回',{exact:true}).waitFor();assert.equal(writes.length,1);
+    assert.deepEqual(h.errors,[]);assert.deepEqual(h.unexpected,[]);
+  });
+}
+
+for (const engine of engines) {
+  test(`${engine}: a late withdrawal response stays on its original machine and the new machine never posts`,{timeout:35000},async t=>{
+    const h=await createHarness(engine,{width:390});t.after(()=>h.close());
+    const writes=[],checked=[];let entered,release;
+    const arrived=new Promise(done=>entered=done),gate=new Promise(done=>release=done);t.after(release);
+    await h.route('**/codex-queue**',async route=>{
+      const req=route.request(),path=new URL(req.url()).pathname,remote=path.includes('/machines/wandou/');
+      const headers={'X-Pocket-Machine':remote?'wandou':'ged'};
+      const row={requestId:original,text:remote?'Other machine queued text':text,status:'native_queued',withdrawRevision:3};
+      if(path.endsWith('/codex-queue'))return route.fulfill({headers,json:{available:true,canWithdrawOwnQueued:true,items:[row]}});
+      if(req.method()==='POST'){
+        writes.push({path,...req.postDataJSON()});entered();await gate;
+        return route.fulfill({headers,json:{operationId:writes[0].operationId,originalRequestId:original,status:'withdrawn'}}).catch(()=>{});
+      }
+      if(path.includes('/withdrawals/')){checked.push(path);return route.fulfill({headers,json:{operationId:writes[0].operationId,originalRequestId:original,status:'withdrawn'}});}
+      return route.fulfill({headers,json:row});
+    });
+    const page=await h.open(),row=page.locator('[data-codex-request="'+original+'"]');
+    await row.getByRole('button',{name:'撤回',exact:true}).click();await arrived;
+    // Pocket protects in-flight writes on navigation; this user explicitly leaves the old machine.
+    page.removeAllListeners('dialog');
+    page.on('dialog',dialog=>{assert.equal(dialog.type(),'beforeunload');void dialog.accept()});
+    const initial=page.url(),remote=new URL(initial);remote.searchParams.set('machine','wandou');
+    await page.goto(remote.href);await row.getByText('Other machine queued text').waitFor();
+    release();await row.getByRole('button',{name:'撤回',exact:true}).waitFor();
+    assert.equal(await row.getByText('已撤回',{exact:true}).count(),0);
+    await page.goto(initial);await row.getByText('已撤回',{exact:true}).waitFor();
+    assert.equal(writes.length,1);assert.ok(!writes[0].path.includes('/wandou/'));
+    assert.ok(checked.length>0 && checked.every(path=>!path.includes('/wandou/')));
+    assert.deepEqual(h.errors,[]);assert.deepEqual(h.unexpected,[]);
+  });
+}
+
+for (const engine of engines) {
+  test(`${engine}: a positive original turn overrides a previously withdrawn UI when the native records conflict`,{timeout:30000},async t=>{
+    const h=await createHarness(engine);t.after(()=>h.close());h.patchHistory(ids.regular,offline);let operation,conflict=false,writes=0;
+    await h.route('**/codex-queue**',async route=>{
+      const req=route.request(),path=new URL(req.url()).pathname;
+      if(req.method()==='POST'){writes++;operation=req.postDataJSON().operationId;return route.fulfill({json:{operationId:operation,originalRequestId:original,status:'withdrawn'}})}
+      const withdrawal=operation?{operationId:operation,originalRequestId:original,...(conflict?
+        {status:'unknown',code:'conflicting_native_receipt',nativeDeleteConfirmed:true,turnId}:{status:'withdrawn'})}:null;
+      const row={requestId:original,text,status:conflict?'accepted':'native_queued',...(conflict?{turnId}:{}),...(withdrawal?{withdrawal}:{withdrawRevision:0})};
+      return route.fulfill({json:path.endsWith('/codex-queue')?{available:true,canWithdrawOwnQueued:true,items:[row]}:path.includes('/withdrawals/')?withdrawal:row});
+    });
+    const page=await h.open(),row=page.locator('[data-codex-request="'+original+'"]');
+    await row.getByRole('button',{name:'撤回',exact:true}).click();await row.getByText('已撤回',{exact:true}).waitFor();
+    conflict=true;await page.reload();
+    await row.getByText('原会话已接收这条消息，撤回回执与原消息冲突',{exact:true}).waitFor();
+    assert.equal(await row.getByRole('button',{name:'撤回',exact:true}).count(),0);
+    assert.equal(await row.getByText('已撤回',{exact:true}).count(),0);assert.equal(writes,1);
+    assert.deepEqual(h.errors,[]);assert.deepEqual(h.unexpected,[]);
+  });
+}
+
+for (const engine of engines) {
+  test(`${engine}: one withdrawal click automatically resolves a durable pending operation with spaced reads only`,{timeout:30000},async t=>{
+    const h=await createHarness(engine);t.after(()=>h.close());h.patchHistory(ids.regular,offline);
+    let operationId,posts=0;const readTimes=[];
+    await h.route('**/codex-queue**',async route=>{
+      const req=route.request(),path=new URL(req.url()).pathname;
+      const receipt=status=>({originalRequestId:original,operationId,status});
+      const row={requestId:original,text,status:'native_queued',...(operationId?{withdrawal:receipt('pending')}:{withdrawRevision:5})};
+      if(path.endsWith('/codex-queue'))return route.fulfill({json:{available:true,canWithdrawOwnQueued:true,items:[row]}});
+      if(req.method()==='POST'){posts++;operationId=req.postDataJSON().operationId;return route.fulfill({status:202,json:receipt('pending')})}
+      if(path.includes('/withdrawals/')){
+        assert.ok(path.endsWith('/'+original+'/withdrawals/'+operationId));readTimes.push(Date.now());
+        return route.fulfill({json:receipt(readTimes.length>=2?'withdrawn':'pending')});
+      }
+      return route.fulfill({json:row});
+    });
+    const page=await h.open(),row=page.locator('[data-codex-request="'+original+'"]');
+    await row.getByRole('button',{name:'撤回',exact:true}).click();
+    await row.getByText('已撤回',{exact:true}).waitFor({timeout:15000});
+    assert.equal(posts,1);assert.equal(readTimes.length,2);assert.ok(readTimes[1]-readTimes[0]>=1800);
+    assert.equal(await row.getByRole('button',{name:'撤回',exact:true}).count(),0);
+    assert.deepEqual(h.errors,[]);assert.deepEqual(h.unexpected,[]);
+  });
+}

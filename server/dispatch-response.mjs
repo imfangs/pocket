@@ -1,9 +1,10 @@
 // @ts-check
 // Let the original operation finish exactly once; HTTP waits only for a short
 // acknowledgement window. Subsequent requests read the same durable receipt.
+/** @typedef {import('../shared/submission-contracts.ts').DispatchReceiptIdentity | import('../shared/submission-contracts.ts').NativeWithdrawalReceipt} OperationReceipt */
 /**
- * @template {import('../shared/submission-contracts.ts').DispatchReceiptIdentity} T
- * @template {import('../shared/submission-contracts.ts').DispatchReceiptIdentity} R
+ * @template {OperationReceipt} T
+ * @template {OperationReceipt} R
  * @param {Promise<T>} operation The already-started original operation.
  * @param {() => R} receipt A read of that same durable request, never a replay.
  * @param {number} [waitMs]

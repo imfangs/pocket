@@ -38,6 +38,8 @@ With notifications enabled, Pocket can use a recorded completion or failure for 
 
 On a Mac with the official Codex queue enabled, **Send** and the first message of a newly created conversation can reach the original desktop when its live control connection is unavailable. A Mac advertising attachment support also accepts files and images uploaded to that conversation. After Codex acknowledges the enqueue, Pocket can ask the official app to open the chat. An older queue-only Mac may need the chat opened manually. A busy chat can wait until its current turn ends. Live steering, stopping and approvals each require their own working control channel.
 
+On a Mac that supports withdrawal, a Pocket message still waiting in the Codex queue offers **Withdraw**. Pocket keeps a separate receipt for the withdrawal. When the original conversation has already received the message, Pocket shows that outcome and preserves its turn. An uncertain withdrawal can be checked again with its original operation ID. A confirmed withdrawal releases that submission’s attachment claims and preserves the uploaded originals.
+
 The native attachment route accepts up to 16 registered uploads, up to 20 MiB per file, with a combined limit of 20 MiB for images after conversion. Ordinary documents count toward the per-file and file-count limits. When a Mac supports upload reservations, the user can submit before uploads finish and leave the conversation. Completed uploads and a matching user item in the original Codex turn are reported separately.
 
 - Pocket outbox and desktop queue are separate. An accepted submission is not proof that a model turn completed; unconfirmed results must be checked by the original request ID before replay.

@@ -1,7 +1,8 @@
 import type { AttachmentUploadManifestEntry } from "../shared/submission-contracts";
+import type { Withdrawal } from "./withdrawalReceipt.ts";
 import { validateAttachment } from "./attachments.ts";
 
-export type NativeUploadDelivery = { nativeDelivery?: "queue-and-open"; nativeStatus?: "pending" | "unknown" | "native_queued" | "accepted" | "rejected" };
+export type NativeUploadDelivery = { withdrawal?: Withdrawal; nativeDelivery?: "queue-and-open"; nativeStatus?: "pending" | "unknown" | "native_queued" | "accepted" | "rejected" };
 export type SubmissionReceipt = NativeUploadDelivery & {
   requestId: string;
   turnId?: string | null;

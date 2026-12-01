@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { readBridgeConfig } from './bridge-config.mjs';
 import { runBridge } from './bridge-process.mjs';
 import { AppError } from './store.mjs';
+import { NativeWithdrawals } from './native-withdrawals.mjs';
 import { MAX_ATTACHMENT_BYTES, messageFingerprint } from './attachments.mjs';
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -37,6 +38,7 @@ export class OfficialQueue {
   constructor(store, desktop, codexHome, { enabled = process.env.NAVIGATOR_OFFICIAL_QUEUE === '1', run = runOfficialQueue } = {}) {
     Object.assign(this, { store, desktop, codexHome, enabled, run });
     this.probes = new Map();
+    this.withdrawSupport = { supported:false, nextProbe:0 };
     this.checks = new Map();
     this.adding = new Set();
     const db = store.db;
@@ -61,6 +63,7 @@ export class OfficialQueue {
         migrate.run(textHash(row.text), row.id);
       }
     });
+    this.withdrawals = new NativeWithdrawals(this);
   }
   advertised(id) {
     return this.enabled || this.hasLedger && !!this.store.db.prepare('SELECT 1 FROM official_queue_items WHERE thread_id=? LIMIT 1').get(id);
@@ -74,9 +77,22 @@ export class OfficialQueue {
     const cached = this.probes.get(id);
     if (cached && cached.expires > Date.now()) return cached.result;
     if (this.probes.size >= 128) this.probes.delete(this.probes.keys().next().value);
-    const result = this.request('probe', id).then(reply => reply?.state === 'available');
-    this.probes.set(id, { result, expires: Date.now() + 30000 });
+    // The delete schema belongs to the installed signed binary, not to each
+    // thread. Recheck it on actual withdrawal regardless of this UI cache.
+    const inspectWithdrawal = Date.now() >= this.withdrawSupport.nextProbe;
+    if (inspectWithdrawal) this.withdrawSupport.nextProbe = Date.now()+30000;
+    const result = this.request('probe', id, inspectWithdrawal ? {inspectWithdrawal:true} : {}).then(reply => {
+      if (inspectWithdrawal) {
+        this.withdrawSupport.supported = reply?.state === 'available' && reply.canWithdrawOwnQueued === true;
+        this.withdrawSupport.nextProbe = Date.now() + (reply?.state === 'available' ? 300000 : 0);
+      }
+      return reply?.state === 'available';
+    });
+    this.probes.set(id, {result,expires:Date.now()+30000});
     return result;
+  }
+  supportsWithdrawal(id) {
+    return this.enabled && this.probes.get(id)?.expires > Date.now() && this.withdrawSupport.supported;
   }
   requireWritable(id, { ownsSending = false } = {}) {
     this.desktop.requireDispatchReady(id, { automatic: true, ownsSending });
@@ -90,14 +106,12 @@ export class OfficialQueue {
   receipt(row) {
     // A persisted claim with no running local add may have reached Codex before a restart.
     const status = row.status === 'pending' && !this.adding.has(row.id) ? 'unknown' : row.status;
-    return { requestId: row.id, text: row.text, status, ...(row.turn_id ? { turnId: row.turn_id } : {}),
+    return { requestId: row.id, text: row.text, status, ...this.withdrawals.fields(row,this.supportsWithdrawal(row.thread_id)), ...(row.turn_id ? { turnId: row.turn_id } : {}),
       ...(row.open_status ? { openStatus: row.open_status } : {}),
       ...(row.attachment_ids ? { attachmentIds:JSON.parse(row.attachment_ids) } : {}) };
   }
   async list(id) {
     this.store.thread(id);
-    const rows = this.hasLedger ? this.store.db.prepare(`SELECT * FROM official_queue_items WHERE thread_id=?
-      ORDER BY created_at DESC,rowid DESC LIMIT 50`).all(id) : [];
     let available = false;
     try {
       this.requireWritable(id);
@@ -107,7 +121,9 @@ export class OfficialQueue {
       if (error.status !== 409) throw error;
       available = false;
     }
-    return { available, ...(available && typeof this.desktop.openThread === 'function' ? { canSendAndOpen:true, canSendAttachments:true, maxNativeImageBytes:MAX_ATTACHMENT_BYTES,
+    const rows = this.hasLedger ? this.store.db.prepare(`SELECT * FROM official_queue_items WHERE thread_id=?
+      ORDER BY created_at DESC,rowid DESC LIMIT 50`).all(id) : [];
+    return { available, ...(available && this.supportsWithdrawal(id) ? {canWithdrawOwnQueued:true} : {}), ...(available && typeof this.desktop.openThread === 'function' ? { canSendAndOpen:true, canSendAttachments:true, maxNativeImageBytes:MAX_ATTACHMENT_BYTES,
       ...(this.desktop.officialQueue === this ? { canReserveNativeAttachments:true } : {}) } : {}),
       items: rows.map(row => this.receipt(row)) };
   }
@@ -125,6 +141,8 @@ export class OfficialQueue {
     }
     // A stale check must not overwrite a newer add receipt, and an accepted echo never regresses.
     this.desktop.transaction(() => {
+      const withdrawal = this.withdrawals.latest(row);
+      if (withdrawal?.native_delete_queue_id && status !== 'accepted') return;
       const changed = this.store.db.prepare(`UPDATE official_queue_items SET status=?,queue_id=COALESCE(queue_id,?),turn_id=?,text_hash=COALESCE(text_hash,?),
         text=CASE WHEN ? THEN '' ELSE text END,revision=revision+1
         WHERE id=? AND status NOT IN ('accepted','rejected') AND (revision=? OR ?)`).run(
@@ -133,6 +151,8 @@ export class OfficialQueue {
       // Register the new enqueue in the same commit, before the desktop opener.
       // Receipt checks and old queued requests must not create a new watch.
       if (fromAdd && status === 'native_queued') this.onQueued?.(row.thread_id, row.id, row.created_at);
+      if (status === 'accepted' && withdrawal?.native_delete_queue_id)
+        this.withdrawals.recordConflict(withdrawal,this.row(row.id));
       if (!row.attachment_ids) return;
       if (terminal(status))
         this.store.db.prepare("UPDATE dispatches SET status=?,turn_id=? WHERE id=? AND thread_id=? AND code='official_queue_owned' AND status='unknown'")
@@ -303,24 +323,34 @@ export class OfficialQueue {
     }
     return this.receipt(this.row(row.id));
   }
+  verificationInput(row) {
+    let before;
+    if (row.baseline != null) {
+      try { before = JSON.parse(row.baseline); } catch { return null; }
+      if (!validBaseline(before)) return null;
+    }
+    const files = row.attachment_ids ? this.desktop.attachments.forDispatch(row.thread_id, row.id) : [];
+    if (row.attachment_ids && JSON.stringify(files.map(file => file.id)) !== row.attachment_ids)
+      return null;
+    return { requestId:row.id, text:row.text,
+      ...(files.length ? {attachments:files.map(({id,name,path,mime,kind,sha256,size})=>({id,name,path,mime,kind,sha256,size}))} : {}),
+      ...(before ? {baseline:before} : {}) };
+  }
   async check(id, requestId) {
     this.store.thread(id);
     const row = this.row(requestId);
     if (!row || row.thread_id !== id) throw new AppError('没有这条 Codex 队列回执', 404);
     if (!this.enabled || terminal(row.status) || this.adding.has(row.id)) return this.receipt(row);
     if (this.checks.has(row.id)) return this.checks.get(row.id);
-    let before;
-    if (row.baseline != null) {
-      try { before = JSON.parse(row.baseline); } catch { return this.update(row, null, false); }
-      if (!validBaseline(before)) return this.update(row, null, false);
-    }
-    const files = row.attachment_ids ? this.desktop.attachments.forDispatch(id, row.id) : [];
-    if (row.attachment_ids && JSON.stringify(files.map(file => file.id)) !== row.attachment_ids)
-      return this.update(row, null, false);
-    const checked = this.request('check', id, { requestId: row.id, text: row.text,
-      ...(files.length ? {attachments:files.map(({id,name,path,mime,kind,sha256,size}) => ({id,name,path,mime,kind,sha256,size}))} : {}),
-      ...(before ? { baseline: before } : {}) })
-      .then(result => this.update(row, result, false)).finally(() => this.checks.delete(row.id));
+    if (this.withdrawals.latest(row)?.status === 'withdrawn') return this.receipt(row);
+    const input = this.verificationInput(row);
+    if (!input) return this.update(row, null, false);
+    const reader = this.withdrawals.beginRead(row);
+    if (!reader) return this.receipt(this.row(requestId));
+    const checked = this.request('check', id, input).then(result => this.update(row, result, false)).finally(() => {
+      this.checks.delete(row.id);
+      this.withdrawals.endRead(row,reader);
+    });
     this.checks.set(row.id, checked);
     return checked;
   }

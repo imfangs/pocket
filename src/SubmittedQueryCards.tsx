@@ -1,3 +1,4 @@
+import { QueueWithdrawalAction, withdrawalLabel, type WithdrawalFor } from "./QueueWithdrawalAction";
 import { AppIcon } from "./ui/AppIcon";
 import { t, useLocale } from "./i18n";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
@@ -36,7 +37,8 @@ function SubmittedQueryText({ text }: { text: string }) {
   </div>;
 }
 
-export default function SubmittedQueryCards({ items, connecting, paused, disabled, check, dismiss, restore, uploadActions, suppressNetworkErrors = false, exitIds = NO_HANDOFF_IDS, explicitExitIds = NO_HANDOFF_IDS, inlineTargets }: {
+export default function SubmittedQueryCards({ withdrawalFor, items, connecting, paused, disabled, check, dismiss, restore, uploadActions, suppressNetworkErrors = false, exitIds = NO_HANDOFF_IDS, explicitExitIds = NO_HANDOFF_IDS, inlineTargets }: {
+  withdrawalFor?: WithdrawalFor;
   items: readonly SubmittedQuery[];
   connecting: boolean;
   paused: boolean;
@@ -156,32 +158,34 @@ export default function SubmittedQueryCards({ items, connecting, paused, disable
       const error = errors.get(item.requestId);
       const showError = error && matchesError(error, item) && items.some(current => current.requestId === item.requestId) &&
         !(suppressNetworkErrors && isNetworkError(error.failure));
+      const withdraw = withdrawalFor?.(item.requestId);
       const row = <Row key={item.requestId} ref={inlineTargets ? inlineRef(item.requestId) : node => presence.bind(item.requestId, node)} className={`${inlineTargets ? "query-inline-actions submission-inline-actions" : "submitted-query"}${breathing && !inlineTargets ? " is-queue-breathing" : ""}`}
         onClickCapture={event => { if (leaving) { event.preventDefault(); event.stopPropagation(); } }}
         data-submission-id={item.requestId} data-submission-status={status} data-feedback-state={accepted ? "accepted" : uploadUnknown ? "unknown" : paused && ["uploading", "queued"].includes(status) ? "paused" : waiting ? "pending" : status}
         data-query-breathing={inlineTargets && breathing || undefined}>
         <div className="submitted-query-heading">
           {item.nativeDelivery && !item.nativeStatus && ["uploading", "queued"].includes(item.status) && <small>{t("附件上传后发往 Codex")}</small>}
-          <span role="status">{accepted && <AppIcon icon={CheckCircle2} kind="marker" aria-hidden="true" />}{t(submittedQueryLabel(item, connecting), { uploaded: item.uploadProgress?.uploaded ?? 0, total: expectedSubmittedAttachmentCount(item) })}</span>
+          <span role="status">{accepted && <AppIcon icon={CheckCircle2} kind="marker" aria-hidden="true" />}{withdrawalLabel(withdraw?.receipt) ?? t(submittedQueryLabel(item, connecting), { uploaded: item.uploadProgress?.uploaded ?? 0, total: expectedSubmittedAttachmentCount(item) })}</span>
           <div className="submitted-query-primary-actions">
             {!inlineTargets && item.text.trim() && <button type="button" className="submitted-query-copy" aria-label={copied === item.requestId ? t("已复制已提交消息") : t("复制已提交消息")}
               title={copied === item.requestId ? t("已复制") : t("复制已提交消息")} onClick={() => void copy(item)}>
               {copied === item.requestId ? <span>{t("已复制")}</span> : <AppIcon icon={Copy} kind="action" aria-hidden="true" />}
             </button>}
-            <button type="button" disabled={disabled || !!checking || !!uploadBusy} title={item.status === "unknown" || uploadUnknown ? t("核对不会重复发送") : undefined}
-              onClick={() => void verify(item)}>{checking === item.requestId ? t("正在核对…") : accepted ? t("刷新历史") : t("核对状态")}</button>
+            <QueueWithdrawalAction action={withdraw} />
+            {!withdraw?.receipt && <button type="button" disabled={disabled || !!checking || !!uploadBusy} title={item.status === "unknown" || uploadUnknown ? t("核对不会重复发送") : undefined}
+              onClick={() => void verify(item)}>{checking === item.requestId ? t("正在核对…") : accepted ? t("刷新历史") : t("核对状态")}</button>}
           </div>
           {item.status === "unknown" && <span className="sr-only">{t("核对不会重复发送。")}</span>}
         </div>
         {!inlineTargets && item.text.trim() && <SubmittedQueryText text={item.text} />}
         {!inlineTargets && <AttachmentList attachments={item.attachments} />}
         {uploadPending && <SubmittedUploadDetails items={item.attachmentUploads} />}
-        {uploadPending && uploadActions && <div className="submitted-query-actions">
+        {!withdraw?.receipt && uploadPending && uploadActions && <div className="submitted-query-actions">
           {submittedUploadCanRetry(item) && <button type="button" disabled={disabled || !!checking || !!uploadBusy} onClick={() => void actOnUpload(item, "retry")}>{t("重试失败附件")}</button>}
           <button type="button" disabled={disabled || !!checking || !!uploadBusy} onClick={() => void actOnUpload(item, "cancel")}>{t(item.uploadProgress?.code === "attachment_recovery_pending" ? "取回附件" : "取消发送")}</button>
         </div>}
-        {(canDismiss || restore && ["rejected", "not_found"].includes(item.status)) && <div className="submitted-query-actions">
-          {restore && ["rejected", "not_found"].includes(item.status) && <button type="button" disabled={disabled || !!checking || !!restoring || !!uploadBusy} onClick={() => void editAgain(item)}>{restoring === item.requestId ? t("正在取回…") : t("重新编辑")}</button>}
+        {(canDismiss || !withdraw?.receipt && restore && ["rejected", "not_found"].includes(item.status)) && <div className="submitted-query-actions">
+          {!withdraw?.receipt && restore && ["rejected", "not_found"].includes(item.status) && <button type="button" disabled={disabled || !!checking || !!restoring || !!uploadBusy} onClick={() => void editAgain(item)}>{restoring === item.requestId ? t("正在取回…") : t("重新编辑")}</button>}
           {canDismiss && <button type="button" disabled={disabled || !!checking || !!restoring || !!uploadBusy} aria-busy={uploadBusy === item.requestId || undefined} onClick={() => void dismissQuery(item)}>{t("收起")}</button>}
         </div>}
         {showError && <p className="receipt-action-error submitted-query-error" role="alert">{t(readableRequestError(error.failure, "暂时无法核对，请稍后再试。"))}</p>}

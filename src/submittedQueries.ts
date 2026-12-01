@@ -1,5 +1,6 @@
 import type { Message, QueuedMessage } from "./conversationFeed";
 import { sameAttachments, validateAttachment, type PublicAttachment } from "./attachments.ts";
+import { conflictingWithdrawal, validWithdrawal } from "./withdrawalReceipt.ts";
 import type { NativeUploadDelivery, SubmissionReceipt } from "./submissionReceipt.ts";
 
 import type { AttachmentUploadProgress, AttachmentUploadDescriptor } from "../shared/submission-contracts";
@@ -164,23 +165,31 @@ export function createSubmittedQueryStore() {
     const index = entries.findIndex(entry => entry.requestId === result.requestId);
     if (index < 0) return entries;
     const entry = entries[index];
-    if (entry.nativeStatus && (!result.nativeStatus || (["accepted", "rejected"].includes(entry.nativeStatus) && result.nativeStatus !== entry.nativeStatus))) return entries;
+    if (result.withdrawal && (entry.nativeDelivery !== "queue-and-open" || result.nativeDelivery !== entry.nativeDelivery ||
+        !validWithdrawal(result.withdrawal, entry.requestId))) return entries;
+    const withdrawn = result.status === "cancelled" && result.withdrawal?.status === "withdrawn";
+    if (entry.withdrawal?.status === "withdrawn" && !withdrawn && !conflictingWithdrawal(result.withdrawal)) return entries;
+    if (entry.nativeStatus && !withdrawn && (!result.nativeStatus || (["accepted", "rejected"].includes(entry.nativeStatus) && result.nativeStatus !== entry.nativeStatus))) return entries;
     if (result.status === "not_found" && activePosts.has(submissionKey(threadId, result.requestId))) result = { requestId: result.requestId, status: "unknown" };
     // A dismissed definite outcome may receive a late acceptance, but stale
     // queued/unknown snapshots cannot resurrect discarded text or controls.
     if (entry.dismissed && !definite.has(result.status)) return entries;
     // An early native echo/acceptance wins over late HTTP or queue snapshots.
-    if (settled.has(entry.status) && result.status !== entry.status) return entries;
+    if (settled.has(entry.status) && result.status !== entry.status &&
+        !(entry.status === "cancelled" && result.status === "accepted" && result.nativeStatus === "accepted" &&
+          conflictingWithdrawal(result.withdrawal) && result.withdrawal?.operationId === entry.withdrawal?.operationId &&
+          result.turnId === result.withdrawal?.turnId)) return entries;
     // A cancelled request receipt does not settle local file cleanup or
     // recovery. The attachment owner clears these via finishCancelledUpload.
     const preserveRecovery = entry.status === "cancelled" && result.status === "cancelled" && uploadNeedsRecovery(entry);
     const uploadProgress = progressWithLocalFailure(preserveRecovery || entry.uploadProgress?.status === "ready" && result.uploadProgress?.status !== "ready" ? entry.uploadProgress
       : result.uploadProgress ? copyProgress(result.uploadProgress) : entry.uploadProgress, entry.attachmentUploads);
     const status = submittedQueryDisplayStatus({ status: result.status, uploadProgress });
-    const nativeDelivery = result.nativeDelivery ?? entry.nativeDelivery, nativeStatus = result.nativeStatus ?? entry.nativeStatus;
+    const nativeDelivery = result.nativeDelivery ?? entry.nativeDelivery, nativeStatus = withdrawn ? undefined : result.nativeStatus ?? entry.nativeStatus;
+    const withdrawal = result.withdrawal ?? entry.withdrawal;
     if (entry.status === status && entry.code === result.code && entry.nativeDelivery === nativeDelivery && entry.nativeStatus === nativeStatus &&
-      JSON.stringify(entry.uploadProgress) === JSON.stringify(uploadProgress)) return entries;
-    return entries.map((value, i) => i === index ? Object.freeze({ ...entry, status, code: result.code, uploadProgress, nativeDelivery, nativeStatus }) : value);
+      JSON.stringify(entry.uploadProgress) === JSON.stringify(uploadProgress) && JSON.stringify(entry.withdrawal) === JSON.stringify(withdrawal)) return entries;
+    return entries.map((value, i) => i === index ? Object.freeze({ ...entry, status, code: result.code, uploadProgress, nativeDelivery, nativeStatus, ...(withdrawal && {withdrawal}) }) : value);
   });
   return {
     getThread,

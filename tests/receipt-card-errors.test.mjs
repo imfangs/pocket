@@ -7,6 +7,7 @@ import ts from 'typescript';
 import * as queries from '../src/submittedQueries.ts';
 import * as feedback from '../src/submissionFeedback.ts';
 import * as requestErrors from '../src/requestError.ts';
+import * as withdrawalReceipt from '../src/withdrawalReceipt.ts';
 import { captureDraft } from '../src/draftTransaction.ts';
 import { sourceTranslation } from '../src/displayTranslation.ts';
 
@@ -36,6 +37,7 @@ function mount(file, initial, request = async () => {}, clipboard = async () => 
     'lucide-react': { Check: 'check-icon', CheckCircle2: 'check-circle', Copy: 'copy-icon' },
     './ui/AppIcon': { AppIcon: 'app-icon' },
     './submittedQueries': queries, './submissionFeedback': feedback, './requestError': requestErrors,
+    './withdrawalReceipt': withdrawalReceipt,
     './i18n': { t: sourceTranslation, useLocale: () => 'zh-CN' },
     './AutoTextarea': { default: 'textarea' }, './AttachmentList': { default: 'attachments' },
     './SubmittedUploadDetails': { default: 'upload-details' },
@@ -44,18 +46,23 @@ function mount(file, initial, request = async () => {}, clipboard = async () => 
     './draftTransaction': { captureDraft }, './attachments': { attachmentDraftController: () => ({}) },
     './useReceiptHandoff': { NO_HANDOFF_IDS: new Set(), useHandoffRows: items => ({ rows: items.map(item => ({ item, leaving: false })), bind() {} }) },
   };
-  const source = ts.transpileModule(readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8'), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022, esModuleInterop: false },
-  }).outputText;
-  const module = { exports: {} };
-  runInNewContext(source, { module, exports: module.exports, require: name => {
-    if (name.endsWith('.css')) return {};
-    assert.ok(name in imports, `unexpected import: ${name}`); return imports[name];
-  }, AbortController, setTimeout, clearTimeout, window: new EventTarget(), document: new EventTarget(), navigator: { clipboard: { writeText: clipboard } } }, { filename: file });
+  function loadComponent(file) {
+    const source = ts.transpileModule(readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022, esModuleInterop: false },
+    }).outputText;
+    const module = { exports: {} };
+    runInNewContext(source, { module, exports: module.exports, require: name => {
+      if (name.endsWith('.css')) return {};
+      assert.ok(name in imports, `unexpected import: ${name}`); return imports[name];
+    }, AbortController, setTimeout, clearTimeout, window: new EventTarget(), document: new EventTarget(), navigator: { clipboard: { writeText: clipboard } } }, { filename: file });
+    return module.exports;
+  }
+  imports['./QueueWithdrawalAction'] = loadComponent('QueueWithdrawalAction.tsx');
+  const component = loadComponent(file).default;
   const render = next => {
     if (next) props = next;
     for (let n = 0; n < 20; n++) {
-      dirty = false; cursor = 0; output = module.exports.default(props);
+      dirty = false; cursor = 0; output = component(props);
       while (pending.length) pending.shift()();
       if (!dirty) return output;
     }

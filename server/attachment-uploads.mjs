@@ -65,6 +65,7 @@ export class AttachmentUploadReservations {
         const data = JSON.parse(stored.data);
         if (stored.thread_id !== threadId || data.internalRequestId !== undefined || !this.matches(data, descriptor))
           throw new AppError('附件与提交的上传清单不符', 409);
+        if (this.attachments.withdrawalGuard?.(data, requestId)) throw new AppError('原消息回执冲突，请核对该附件',409);
       }
       const inFlight = this.attachments.uploadMetadata.get(descriptor.id);
       if (inFlight && (inFlight.threadId !== threadId || inFlight.name !== descriptor.name || inFlight.internalRequestId))

@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { api } from "./api";
+import { createWithdrawals, unresolvedWithdrawal, validWithdrawal, type Withdrawal } from "./nativeQueueWithdrawal";
 import { hashParts, persistQueueFingerprint, queueFingerprint as fingerprint, sameQueueDraft, unconfirmedQueueRequests } from "./queueRequestIdentity.ts";
 import { MAX_ATTACHMENTS } from "../shared/attachment-limits.mjs";
 import type { PublicAttachment } from "./attachmentTypes";
 
 const statuses = ["pending", "native_queued", "unknown", "accepted", "rejected"] as const;
 export type CodexQueueReceipt = { requestId: string; text: string; status: typeof statuses[number]; turnId?: string; attachmentIds?: readonly string[];
+  withdrawRevision?: number; withdrawal?: Withdrawal;
   openStatus?: "not_attempted" | "skipped" | "unknown" | "requested" };
 const uuid = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
 const unsettled = (row: CodexQueueReceipt) => row.status === "unknown" || row.status === "pending";
@@ -19,6 +21,7 @@ function validReceipt(value: unknown): value is CodexQueueReceipt {
   return typeof row.requestId === "string" && uuid.test(row.requestId) && typeof row.text === "string" &&
     (row.attachmentIds === undefined || Array.isArray(row.attachmentIds) && row.attachmentIds.length <= MAX_ATTACHMENTS &&
       row.attachmentIds.every(id => typeof id === "string" && uuid.test(id)) && new Set(row.attachmentIds).size === row.attachmentIds.length) &&
+    (row.withdrawal === undefined || validWithdrawal(row.withdrawal, row.requestId)) &&
     statuses.includes(row.status) && (row.turnId == null || typeof row.turnId === "string") &&
     (row.status !== "accepted" || typeof row.turnId === "string" && uuid.test(row.turnId));
 }
@@ -34,14 +37,25 @@ function createQueueView(threadId: string, scope: string) {
   const settledAt = new Map<string, number>();
   let available = false, canSendAndOpen = false, discovery: Discovery = "checking", preparing = false;
   let canSendAttachments = false, canReserveNativeAttachments = false, maxNativeImageBytes = 0;
-  const snapshot = () => ({ available, canSendAndOpen, canSendAttachments, canReserveNativeAttachments, maxNativeImageBytes,
+  const withdrawals = createWithdrawals(threadId,scope,() => emit());
+  let canWithdrawOwnQueued = false;
+  const withdrawable = new Map<string, number>();
+  const snapshot = () => ({ available, canWithdrawOwnQueued, withdrawable:new Map(withdrawable), withdrawals:new Map(withdrawals.records), withdrawing:new Set(withdrawals.busy), canSendAndOpen, canSendAttachments, canReserveNativeAttachments, maxNativeImageBytes,
     attachmentNames: new Map(names), discovery, preparing, items: [...rows.values()], busy: new Set(busy), failedChecks: new Set(failedChecks), settledAt: new Map(settledAt) });
   let state = snapshot();
   const emit = () => { state = snapshot(); listeners.forEach(fn => fn()); };
   const put = (row: CodexQueueReceipt) => {
+    if (row.withdrawal) withdrawals.adopt(row.withdrawal,"original");
     knownContent.add(row.requestId);
     rows.set(row.requestId, row);
     revisions.set(row.requestId, (revisions.get(row.requestId) ?? 0) + 1);
+  };
+  const setWithdrawalRevision = (row: CodexQueueReceipt) => {
+    if (canWithdrawOwnQueued && row.status === "native_queued" && (!row.withdrawal ||
+        !unresolvedWithdrawal(row.withdrawal) && row.withdrawal.status !== "withdrawn") &&
+        Number.isSafeInteger(row.withdrawRevision) && row.withdrawRevision! >= 0) {
+      withdrawable.set(row.requestId, row.withdrawRevision!);
+    } else withdrawable.delete(row.requestId);
   };
   const remember = (id: string, hash?: string) => {
     if (hash) hashes.set(id, hash); else hashes.delete(id);
@@ -49,9 +63,9 @@ function createQueueView(threadId: string, scope: string) {
   };
   const matches = (row: CodexQueueReceipt, expected?: CodexQueueReceipt) => !expected ||
     (row.requestId === expected.requestId && (!knownContent.has(expected.requestId) ||
-      sameQueueFiles(row.attachmentIds, expected.attachmentIds) && (row.text === expected.text || !row.text && terminal(row))) &&
+      sameQueueFiles(row.attachmentIds, expected.attachmentIds) && (row.text === expected.text || !row.text && (terminal(row) || row.withdrawal?.status === "withdrawn"))) &&
       (!expected.turnId || row.turnId === expected.turnId));
-  const adopt = async (row: CodexQueueReceipt) => {
+  const adopt = async (row: CodexQueueReceipt, signal?: AbortSignal) => {
     const previous = rows.get(row.requestId), hash = hashes.get(row.requestId);
     if (!matches(row, previous) || (previous?.status === "accepted" && row.status !== "accepted")) return false;
     if (hash && !knownContent.has(row.requestId)) {
@@ -64,9 +78,9 @@ function createQueueView(threadId: string, scope: string) {
         if (storedManifest !== receivedManifest) return false;
       }
     }
-    if (rows.get(row.requestId) !== previous) return false;
+    if (signal?.aborted || rows.get(row.requestId) !== previous) return false;
     if (previous && previous.status !== row.status && (row.status === "accepted" || row.status === "rejected")) settledAt.set(row.requestId, Date.now());
-    put(!row.text && terminal(row) && previous?.text ? { ...row, text: previous.text } : row);
+    put(!row.text && (terminal(row) || row.withdrawal?.status === "withdrawn") && previous?.text ? { ...row, text: previous.text } : row);
     failedChecks.delete(row.requestId);
     if (!unsettled(row)) {
       if (row.status !== "rejected") drafts.get(row.requestId)?.();
@@ -81,35 +95,58 @@ function createQueueView(threadId: string, scope: string) {
     try {
       const row = await api<CodexQueueReceipt>(`${path}/${id}`, "GET", undefined, { signal });
       if (signal.aborted) return;
-      if (!validReceipt(row) || !matches(row, expected) || !await adopt(row)) throw Error();
+      if (!validReceipt(row) || !matches(row, expected) || !await adopt(row,signal)) throw Error();
+      setWithdrawalRevision(row);
     } catch { if (!signal.aborted) failedChecks.add(id); }
     finally { busy.delete(id); emit(); }
   };
+  const requestWithdrawal = async (id: string, revision: number | null, signal: AbortSignal, priorId?: string) => {
+    const result = await withdrawals.request(id,revision,signal,priorId);
+    if (result === "check-original" && !signal.aborted) {
+      // A losing click can have no receipt of its own. Read the original
+      // submission; a 404/409 alone says nothing about its disposition.
+      await check(rows.get(id) ?? {requestId:id,text:"",status:"unknown"}, signal);
+    }
+    return !!result;
+  };
   return {
     get: () => state, check,
+    async withdraw(id: string, expectedRevision: number, signal: AbortSignal) {
+      const item = rows.get(id), revision = withdrawable.get(id);
+      if (!canWithdrawOwnQueued || item?.status !== "native_queued" || item.withdrawRevision !== expectedRevision || !Number.isSafeInteger(revision) || revision! < 0 || revision !== expectedRevision) return;
+      await requestWithdrawal(id,revision!,signal,item.withdrawal?.operationId);
+    },
+    observeWithdrawal(row: Withdrawal) {
+      if (!validWithdrawal(row,row.originalRequestId) || withdrawals.records.get(row.originalRequestId) === row) return;
+      if (withdrawals.adopt(row,"original")) emit();
+    },
+    checkWithdrawal: (id: string, signal: AbortSignal, operationId?: string) => requestWithdrawal(id,null,signal,operationId),
     claimVerifiedDraft(requestId: string, consume: () => void) { drafts.set(requestId, consume); },
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     async discover(eligible: boolean, signal: AbortSignal): Promise<Discovery> {
-      available = false; canSendAndOpen = canSendAttachments = canReserveNativeAttachments = false; maxNativeImageBytes = 0; discovery = "checking"; emit();
+      available = false; canWithdrawOwnQueued = false; canSendAndOpen = canSendAttachments = canReserveNativeAttachments = false; maxNativeImageBytes = 0; discovery = "checking"; emit();
       if (!eligible && !rows.size) { discovery = "unavailable"; emit(); return discovery; }
       const seen = new Map(revisions);
       try {
-        const result = await api<{ available: boolean; canSendAndOpen?: boolean; canSendAttachments?: boolean;
+        const result = await api<{ available: boolean; canWithdrawOwnQueued?: boolean; canSendAndOpen?: boolean; canSendAttachments?: boolean;
           canReserveNativeAttachments?: boolean; maxNativeImageBytes?: number; items: CodexQueueReceipt[] }>(path, "GET", undefined, { signal });
         if (signal.aborted) return discovery;
         if (typeof result?.available !== "boolean" || !Array.isArray(result.items) || !result.items.every(validReceipt)) throw Error();
         available = eligible && result.available && !!globalThis.crypto?.subtle;
+        canWithdrawOwnQueued = available && result.canWithdrawOwnQueued === true;
+        withdrawable.clear();
         canSendAndOpen = available && result.canSendAndOpen === true;
         maxNativeImageBytes = Number.isSafeInteger(result.maxNativeImageBytes) && result.maxNativeImageBytes! > 0 ? result.maxNativeImageBytes! : 0;
         canSendAttachments = canSendAndOpen && result.canSendAttachments === true && maxNativeImageBytes > 0;
         canReserveNativeAttachments = canSendAttachments && result.canReserveNativeAttachments === true;
         discovery = available ? "ready" : "unavailable";
         for (const row of result.items) {
-          if (!signal.aborted && !busy.has(row.requestId) && revisions.get(row.requestId) === seen.get(row.requestId)) await adopt(row);
+          if (signal.aborted || busy.has(row.requestId) || revisions.get(row.requestId) !== seen.get(row.requestId) || !await adopt(row,signal)) continue;
+          setWithdrawalRevision(row);
         }
       } catch (error) {
         if (signal.aborted) return discovery;
-        available = false; canSendAndOpen = canSendAttachments = canReserveNativeAttachments = false;
+        available = false; canWithdrawOwnQueued = false; canSendAndOpen = canSendAttachments = canReserveNativeAttachments = false;
         discovery = (error as { status?: number })?.status === 404 ? "unsupported" : "failed";
       }
       emit(); return discovery;
@@ -197,8 +234,53 @@ export function useCodexQueue(threadId: string, scope: string, eligible: boolean
     const early = setTimeout(run, 4000), late = setTimeout(run, 20000);
     return () => { clearTimeout(early); clearTimeout(late); controller.abort(); };
   }, [view, online, waiting]);
+  const recover = [...state.withdrawals.values()].filter(unresolvedWithdrawal).map(row => `${row.originalRequestId}/${row.operationId}`).join(",");
+  const recoveryBudget = useMemo(() => new Map<string, { attempts: number; at: number }>(), [view]);
+  useEffect(() => {
+    if (!online || !recover) return;
+    const delays = [1200, 2400, 4800, 9600, 18000];
+    const entries = recover.split(",").map(pair => pair.split("/"));
+    for (const [, operationId] of entries) if (!recoveryBudget.has(operationId))
+      recoveryBudget.set(operationId, { attempts:0, at:Date.now() + delays[0] });
+    let active = true, read: AbortController | undefined, timer: ReturnType<typeof setTimeout> | undefined;
+    function schedule() {
+      clearTimeout(timer);
+      if (!active || read || document.visibilityState !== "visible") return;
+      const jobs = entries.filter(([id, op]) => {
+        const current = view.get().withdrawals.get(id);
+        return current?.operationId === op && unresolvedWithdrawal(current) && recoveryBudget.get(op)!.attempts < delays.length;
+      }).sort((a,b) => recoveryBudget.get(a[1])!.at - recoveryBudget.get(b[1])!.at);
+      if (!jobs.length) return;
+      const [id, op] = jobs[0], budget = recoveryBudget.get(op)!;
+      timer = setTimeout(async () => {
+        if (!active || document.visibilityState !== "visible") return;
+        const controller = new AbortController(); read = controller;
+        try {
+          // A POST or a manual read can still own the original request. Only
+          // an actual automatic GET counts against this operation's budget.
+          const sent = await view.checkWithdrawal(id,controller.signal,op);
+          if (!active || controller.signal.aborted) return;
+          if (sent) budget.attempts++;
+          budget.at = Date.now() + (sent ? delays[budget.attempts] ?? 0 : 500);
+        } finally {
+          read = undefined;
+          schedule();
+        }
+      }, Math.max(0, budget.at - Date.now()));
+    }
+    function visibility() {
+      if (document.visibilityState !== "visible") { clearTimeout(timer); read?.abort(); }
+      else schedule();
+    }
+    schedule();
+    document.addEventListener("visibilitychange",visibility);
+    return () => { active = false; clearTimeout(timer); read?.abort(); document.removeEventListener("visibilitychange",visibility); };
+  }, [view, online, recover, recoveryBudget]);
   return { ...state, available: eligible && online && state.available, refresh: () => retryProbe.current(), matchUnknown: view.matchUnknown,
     claimVerifiedDraft:view.claimVerifiedDraft,
+    observeWithdrawal:view.observeWithdrawal,
+    withdraw: (id: string, revision: number) => { if (eligible && online && lifetime.current) void view.withdraw(id,revision,lifetime.current.signal); },
+    checkWithdrawal: (id: string) => { if (online && lifetime.current) void view.checkWithdrawal(id,lifetime.current.signal); },
     add: async (text: string, files: readonly PublicAttachment[], owns: () => boolean, consume: () => void) => {
       if (lifetime.current) await view.add(text, files, owns, consume, lifetime.current.signal);
     },

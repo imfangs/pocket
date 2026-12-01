@@ -148,3 +148,18 @@ test('clearing the store also releases its completion order and old POST cleanup
   assert.equal(store.getThread('thread')[0].bodyReleased, undefined);
   assert.ok(store.reloadBlocker());
 });
+
+test('a sealed native reservation retires only on its own verified withdrawal and later stale queue reads cannot revive it',()=>{
+  const store=createSubmittedQueryStore(), threadId='thread',id='a7100000-0000-4000-8000-000000000031', other='a7100000-0000-4000-8000-000000000032';
+  const op='b7100000-0000-4000-8000-000000000034';
+  const queued={requestId:id,status:'queued',nativeDelivery:'queue-and-open',nativeStatus:'native_queued'};
+  seed(store,id,{threadId,status:'queued',nativeDelivery:'queue-and-open'});store.receipt(threadId,queued);
+  const read=()=>store.getThread(threadId)[0];
+  store.receipt(threadId,{requestId:id,status:'cancelled',nativeDelivery:'queue-and-open',
+    withdrawal:{originalRequestId:other,operationId:op,status:'withdrawn'}});
+  assert.equal(read().nativeStatus,'native_queued');
+  const withdrawal={originalRequestId:id,operationId:op,status:'withdrawn'};
+  store.receipt(threadId,{requestId:id,status:'cancelled',nativeDelivery:'queue-and-open',withdrawal});
+  assert.equal(read().status,'cancelled');assert.equal(read().nativeStatus,undefined);assert.deepEqual(read().withdrawal,withdrawal);
+  store.receipt(threadId,queued);assert.equal(read().status,'cancelled');assert.equal(read().withdrawal.operationId,op);
+});

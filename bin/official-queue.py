@@ -8,6 +8,7 @@ import select
 import subprocess
 import sys
 import time
+import tempfile
 
 sys.dont_write_bytecode = True
 from attachment_input import (MAX_ATTACHMENT_BYTES, attachment_files_current, submission_input, valid_attachments)
@@ -16,7 +17,7 @@ from bundled_cli import bundled_cli
 from model_settings import valid_thread_id
 
 
-METHODS = frozenset({'initialize', 'thread/queue/list', 'thread/queue/add', 'thread/items/list', 'thread/list'})
+METHODS = frozenset({'initialize', 'thread/queue/list', 'thread/queue/add', 'thread/queue/delete', 'thread/items/list', 'thread/list'})
 # Two independently admitted 20 MiB image messages fit as base64 plus metadata.
 MAX_FRAME = 64 * 1024 * 1024
 PAGE_SIZE = 50
@@ -66,6 +67,45 @@ def no_managed_socket(home):
     raise Unavailable()
 
 
+def withdrawal_schema(requests, params, response, bundle):
+    def dto(value, fields):
+        if (not isinstance(value, dict) or value.get('type') != 'object' or
+                set(value) - {'$schema', 'title', 'description', 'type', 'properties', 'required', 'additionalProperties'} or
+                value.get('additionalProperties', False) is not False or
+                sorted(value.get('required', [])) != sorted(fields) or
+                set(value.get('properties', {})) != set(fields)):
+            return False
+        return all(isinstance(field, dict) and field.get('type') == fields[key] and
+                   not set(field) - {'type', 'description', 'title'}
+                   for key, field in value['properties'].items())
+
+    variants = []
+    for branch in requests.get('oneOf', []):
+        method = branch.get('properties', {}).get('method', {}) if isinstance(branch, dict) else {}
+        names = method.get('enum')
+        if not isinstance(names, list) or len(names) != 1 or not isinstance(names[0], str):
+            return False  # An open-ended branch would make method selection ambiguous.
+        if names[0] == 'thread/queue/delete':
+            variants.append(branch)
+    if len(variants) != 1:
+        return False
+    variant = variants[0]
+    props = variant['properties']
+    if (variant.get('type') != 'object' or set(variant) - {'type','properties','required','title','description','additionalProperties'} or
+            set(props['method']) - {'type','enum','title','description'} or sorted(variant.get('required', [])) != ['id', 'method', 'params'] or
+            set(props) != {'id', 'method', 'params'} or props['method'].get('type') != 'string' or
+            props['method'].get('enum') != ['thread/queue/delete'] or
+            props['id'] != {'$ref':'#/definitions/RequestId'} or
+            props['params'] != {'$ref':'#/definitions/ThreadQueueDeleteParams'}):
+        return False
+    request_fields = {'threadId':'string', 'queuedSubmissionId':'string'}
+    definitions = bundle.get('definitions', {})
+    return (dto(requests.get('definitions', {}).get('ThreadQueueDeleteParams'), request_fields) and
+            params.get('title') == 'ThreadQueueDeleteParams' and response.get('title') == 'ThreadQueueDeleteResponse' and
+            dto(params, request_fields) and dto(response, {'deleted':'boolean'}) and
+            definitions.get('ThreadQueueDeleteParams') == params and definitions.get('ThreadQueueDeleteResponse') == response)
+
+
 class OfficialQueue:
     def __init__(self, home):
         self.home = home
@@ -75,7 +115,7 @@ class OfficialQueue:
         self.deadline = time.monotonic() + 10
 
     def __enter__(self):
-        binary = signed_cli()
+        binary = self.binary = signed_cli()
         env = child_environment(self.home)
         no_managed_socket(self.home)
         db = self.home / 'state_5.sqlite'
@@ -97,6 +137,23 @@ class OfficialQueue:
         except BaseException:
             self.close()
             raise
+
+    def supports_withdrawal(self):
+        # Experimental methods differ by installed CLI. Discover the signed
+        # binary's actual contract without touching any real queue item.
+        try:
+            with tempfile.TemporaryDirectory(prefix='pocket-queue-schema-') as tmp:
+                subprocess.run([self.binary, 'app-server', 'generate-json-schema', '--experimental', '--out', tmp],
+                               env=child_environment(self.home), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               check=True, timeout=4)
+                root = Path(tmp)
+                params = json.loads((root / 'v2/ThreadQueueDeleteParams.json').read_text())
+                reply = json.loads((root / 'v2/ThreadQueueDeleteResponse.json').read_text())
+                methods = json.loads((root / 'ClientRequest.json').read_text())
+                aggregate = json.loads((root / 'codex_app_server_protocol.v2.schemas.json').read_text())
+                return withdrawal_schema(methods, params, reply, aggregate)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+            return False
 
     def write(self, frame):
         self.process.stdin.write((json.dumps(frame, separators=(',', ':')) + '\n').encode())
@@ -129,7 +186,7 @@ class OfficialQueue:
     def call(self, method, params):
         if method not in METHODS:
             raise ValueError('Unsupported queue operation')
-        if method == 'thread/queue/add':
+        if method in ('thread/queue/add', 'thread/queue/delete'):
             no_managed_socket(self.home)
         self.sequence += 1
         self.write({'id': self.sequence, 'method': method, 'params': params})
@@ -279,7 +336,7 @@ def baseline_keys(value):
     return keys
 
 
-def accepted_after(rpc, thread, before, request_id, text, attachments):
+def accepted_after(rpc, thread, before, request_id, text, attachments, *, strict=False):
     # The ledger supplies the exact pre-submission head. Codex orders this API
     # newest first. An old claim without a head needs the entire history.
     anchors = baseline_keys(before) if before is not None else []
@@ -299,6 +356,8 @@ def accepted_after(rpc, thread, before, request_id, text, attachments):
                     item.get('clientId') == request_id):
                 # Two sightings before the first anchor cannot prove unique delivery.
                 if candidate is not None or not matching_input(item.get('content'), text, attachments):
+                    if strict:
+                        raise Unavailable()
                     return None
                 candidate = key
         if anchors and all(anchor in seen for anchor in anchors):
@@ -324,7 +383,7 @@ def archived_in_store(rpc, thread):
     return True
 
 
-def check(rpc, thread, request_id, text, before, attachments):
+def check(rpc, thread, request_id, text, before, attachments, *, expected_queue_id=None, report_absence=False):
     queued_id = None
     complete = False
     saw_page = False
@@ -336,6 +395,8 @@ def check(rpc, thread, request_id, text, before, attachments):
             if any(not isinstance(i.get('clientUserMessageId'), str) for i in batch):
                 return result('unknown')
             for item in batch:
+                if expected_queue_id and item.get('id') == expected_queue_id and item['clientUserMessageId'] != request_id:
+                    return result('unknown')
                 if item['clientUserMessageId'] != request_id:
                     continue
                 if queued_id is not None or not matches_queue(item, request_id, text, attachments):
@@ -350,33 +411,87 @@ def check(rpc, thread, request_id, text, before, attachments):
     if not archived and not complete:
         return result('unknown')
     if queued_id is not None:
-        return result('native_queued', queueId=queued_id)
-    candidate = accepted_after(rpc, thread, before, request_id, text, attachments)
+        if expected_queue_id is None:
+            return result('native_queued', queueId=queued_id)
+        if queued_id != expected_queue_id:
+            return result('unknown')
+    candidate = accepted_after(rpc, thread, before, request_id, text, attachments, strict=expected_queue_id is not None)
     if candidate and (not archived or archived_in_store(rpc, thread)):
         turn_id, item_id = candidate
         return result('accepted', turnId=turn_id, **({'itemId': item_id} if attachments else {}))
+    if queued_id is not None:
+        return result('native_queued', queueId=queued_id)
+    if report_absence and not archived and before is not None:
+        return result('absent', requestId=request_id, queueId=expected_queue_id)
     return result('unknown')
 
 
+def withdrawal_capable(rpc):
+    try:
+        return callable(getattr(rpc, 'supports_withdrawal', None)) and rpc.supports_withdrawal() is True
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def withdraw(rpc, thread, request_id, queue_id, text, before, attachments):
+    if not withdrawal_capable(rpc):
+        return result('not_dispatched', code='unsupported')
+    # Require a complete unique correlated native item, not just a caller's
+    # knowledge of a queue UUID. An original user item wins over deletion.
+    baseline_keys(before)
+    observed = check(rpc, thread, request_id, text, before, attachments, expected_queue_id=queue_id)
+    if observed['state'] == 'accepted':
+        return observed
+    if observed.get('queueId') != queue_id or observed['state'] != 'native_queued':
+        return result('not_dispatched', code='queue_unverified')
+    if attachments and not attachment_files_current(attachments):
+        return result('not_dispatched', code='queue_unverified')
+    try:
+        reply = rpc.call('thread/queue/delete', {'threadId': thread, 'queuedSubmissionId': queue_id})
+    except RpcError as e:
+        return result('not_dispatched', code='unsupported') if e.code == -32601 else result('unknown')
+    except (OSError, ValueError, TypeError, Unavailable, subprocess.SubprocessError):
+        return result('unknown')
+    if not isinstance(reply, dict) or set(reply) != {'deleted'} or type(reply['deleted']) is not bool:
+        return result('unknown')
+    if reply['deleted']:
+        return result('withdrawn', requestId=request_id, queueId=queue_id)
+    # Codex returned false. A later exact user echo can disambiguate this race.
+    return result('not_removed', code='not_found')
+
+
 def execute(data, connect=OfficialQueue):
-    if not isinstance(data, dict) or set(data) - {'operation', 'codexHome', 'threadId', 'requestId', 'text', 'baseline', 'attachments'}:
+    if not isinstance(data, dict) or set(data) - {'operation', 'codexHome', 'threadId', 'requestId', 'text', 'baseline', 'attachments', 'queueId', 'inspectWithdrawal'}:
         return result('rejected')
     operation, thread = data.get('operation'), data.get('threadId')
-    if (operation not in ('probe', 'baseline', 'add', 'check') or ('baseline' in data and operation != 'check') or not valid_thread_id(thread)
-            or not isinstance(data.get('codexHome'), str) or not Path(data['codexHome']).is_absolute()):
+    if (operation not in ('probe', 'baseline', 'add', 'check', 'withdraw', 'withdraw-check') or ('baseline' in data and operation not in ('check', 'withdraw', 'withdraw-check')) or not valid_thread_id(thread)
+            or ('queueId' in data and operation not in ('withdraw', 'withdraw-check')) or
+            ('inspectWithdrawal' in data and (operation != 'probe' or type(data['inspectWithdrawal']) is not bool)) or
+            (operation in ('withdraw', 'withdraw-check') and (not valid_thread_id(data.get('queueId')) or 'baseline' not in data)) or
+            not isinstance(data.get('codexHome'), str) or not Path(data['codexHome']).is_absolute()):
         return result('rejected')
     request_id, text = data.get('requestId'), data.get('text')
     attachments = data.get('attachments', [])
     if (not valid_attachments(attachments) or any(not valid_thread_id(a['id']) for a in attachments) or
-            'attachments' in data and operation not in ('add', 'check') or
+            'attachments' in data and operation not in ('add', 'check', 'withdraw', 'withdraw-check') or
             sum(a['size'] for a in attachments if a['kind'] == 'image') > MAX_ATTACHMENT_BYTES):
         return result('unknown' if operation == 'check' else 'rejected')
-    if operation in ('check', 'add') and (not valid_thread_id(request_id) or not isinstance(text, str)
+    if operation in ('check', 'add', 'withdraw', 'withdraw-check') and (not valid_thread_id(request_id) or not isinstance(text, str)
                                   or not text.strip() and not attachments or len(text) > 16000):
         return result('rejected')
-    uncertain = operation == 'check'
+    uncertain = operation in ('check', 'withdraw-check')
     try:
         with connect(Path(data['codexHome']).resolve(strict=True)) as rpc:
+            if operation == 'withdraw-check':
+                baseline_keys(data['baseline'])
+                return check(rpc, thread, request_id, text, data['baseline'], attachments,
+                             expected_queue_id=data['queueId'], report_absence=True)
+            if operation == 'withdraw':
+                try:
+                    return withdraw(rpc, thread, request_id, data['queueId'], text, data['baseline'], attachments)
+                except (OSError, ValueError, KeyError, TypeError, Unavailable, subprocess.SubprocessError, RpcError):
+                    # withdraw() handles uncertain errors after it enters the delete call.
+                    return result('not_dispatched', code='queue_unverified')
             if operation == 'check':
                 return check(rpc, thread, request_id, text, data.get('baseline'), attachments)
             if operation == 'baseline':
@@ -385,7 +500,7 @@ def execute(data, connect=OfficialQueue):
                 page = rpc.call('thread/queue/list', {'threadId': thread, 'limit': 1})
                 if (isinstance(page.get('data'), list) and len(page['data']) <= 1 and 'nextCursor' in page and
                         (page['nextCursor'] is None or isinstance(page['nextCursor'], str))):
-                    return result('available')
+                    return result('available', **({'canWithdrawOwnQueued': True} if data.get('inspectWithdrawal') and withdrawal_capable(rpc) else {}))
                 return result('unavailable')
             if attachments and not attachment_files_current(attachments):
                 return result('rejected')

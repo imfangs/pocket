@@ -83,6 +83,55 @@ for (const engine of engines) {
     assert.equal(nativeReplies,1);const sealedReads=reads;await page.waitForTimeout(3200);assert.equal(reads,sealedReads);
     assert.equal(filesOnMac.values.size,2);assert.ok(reads>0);assert.equal(direct.length,0);assert.deepEqual(h.errors,[]);assert.deepEqual(h.unexpected,[]);
   });
+  test(`${engine}: withdraw a sealed attachment reservation once using its native revision and exact operation receipt`,{timeout:35000},async t=>{
+    const h=await createHarness(engine);t.after(()=>h.close());h.patchHistory(ids.regular,offline);
+    const pause=gate();t.after(pause.release);const store=await uploads(h,pause);
+    let reservation,withdrawal,confirmed=false;
+    const sends=[],withdraws=[],checks=[];
+    const native=()=>reservation && reservation.attachmentUploads.every(file=>store.values.has(file.id));
+    const row=()=>({requestId:reservation.requestId,text:reservation.text,status:'native_queued',
+      attachmentIds:reservation.attachmentUploads.map(file=>file.id),...(withdrawal?{withdrawal}:{withdrawRevision:13})});
+    await h.route('**/codex-queue**',route=>{
+      const req=route.request(),path=new URL(req.url()).pathname,base=`/api/tasks/${ids.regular}/codex-queue`;
+      const json=value=>route.fulfill({json:value});
+      if(path===base)return json({available:true,canSendAndOpen:true,canSendAttachments:true,canReserveNativeAttachments:true,
+        canWithdrawOwnQueued:true,maxNativeImageBytes:20971520,items:native()?[row()]:[]});
+      const target=base+'/'+reservation.requestId;
+      if(req.method()==='POST'){
+        assert.equal(path,target+'/withdraw');const body=req.postDataJSON();
+        assert.deepEqual(Object.keys(body).sort(),['expectedRevision','operationId']);assert.equal(body.expectedRevision,13);
+        assert.match(body.operationId,/^[a-f0-9-]{36}$/i);withdraws.push(body);
+        withdrawal={operationId:body.operationId,originalRequestId:reservation.requestId,status:'pending'};return json(withdrawal);
+      }
+      if(path===target)return json(row());
+      assert.equal(path,target+'/withdrawals/'+withdrawal.operationId);checks.push(path);
+      if(confirmed)withdrawal={...withdrawal,status:'withdrawn'};
+      return json(withdrawal);
+    });
+    await h.route('**/tasks/*/messages**',route=>{
+      if(route.request().method()==='POST'){reservation=route.request().postDataJSON();sends.push(reservation);}
+      const files=reservation.attachmentUploads.map(file=>({...file,status:store.values.has(file.id)?'uploaded':'missing',
+        ...(store.values.has(file.id)?{attachment:store.values.get(file.id).meta}:{})}));
+      const done=native();
+      return route.fulfill({json:{requestId:reservation.requestId,nativeDelivery:'queue-and-open',
+        status:withdrawal?.status==='withdrawn'?'cancelled':'queued',...(withdrawal?.status==='withdrawn'?{withdrawal}:done?{nativeStatus:'native_queued'}:{queueRevision:0}),
+        attachmentUploads:files,uploadProgress:{total:files.length,uploaded:files.filter(f=>f.status==='uploaded').length,status:done?'ready':'uploading'}}});
+    });
+    const page=await h.open(),caption='Withdraw this attachment and keep the next draft';
+    await input(page).fill(caption);const uploadIds=await addFiles(page,[plain]);await primary(page).click();
+    const card=page.locator('[data-submission-id]');await card.getByText('附件上传后发往 Codex',{exact:true}).waitFor();
+    const action=page.getByRole('button',{name:'撤回',exact:true});assert.equal(await action.count(),0);
+    await input(page).fill('Keep this independent draft');pause.release();
+    await card.getByRole('button',{name:'撤回',exact:true}).waitFor();assert.equal(await action.count(),1);
+    await action.click();await card.getByText('正在撤回…',{exact:true}).waitFor();
+    assert.equal(await card.getByText('已撤回',{exact:true}).count(),0);
+    assert.deepEqual(reservation.attachmentUploads.map(file=>file.id),uploadIds);
+    confirmed=true;await card.getByRole('button',{name:'核对撤回',exact:true}).click();await card.getByText('已撤回',{exact:true}).waitFor();
+    assert.equal(await page.getByText('已撤回',{exact:true}).count(),1);assert.equal(await action.count(),0);
+    assert.equal(await input(page).inputValue(),'Keep this independent draft');assert.equal(sends.length,1);
+    assert.equal(withdraws.length,1);assert.ok(checks.length);assert.equal(store.puts.length,1);assert.equal(store.removed.size,0);
+    assert.deepEqual(h.errors,[]);assert.deepEqual(h.unexpected,[]);
+  });
   test(`${engine}: a lost upload reservation cannot become a fresh live send after reloading the same uploaded file`,{timeout:40000},async t=>{
     const h=await createHarness(engine);t.after(()=>h.close());h.patchHistory(ids.regular,offline);const paused=gate();t.after(paused.release);
     const store=await uploads(h,paused);const posts=[],receipts=[],official=[];

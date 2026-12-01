@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, statSync, readFileSync }
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createECDH, randomBytes } from 'node:crypto';
+import { createECDH, createHash, randomBytes, randomUUID } from 'node:crypto';
 import webpush from 'web-push';
 import { NavigatorStore } from '../server/store.mjs';
 import { AccessControl } from '../server/auth.mjs';
@@ -434,4 +434,71 @@ test('a same-millisecond rebind with the same keys keeps its new event even if a
   fail({statusCode:410});await sending;
   assert.equal(s.subscriptionState(device.endpoint).enabled,true);
   assert.equal(store.db.prepare('SELECT status FROM push_deliveries').get().status,'pending');
+});
+
+test('native withdrawal removes only its request watch and a consumed sibling still notifies for its own terminal once', async t => {
+  const {makeApp} = await import('../server/index.mjs');
+  const directory = mkdtempSync(join(tmpdir(),'pocket-withdraw-notify-'));
+  const removed=randomUUID(), consumed=randomUUID(), uncertain=randomUUID(), other=randomUUID(), otherThread=randomUUID();
+  const turn=randomUUID(), laterTurn=randomUUID(), queues=new Map(), sends=[];
+  const file=join(directory,'sessions','isolated-rollout.jsonl');
+  mkdirSync(join(directory,'sessions'));
+  const registration=new DatabaseSync(join(directory,'state_5.sqlite'));
+  registration.exec('CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT)');
+  registration.prepare('INSERT INTO threads VALUES(?,?)').run(id,file);registration.close();
+  const row=(type,payload,at)=>JSON.stringify({type,payload,timestamp:new Date(at).toISOString()});
+  let scheduler,clock=Date.now();
+  const meta=row('session_meta',{id},clock);writeFileSync(file,meta+'\n');
+  // Advance the desktop history cache and notification scheduler on the same clock.
+  t.mock.method(Date,'now',()=>clock);
+  t.mock.method(Notifications.prototype,'start',function(){scheduler=this;});
+  const app=makeApp({dataDir:directory,codexHome:directory,openThread:async()=>{},
+    readSource:()=>({threads:[id,otherThread].map(id=>({id,title:'Fixture',archived:false,updatedAt:1000})),projects:[],sourceInfo:{}}),
+    desktopRequest:async()=>({ok:false,code:'desktop_unavailable',sent:false}),
+    notifications:{send:async(_device,payload)=>sends.push(JSON.parse(payload))},
+    officialQueue:{enabled:true,run:async p=>{
+      if(p.operation==='probe')return {state:'available',canWithdrawOwnQueued:true};
+      if(p.operation==='baseline')return {state:'available',baseline:{anchors:[],atStart:true}};
+      if(p.operation==='add'){const queueId=randomUUID();queues.set(p.requestId,queueId);return {state:'native_queued',queueId};}
+      if(p.operation==='withdraw'&&p.requestId===removed)return {state:'withdrawn',requestId:removed,queueId:queues.get(removed)};
+      if(p.operation==='withdraw'&&p.requestId===consumed)return {state:'accepted',turnId:turn};
+      if(['withdraw','check'].includes(p.operation))return {state:'unknown'};
+      throw Error('Unexpected original queue operation');
+    }}});
+  await new Promise(done=>app.server.listen(0,'127.0.0.1',done));
+  t.after(async()=>{app.server.closeAllConnections();await new Promise(done=>app.server.close(done));rmSync(directory,{recursive:true,force:true});});
+  const origin='http://127.0.0.1:'+app.server.address().port,auth={Authorization:'Bearer '+app.auth.localToken};
+  const catalog=await fetch(origin+'/api/catalog',{headers:auth}).then(r=>r.json());
+  const post=async(path,body)=>{
+    const r=await fetch(origin+path,{method:'POST',headers:{...auth,Origin:origin,'X-Navigator-Token':catalog.csrfToken,'Content-Type':'application/json'},body:JSON.stringify(body)});
+    assert.ok(r.ok);return r.json();
+  };
+  await post('/api/notifications/subscription',subscription());
+  const active={source:'desktop',runtime:'active',latestTurnId:laterTurn,latestTurnStatus:'inProgress',pendingRequests:[]};
+  scheduler.watch(id,active);scheduler.watch(id,{...active,pendingRequests:[{key:'existing-approval'}]});
+  const db=app.store.db;
+  const claims=()=>db.prepare('SELECT request_id FROM push_native_submissions ORDER BY request_id').all().map(row=>row.request_id);
+  const attention=()=>db.prepare("SELECT id,status FROM push_deliveries WHERE thread_id=? AND kind='attention'").get(id);
+  const originalWatch=()=>JSON.parse(db.prepare('SELECT state FROM push_watches WHERE thread_id=?').get(id).state);
+  const originalAttention=attention(),watched=originalWatch();
+  assert.equal(originalAttention.status,'pending');assert.deepEqual(watched.requests,['existing-approval']);
+  for(const [thread,requestId] of [[id,removed],[id,consumed],[id,uncertain],[otherThread,other]])
+    assert.equal((await post('/api/tasks/'+thread+'/send',{intent:'queue-and-open',requestId,text:'Synthetic '+requestId})).status,'native_queued');
+  assert.deepEqual(claims(),[removed,consumed,uncertain,other].sort());
+  const withdraw=requestId=>post('/api/tasks/'+id+'/codex-queue/'+requestId+'/withdraw',{operationId:randomUUID(),expectedRevision:0});
+  assert.equal((await withdraw(uncertain)).status,'unknown');assert.deepEqual(claims(),[removed,consumed,uncertain,other].sort());
+  assert.equal((await withdraw(removed)).status,'withdrawn');
+  const late=await withdraw(consumed);assert.equal(late.status,'not_removed');assert.equal(late.turnId,turn);
+  assert.deepEqual(claims(),[consumed,uncertain,other].sort());assert.deepEqual(originalWatch(),watched);assert.deepEqual(attention(),originalAttention);
+
+  // The latest visible turn is an unrelated interruption. Only the exact retained
+  // native submission can deliver the earlier consumed turn's terminal.
+  writeFileSync(file,[meta,row('event_msg',{type:'task_started',turn_id:turn},clock+1),
+    row('event_msg',{type:'task_complete',turn_id:turn},clock+2),
+    row('event_msg',{type:'task_started',turn_id:laterTurn},clock+3),
+    row('event_msg',{type:'turn_aborted',turn_id:laterTurn},clock+4),''].join('\n'));
+  for(let i=0;i<4;i++){clock+=11000;await scheduler.tick();}
+  const eventId=createHash('sha256').update(id+':completed:'+turn).digest('hex');
+  assert.deepEqual(sends.map(p=>[p.threadId,p.eventId,p.body]),[[id,eventId,'任务已完成']]);
+  assert.deepEqual(claims(),[uncertain,other].sort());assert.deepEqual(attention(),originalAttention);
 });
