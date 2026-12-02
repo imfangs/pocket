@@ -107,6 +107,58 @@ test('a malformed success receipt reconciles the exact endpoint and reports an u
   ]);
 });
 
+test('a successful removal receipt can precede a newer enrollment of the same endpoint', async t => {
+  const f = fixture(t, { receipt: async ({ bindings, endpoint, method }) => {
+    assert.equal(method, 'DELETE');
+    bindings.delete(endpoint);
+    // The second registration has committed by the time the first reply arrives.
+    bindings.add(endpoint);
+    return { enabled: false };
+  } });
+  f.bindings.add(first);
+  const { binding } = await readNotificationBinding(machine, signal());
+  const result = await changeNotificationBinding(machine, binding, signal());
+  assert.equal(result.binding.enabled, true);
+  assert.equal(result.message, '');
+  assert.deepEqual(f.requests.slice(-2), [
+    { route:'subscription', method:'DELETE', endpoint:first }, { route:'state', method:'POST', endpoint:first },
+  ]);
+  assert.equal(f.requests.filter(call => call.route === 'subscription').length, 1);
+});
+
+test('enabling a replacement endpoint retires only the earlier enrollment on this Mac', async t => {
+  const f = fixture(t);
+  const other = 'https://push.invalid/another-device';
+  f.bindings.add(other);
+  const firstRead = await readNotificationBinding(machine, signal());
+  await changeNotificationBinding(machine, firstRead.binding, signal());
+  f.current.endpoint = second;
+  const replacement = await readNotificationBinding(machine, signal());
+  const result = await changeNotificationBinding(machine, replacement.binding, signal());
+  assert.deepEqual(result.binding, { ...replacement.binding, enabled: true });
+  assert.deepEqual([...f.bindings], [other, second]);
+  await logoutWithNotifications(machine);
+  assert.deepEqual([...f.bindings], [other]);
+});
+
+test('an uncertain retirement stays attached to the phone until its logout completes', async t => {
+  let uncertain = true;
+  const f = fixture(t, { receipt: async ({ bindings, endpoint, method }) => {
+    if (method === 'POST') { bindings.add(endpoint); return { enabled:true }; }
+    if (endpoint === first && uncertain) { uncertain = false; throw Error('retirement unavailable'); }
+    bindings.delete(endpoint); return { enabled:false };
+  } });
+  const other = 'https://push.invalid/another-device';
+  f.bindings.add(other);
+  await changeNotificationBinding(machine, (await readNotificationBinding(machine, signal())).binding, signal());
+  f.current.endpoint = second;
+  await changeNotificationBinding(machine, (await readNotificationBinding(machine, signal())).binding, signal());
+  assert.deepEqual([...f.bindings], [other, first, second]);
+  await logoutWithNotifications(machine);
+  assert.deepEqual(f.requests.find(call => call.route === 'logout').endpoints, [first, second]);
+  assert.deepEqual([...f.bindings], [other]);
+});
+
 
 test('logout releases a pending permission prompt and the previous choice cannot enroll after login', async t => {
   const answer = Promise.withResolvers();

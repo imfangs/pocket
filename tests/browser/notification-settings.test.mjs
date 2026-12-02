@@ -140,6 +140,43 @@ function scenario(engine, title, run, options) {
 }
 
 for (const engine of engines) {
+  scenario(engine, 'a late notification acknowledgement reflects the newer choice made in another tab', async h => {
+    await phone(h, { existing: true });
+    const registered = gate(), previousReply = gate();
+    const { enabled, calls, writes } = await macs(h, { wandou: true, intercept: async ({ call, reply, enabled }) => {
+      if (call.path !== 'subscription' || call.method !== 'POST') return;
+      enabled[call.machine] = true;
+      registered.release();
+      await previousReply.promise;
+      await reply({ enabled: true });
+      return true;
+    } });
+    const first = await h.open(null);
+    try {
+      await openSettings(first);
+      await expectAction(first, off);
+      await action(first, off).click();
+      await registered.promise;
+
+      const second = await h.open(null);
+      await openSettings(second);
+      await expectAction(second, on);
+      await action(second, on).click();
+      await expectAction(second, off);
+      assert.deepEqual(enabled, { ged: false, wandou: true });
+
+      await first.bringToFront();
+      const since = calls.length;
+      previousReply.release();
+      await action(first, off).or(action(first, on)).waitFor();
+      assert.equal(await settings(first).getByRole('button').innerText(), off);
+      assert.deepEqual(calls.slice(since), [{ machine: 'ged', path: 'state', method: 'POST', endpoint }]);
+      assert.deepEqual(writes().map(call => [call.machine, call.method, call.endpoint]), [
+        ['ged', 'POST', endpoint], ['ged', 'DELETE', endpoint],
+      ]);
+    } finally { previousReply.release(); }
+  });
+
   scenario(engine, 'a failed logout refreshes the notification control after its Mac removal already committed', async h => {
     await phone(h, { existing: true });
     const { enabled, writes } = await macs(h, { ged: true, wandou: true });

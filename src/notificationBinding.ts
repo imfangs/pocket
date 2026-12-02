@@ -7,7 +7,7 @@ import { holdReload } from "./updateSafety.ts";
 export type NotificationBinding = { publicKey: string; endpoint: string | null; enabled: boolean };
 type Change = { endpoint: string; enabled: boolean; acknowledged?: boolean; rejection?: string };
 type Result = { binding: NotificationBinding | null; message: string };
-type Session = { lifetime: AbortController; change?: Promise<Result>; unconfirmed?: Change; lastEnrollment?: string };
+type Session = { lifetime: AbortController; change?: Promise<Result>; unconfirmed?: Change; enrollments: Set<string> };
 const sessions = new Map<string, Session>();
 export const notificationLogoutFailedEvent = "pocket-notification-logout-failed";
 
@@ -18,7 +18,7 @@ const changedEndpointMessage = "此设备的推送订阅已更换，已核对当
 function bindingSession(machine: string) {
   let session = sessions.get(machine);
   if (!session) {
-    session = { lifetime: new AbortController() };
+    session = { lifetime: new AbortController(), enrollments: new Set() };
     sessions.set(machine, session);
   }
   return session;
@@ -67,17 +67,17 @@ async function observeBinding(machine: string, session: Session, publicKey: stri
   checkOwner(machine, signal);
   const change = session.unconfirmed;
   // First account for the original write. The browser might since have replaced its endpoint.
-  const original = change ? change.acknowledged ?? await endpointEnabled(machine, change.endpoint, signal) : null;
+  const original = change ? await endpointEnabled(machine, change.endpoint, signal) : null;
   const endpoint = (await browserSubscription(signal))?.endpoint ?? null;
   const enabled = endpoint === null ? false : change?.endpoint === endpoint && original !== null ? original : await endpointEnabled(machine, endpoint, signal);
   checkOwner(machine, signal);
-  if (change?.enabled === false && original === false && session.lastEnrollment === change.endpoint) delete session.lastEnrollment;
-  if (enabled && endpoint && !session.lastEnrollment) session.lastEnrollment = endpoint;
+  if (change?.enabled === false && original === false) session.enrollments.delete(change.endpoint);
+  if (enabled && endpoint) session.enrollments.add(endpoint);
   let message = "";
   if (change) {
     if (session.unconfirmed === change) delete session.unconfirmed;
     if (endpoint !== change.endpoint) message = changedEndpointMessage;
-    else if (original !== change.enabled)
+    else if (original !== change.enabled && change.acknowledged === undefined)
       message = change.rejection ?? (change.enabled ? "通知仍未开启，请重试。" : "通知仍然开启，请重试。");
   }
   return { binding: { publicKey, endpoint, enabled }, message };
@@ -105,6 +105,7 @@ async function applyChange(machine: string, session: Session, binding: Notificat
   const enabled = !binding.enabled;
   const release = holdReload("通知设置尚未完成，请稍后更新。");
   let changedBeforeTap = false;
+  let submittedEndpoint: string | undefined;
   try {
     checkGesture();
     // iOS requires requestPermission to start directly in the user's click handler.
@@ -131,8 +132,9 @@ async function applyChange(machine: string, session: Session, binding: Notificat
       if (!subscription) throw Error("暂时无法读取通知设置");
       const change: Change = { endpoint: subscription.endpoint, enabled };
       const payload = enabled ? subscription.toJSON() : { endpoint: subscription.endpoint };
+      submittedEndpoint = change.endpoint;
       session.unconfirmed = change;
-      if (enabled) session.lastEnrollment = change.endpoint;
+      if (enabled) session.enrollments.add(change.endpoint);
       try {
         // Once dispatched, let the receipt settle even if the initiating dialog closes.
         const receipt = await api<{ enabled: boolean }>("/api/notifications/subscription", enabled ? "POST" : "DELETE", payload, { signal: session.lifetime.signal });
@@ -143,8 +145,22 @@ async function applyChange(machine: string, session: Session, binding: Notificat
     }
   } finally { release(); }
   try {
-    const result = await observeBinding(machine, session, binding.publicKey, session.lifetime.signal);
+    let result = await observeBinding(machine, session, binding.publicKey, session.lifetime.signal);
     if (changedBeforeTap) result.message = changedEndpointMessage;
+    // Retire only this phone's known old registrations, after its replacement
+    // was explicitly enabled and observed on the same Mac. Passive reads never write.
+    if (enabled && result.binding?.enabled && submittedEndpoint === result.binding.endpoint && session.enrollments.size > 1) {
+      for (const endpoint of session.enrollments) {
+        if (endpoint === submittedEndpoint) continue;
+        if ((await browserSubscription(signal))?.endpoint !== submittedEndpoint) break;
+        checkGesture();
+        try {
+          const receipt = await api<{ enabled: boolean }>("/api/notifications/subscription", "DELETE", { endpoint }, { signal });
+          if (receipt?.enabled === false) session.enrollments.delete(endpoint);
+        } catch { /* Keep the exact endpoint available for sign-out or another explicit replacement. */ }
+      }
+      result = await observeBinding(machine, session, binding.publicKey, session.lifetime.signal);
+    }
     return result;
   } catch {
     return { binding: null, message: notificationReadFailure(machine) };
@@ -167,7 +183,6 @@ export function notificationReadFailure(machine: string) {
 export async function logoutWithNotifications(machine: string) {
   const session = bindingSession(machine);
   session.lifetime.abort();
-  const original = session.lastEnrollment ?? session.unconfirmed?.endpoint;
   const fence = readingCacheFence(machine);
   const ownsLogout = () => sessions.get(machine) === session && currentMachineId() === machine && readingCacheFence(machine) === fence;
   const checkLogoutOwner = () => {
@@ -175,7 +190,12 @@ export async function logoutWithNotifications(machine: string) {
   };
   try {
     const current = "serviceWorker" in navigator && "PushManager" in window ? await browserSubscription() : null;
-    const endpoints = [...new Set([original, current?.endpoint].filter((value): value is string => !!value))];
+    const endpoints = new Set(session.enrollments);
+    // The last submitted and the current endpoint are the two that may still
+    // race sign-out. Earlier known registrations receive their own confirmed removal.
+    for (const endpoint of [session.unconfirmed?.endpoint, current?.endpoint]) {
+      if (endpoint) { endpoints.delete(endpoint); endpoints.add(endpoint); }
+    }
     // Older Mac versions clean up with DELETE. The logout body also lets an updated
     // Mac revoke both endpoints together with the original cookie session.
     for (const endpoint of endpoints) {
@@ -184,9 +204,10 @@ export async function logoutWithNotifications(machine: string) {
       if (receipt?.enabled !== false) throw Error("退出未完成，请检查连接后重试。");
     }
     checkLogoutOwner();
+    const notificationEndpoints = [...endpoints].slice(-2);
     let receipt: { authenticated: unknown } | null;
     try {
-      receipt = await api("/api/auth/logout", "POST", endpoints.length ? { notificationEndpoints: endpoints } : {});
+      receipt = await api("/api/auth/logout", "POST", notificationEndpoints.length ? { notificationEndpoints } : {});
     } catch (error) {
       if (error instanceof Error && "status" in error && Number(error.status) < 500) throw error;
       receipt = null; // An interrupted response may follow a committed logout.
@@ -201,7 +222,7 @@ export async function logoutWithNotifications(machine: string) {
     return true;
   } catch (error) {
     if (!ownsLogout()) return false;
-    sessions.set(machine, { lifetime: new AbortController(), lastEnrollment: original });
+    sessions.set(machine, { lifetime: new AbortController(), enrollments: session.enrollments });
     // Cleanup may have succeeded even though sign-out failed. Re-read any open settings.
     window.dispatchEvent(new CustomEvent(notificationLogoutFailedEvent, { detail: machine }));
     throw error;
