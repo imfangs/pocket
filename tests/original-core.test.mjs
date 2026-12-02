@@ -244,6 +244,33 @@ test('idle automatic queue readiness and failed/interrupted identities come from
   }
 });
 
+test('visible history identifies the writable original turn independently of saved reading metadata', async () => {
+  const history = { operation: 'history', threadId, codexHome: payload.codexHome };
+  const f = fixture({ active: true });
+  f.adapter.readHistory = async () => ({ activeTurnId: startedId, messages: [{ id: 'saved', role: 'user', text: 'Still readable' }] });
+  const live = await f.adapter.request(history);
+  assert.equal(live.activeTurnId, activeId);
+  assert.equal(live.canSend, true);
+
+  const request = f.options.rpc.request.bind(f.options.rpc);
+  f.options.rpc.request = (method, params) => method === 'thread/turns/list'
+    ? { data: [activeId, startedId].map(id => ({ id, status: 'inProgress' })) } : request(method, params);
+  const ambiguous = await f.adapter.request(history);
+  assert.equal(ambiguous.activeTurnId, null);
+  assert.equal(ambiguous.canSend, false);
+  assert.equal(ambiguous.messages[0].text, 'Still readable');
+
+  f.options.rpc.request = async (method, params) => {
+    const result = await request(method, params);
+    if (method === 'thread/turns/list') f.thread.status = { type: 'idle' };
+    return result;
+  };
+  const finishedDuringRead = await f.adapter.request(history);
+  assert.equal(finishedDuringRead.activeTurnId, null);
+  assert.equal(finishedDuringRead.canSend, false);
+  assert.equal(finishedDuringRead.messages[0].text, 'Still readable');
+});
+
 test('official subAgent source and runtime advancing after the second snapshot cannot execute', async () => {
   const child = fixture(); child.thread.source = { subAgent: { thread_spawn: {} } };
   assert.equal((await child.adapter.request(payload)).sent, false);

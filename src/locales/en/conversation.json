@@ -31,6 +31,7 @@
   "可能在所选 Mac 打开此会话。忙时排队，本轮完成后自动进入下一轮。": "May open this chat on the selected Mac. If it is busy, your message starts a new turn after the current one completes.",
   "通过 Codex 队列发送。原会话忙时，本轮完成后自动续发。": "Sends through the Codex queue. If the original chat is busy, your message runs after the current turn completes.",
   "发送前会核对原会话。能引导当前轮时直接发送，否则加入 Codex 队列。": "Pocket checks the original chat before sending. If the current turn can accept your message, it goes there. Otherwise it joins the Codex queue.",
+  "发送前会核对这一轮。只有这一轮仍在运行时才会发送。": "Pocket checks this turn and sends only if it is still running.",
   "可发送到 Codex": "Codex can receive messages",
   "重试发送连接": "Retry delivery connection",
   "正在检查发送方式…": "Checking delivery…",

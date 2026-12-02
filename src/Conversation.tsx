@@ -87,6 +87,8 @@ const statuses: Record<string, string> = {
   unavailable: "未连接",
 };
 const emptyQueryTargets: ReadonlyMap<string, HTMLElement> = new Map();
+const isTurnId = (value: unknown): value is string =>
+  typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
 export default function Conversation({
   thread,
   drafts,
@@ -492,7 +494,12 @@ export default function Conversation({
   const freshDesktop = () => online && activityObserved && !showingDiskPreview && !connecting && !connectionFailed &&
     !compatibilityCode && !historyError && history?.source === "desktop" && history.canSend &&
     liveSample.current?.scope === runScope && performance.now() - liveSample.current.receivedAt <= runtimeObservationFreshMs;
-  const useDeliveryQueue = newMessage && !freshDesktop();
+  const visibleTurn = autoDirect && !attachments.length && networkObserved.current.history && !showingDiskPreview && !compatibilityCode &&
+    history?.source === "desktop" && history.canCheckActiveTurn &&
+    history.canSend && history.resumeState === "resumed" && history.runtime === "active" && history.latestTurnStatus === "inProgress" &&
+    !history.queuePaused && !history.outbox?.length && !history.pendingRequests?.length && !history.compaction?.active &&
+    isTurnId(history.latestTurnId) ? history.latestTurnId : null;
+  const useDeliveryQueue = newMessage && !visibleTurn && !freshDesktop();
   const nativePrimary = useDeliveryQueue && canDeliverText && (!attachments.length || codexQueue.canSendAttachments);
   const canRecheckOriginalTurn = autoDirect && !attachments.length && canDeliverText && networkObserved.current.history &&
     history?.source === "rollout" && history.canCheckActiveTurn && history.canAttemptSend !== false && !compatibilityCode &&
@@ -554,7 +561,7 @@ export default function Conversation({
     : history?.compaction?.active ? "" : runUnconfirmed ? "状态待核对" : statuses[history?.runtime || ""] || "";
   // Queue storage only needs the Mac API; a stale desktop read is not a reason
   // to reject the user's next instruction. Dispatch still checks fresh state.
-  const enqueue = shouldEnqueueNewMessage(autoDirect, history, !!compatibilityCode || !!historyError || useDeliveryQueue);
+  const enqueue = !visibleTurn && shouldEnqueueNewMessage(autoDirect, history, !!compatibilityCode || !!historyError || useDeliveryQueue);
   const sendAndConnect = !compatibilityCode && enqueue && history?.runtime !== "active" && !history?.outbox?.length && history?.source !== "desktop";
   const composer = useReadingComposer({ hasContent: shownMessages.length > 0 || hasReadableFailure, hasDraft: draft.text.length > 0,
     hasAttachments: attachments.length > 0 || !!attachmentError || attachmentRecoveryNeeded,
@@ -803,6 +810,7 @@ export default function Conversation({
       setError(
         receipt.status === "not_found"
           ? "未收到这次提交，可以重新发送。"
+          : receipt.expectedTurnId && receipt.code === "thread_changed" ? "会话状态已变化，本次操作已停止，请确认后再操作。"
           : receipt.code === "desktop_preflight_timeout" ? "连接超时，这次没有发送，可以重试。"
           : "会话暂时无法接收消息，请稍后重试。",
       );
@@ -859,25 +867,30 @@ export default function Conversation({
         return;
       } finally { checkingNativeDraft.current = false; }
     }
-    let expectedTurnId: string | null = null;
-    if (newMessage && !saveInPocket && canRecheckOriginalTurn && !codexQueue.hasOutstanding()) {
-      // The saved history cannot say whether the original writer reconnected.
-      // Only a Mac that advertises a turn-bound write can promote this click.
+    // Keep the turn the user saw, including while the transport or the receipt
+    // journal is busy. Only the original executor can admit this follow-up.
+    const displayed = plainText && !saveInPocket ? visibleTurn : null;
+    let expectedTurnId = displayed;
+    let visibleTurnChanged = !!displayed && !!history?.activeTurnId && history.activeTurnId !== displayed;
+    // Older capable Macs supplied the latest live turn without a separate active
+    // ID. Confirm that turn, and recheck a live sample that expired before Send.
+    const recheckDisplayed = !!displayed && !visibleTurnChanged && (!history?.activeTurnId || !freshDesktop());
+    if (recheckDisplayed || newMessage && !saveInPocket && canRecheckOriginalTurn && !codexQueue.hasOutstanding()) {
       checkingNativeDraft.current = true;
       setSending(true);
       try {
         const target = await api<{ threadId: string; activeTurnId: string | null }>(
           `/api/tasks/${thread.id}/send`, "GET", undefined, { timeoutMs: 1500 });
-        if (!target || target.threadId !== thread.id || (target.activeTurnId !== null &&
-            (typeof target.activeTurnId !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(target.activeTurnId)))) {
+        if (!target || target.threadId !== thread.id || (target.activeTurnId !== null && !isTurnId(target.activeTurnId))) {
           if (owns()) setError("暂时无法读取，请重试。");
           return;
         }
-        expectedTurnId = target.activeTurnId;
+        if (displayed) visibleTurnChanged = target.activeTurnId !== displayed;
+        else expectedTurnId = target.activeTurnId;
       } catch (error) {
         // A slow or unreachable owner made no submission. A response from
         // the wrong Mac or an expired login must never initiate a write.
-        if (!isNetworkError(error) && ((error as { status?: number }).status ?? 0) < 500) {
+        if (displayed || !isNetworkError(error) && ((error as { status?: number }).status ?? 0) < 500) {
           if (owns()) setError(readableRequestError(error, "暂时无法读取，请重试。"));
           return;
         }
@@ -926,6 +939,10 @@ export default function Conversation({
           await codexQueue.check(existing); return;
         }
       } finally { checkingNativeDraft.current = false; }
+    }
+    if (visibleTurnChanged) {
+      if (owns()) { setError("会话状态已变化，本次操作已停止，请确认后再操作。"); void load(); }
+      return;
     }
     const native = !expectedTurnId && newMessage && !freshDesktop() && !saveInPocket;
     const submitQueued = enqueue && !expectedTurnId;
@@ -1382,6 +1399,9 @@ export default function Conversation({
         {!recoveryVisible && !inlineAttachmentRecovery && !showConnectionState && online && !historyError && history?.runtime === "active" && !history.compaction?.active && !history.pendingRequests?.length && <span className="composer-inline-state composer-inline-runtime" role="status" data-state="running">{t("运行中")}</span>}
         </div>
         </div>
+        {newMessage && visibleTurn && (!history?.activeTurnId || !freshDesktop()) && <small className="composer-delivery-hint" data-composer-reading-control="">
+          {t("发送前会核对这一轮。只有这一轮仍在运行时才会发送。")}
+        </small>}
         {nativePrimary && <small className="composer-delivery-hint" data-composer-reading-control="">
           {imageBytesExceeded ? t("图片总量超过此 Mac 的 {{limit}} 上限，请移除部分图片。", {limit: attachmentSize(codexQueue.maxNativeImageBytes)}) :
             attachments.length ? waitingForUploads ? t("附件上传完成后即可发送到 Codex。") :

@@ -278,11 +278,17 @@ export class OriginalCoreAdapter {
         if (after.owner.fingerprint !== first.owner.fingerprint) throw fault('original_core_changed');
         const turns = turnWindow(await this.rpc.request('thread/turns/list', { threadId: payload.threadId, limit: 10, sortDirection: 'desc' }));
         const latest = turns[0];
-        let canSend = false;
-        try { const proven = await this.snapshot(payload, { settings: true }); canSend = this.writable(proven.thread); }
-        catch { /* Read capability does not manufacture a missing write proof. */ }
+        let canSend = false, activeTurnId = null;
+        try {
+          const proven = await this.snapshot(payload, { settings: true });
+          if (proven.owner.fingerprint === after.owner.fingerprint && proven.thread.sessionId === after.thread.sessionId &&
+              proven.thread.status.type === after.thread.status.type && this.writable(proven.thread)) {
+            if (proven.thread.status.type === 'active') activeTurnId = currentActiveTurn(turns);
+            canSend = activeTurnId !== null || !turns.some(turn => turn.status === 'inProgress');
+          }
+        } catch { /* The history remains readable when the writable turn cannot be verified. */ }
         return { ...display, ok: true, source: 'desktop', resumeState: 'resumed', runtime: after.thread.status.type, checkedAt: Date.now(),
-          canSend, canAttemptSend: canSend, canStop: false, canCompact: false, canAttemptCompact: false,
+          activeTurnId, canSend, canAttemptSend: canSend, canStop: false, canCompact: false, canAttemptCompact: false,
           queueReady: canSend && after.thread.status.type === 'idle' && (!latest || latest.status === 'completed'),
           ...(latest ? { latestTurnId: latest.id, latestTurnStatus: latest.status } : {}),
           hint: canSend ? '消息会提交至原桌面会话，沿用原模型与权限。' : '原桌面状态已读取；发送需要额外核验原 Core 和会话权限。' };

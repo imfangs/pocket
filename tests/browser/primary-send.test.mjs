@@ -11,6 +11,175 @@ const primary = page => page.locator('.conversation-composer button.primary');
 const offlineOwner = { source: 'rollout', runtime: 'unavailable', canSend: false, canAttemptSend: false, connection: { status: 'failed', code: 'desktop_disconnected', checkedAt: Date.now() } };
 
 for (const engine of engines) {
+  test(`${engine}: an immediate follow-up belongs to the live turn shown when Send was pressed`, async t => {
+    const h = await createHarness(engine); t.after(() => h.close());
+    const turnA = 'a7100000-0000-4000-8000-000000000081', turnB = 'a7100000-0000-4000-8000-000000000082';
+    const showTurn = turn => h.patchHistory(ids.regular, { source: 'desktop', resumeState: 'resumed', runtime: 'active',
+      canSend: true, canCheckActiveTurn: true, latestTurnId: turn, activeTurnId: turn, latestTurnStatus: 'inProgress',
+      messages: [{ id: 'working-' + turn, role: 'assistant', text: 'Working on ' + turn, turnId: turn }] });
+    showTurn(turnA);
+    let currentTurn = turnA, respond;
+    const paused = new Promise(resolve => { respond = resolve; }); t.after(respond);
+    const posts = [], deliveredTo = [];
+    await h.route('**/tasks/*/messages', async route => {
+      const body = route.request().postDataJSON();
+      posts.push(body);
+      const accepted = !body.expectedTurnId || body.expectedTurnId === currentTurn;
+      if (accepted) deliveredTo.push(currentTurn);
+      const receipt = { requestId: body.requestId, expectedTurnId: body.expectedTurnId,
+        submittedTextSha256: createHash('sha256').update(body.text).digest('hex'),
+        ...(accepted ? { status: 'accepted', turnId: currentTurn } : { status: 'rejected', code: 'thread_changed' }) };
+      await paused;
+      await route.fulfill({ json: receipt });
+    });
+    const page = await h.open(), input = editor(page), send = primary(page);
+    const correction = 'change only the answer already in progress';
+    await input.fill(correction);
+    await page.getByText('Working on ' + turnA, { exact: true }).waitFor();
+    currentTurn = turnB;
+    const submitting = page.waitForRequest(r => r.method() === 'POST' && r.url().endsWith('/messages'));
+    await send.click(); await submitting;
+    await input.fill('independent next draft'); respond();
+    await page.waitForFunction(() => !document.querySelector('.conversation-composer button.primary').disabled);
+    assert.deepEqual(deliveredTo, [], 'A-bound input reached a different turn');
+    assert.equal(posts.length, 1); assert.equal(posts[0].expectedTurnId, turnA);
+    const rejected = page.locator(`article[data-query-id="${posts[0].requestId}"][data-query-state="rejected"]`);
+    await rejected.waitFor();
+    assert.ok((await rejected.innerText()).includes(correction));
+    await rejected.getByRole('button', { name: '重新编辑' }).waitFor();
+    assert.equal(await input.inputValue(), 'independent next draft');
+    showTurn(turnB); await refresh(page);
+    await page.getByText('Working on ' + turnB, { exact: true }).waitFor();
+    const accepted = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith('/messages'));
+    await input.press('Enter'); await accepted;
+    await page.locator(`article[data-query-id="${posts[1].requestId}"][data-query-state="accepted"]`).waitFor();
+    assert.deepEqual(deliveredTo, [turnB]);
+    assert.equal(posts.length, 2); assert.equal(posts[1].expectedTurnId, turnB);
+    assert.notEqual(posts[1].requestId, posts[0].requestId);
+    assert.ok(posts.every(post => post.autoDirect === true && !post.enqueue));
+    // A turn can end with no successor. A late follow-up must not start a new turn.
+    currentTurn = null;
+    await input.fill('for the turn that just ended'); await send.click();
+    await page.locator('article[data-query-state="rejected"]').filter({ hasText: 'for the turn that just ended' }).waitFor();
+    assert.equal(posts.length, 3); assert.equal(posts[2].expectedTurnId, turnB);
+    assert.deepEqual(deliveredTo, [turnB]);
+    assert.equal(h.calls.filter(call => call.action === 'send' && call.method === 'POST').length, 0);
+    assert.deepEqual(h.errors, []); assert.deepEqual(h.unexpected, []);
+  });
+
+  test(`${engine}: an expired visible turn keeps its unsent draft and cannot send to the next native queue`, async t => {
+    const h = await createHarness(engine); t.after(() => h.close());
+    const turn = ids.empty;
+    h.patchHistory(ids.regular, { source: 'desktop', runtime: 'active', canSend: true, canCheckActiveTurn: true,
+      checkedAt: Date.now(), latestTurnStatus: 'inProgress', activeTurnId: turn, latestTurnId: turn,
+      messages: [{ id: 'last-known-run', role: 'assistant', text: 'Last known original turn', turnId: turn }] });
+    const writes = [], checks = [];
+    let currentTurn = ids.regular;
+    await h.route('**/codex-queue', route => route.fulfill({ json: { available: true, canSendAndOpen: true, items: [] } }));
+    await h.route('**/tasks/*/send', route => {
+      if (route.request().method() === 'GET') {
+        checks.push(turn);
+        return route.fulfill({ json: { threadId: ids.regular, activeTurnId: currentTurn } });
+      }
+      const body = route.request().postDataJSON(); writes.push(body);
+      return route.fulfill({ json: { requestId: body.requestId, status: 'native_queued', text: body.text } });
+    });
+    await h.route('**/tasks/*/messages', route => {
+      const body = route.request().postDataJSON(); writes.push(body);
+      return route.fulfill({ json: { requestId: body.requestId, expectedTurnId: body.expectedTurnId, turnId: currentTurn,
+        status: 'accepted', submittedTextSha256: createHash('sha256').update(body.text).digest('hex') } });
+    });
+    const page = await h.open(), input = editor(page);
+    await page.getByText('Last known original turn', { exact: true }).waitFor();
+    await input.fill('for the older visible answer');
+    await page.waitForFunction(() => !document.querySelector('.conversation-composer button.primary').disabled);
+    const gate = h.pause('history', { repeat: true }); t.after(() => gate.release());
+    await page.evaluate(() => {
+      const original = performance.now.bind(performance);
+      Object.defineProperty(performance, 'now', { value: () => original() + 65_000, configurable: true });
+    });
+    await primary(page).click();
+    await page.getByText('会话状态已变化，本次操作已停止，请确认后再操作。', { exact: true })
+      .or(page.locator('[data-codex-request]')).first().waitFor();
+    assert.deepEqual(writes, []);
+    assert.equal(checks.length, 1);
+    assert.equal(h.count('messages'), 0);
+    assert.equal(await input.inputValue(), 'for the older visible answer');
+    currentTurn = turn;
+    await primary(page).click(); await page.locator('article[data-query-state="accepted"]').waitFor();
+    assert.deepEqual(checks, [turn, turn]); assert.equal(writes.length, 1);
+    assert.equal(writes[0].expectedTurnId, turn); assert.equal(writes[0].enqueue, undefined);
+    assert.deepEqual(h.errors, []); assert.deepEqual(h.unexpected, []);
+  });
+
+  test(`${engine}: ordinary sends keep the previous route for legacy, idle, queued and waiting conversations`, async t => {
+    const h = await createHarness(engine); t.after(() => h.close());
+    const turn = ids.empty, requests = [];
+    await h.route('**/codex-queue', route => route.fulfill({ json: { available: true, canSendAndOpen: true, items: [] } }));
+    await h.route('**/tasks/*/messages', route => {
+      const data = route.request().postDataJSON(); requests.push({ route: 'messages', data });
+      return route.fulfill({ json: { requestId: data.requestId, status: data.enqueue ? 'queued' : 'accepted', turnId: turn } });
+    });
+    await h.route('**/tasks/*/send', route => {
+      assert.equal(route.request().method(), 'POST');
+      const data = route.request().postDataJSON(); requests.push({ route: 'send', data });
+      return route.fulfill({ json: { requestId: data.requestId, status: 'native_queued', text: data.text } });
+    });
+    const running = { source: 'desktop', canSend: true, runtime: 'active', latestTurnStatus: 'inProgress',
+      activeTurnId: turn, latestTurnId: turn, canCheckActiveTurn: true };
+    const queueItem = { id: turn, text: 'existing item', status: 'queued', revision: 0, createdAt: Date.now() };
+    const approval = { key: 'approval', kind: 'unsupported', reason: 'Waiting for user', details: '', choices: [], cwd: '/synthetic' };
+    for (const [name, patch, route, queued] of [
+      ['legacy', { canCheckActiveTurn: false }, 'messages', false],
+      ['idle', { runtime: 'idle', latestTurnStatus: 'completed', activeTurnId: null }, 'messages', false],
+      ['queued', { outbox: [queueItem] }, 'messages', true],
+      ['waiting', { canSend: false, pendingRequests: [approval] }, 'send', true],
+      ['off', {}, 'messages', true],
+    ]) {
+      h.patchHistory(ids.regular, { ...running, ...patch, messages: [{ id: name, role: 'assistant', text: name, turnId: turn }] });
+      const page = await h.open(), text = 'Follow up in ' + name;
+      if (name === 'off') {
+        await page.evaluate(() => localStorage.setItem('pocket.auto-direct-send.v1', 'false'));
+        await page.reload();
+      }
+      await page.locator(`[data-message-id="${name}"]`).waitFor(); await editor(page).fill(text);
+      const response = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith('/' + route));
+      await primary(page).click(); await response;
+      const entry = requests.at(-1);
+      assert.equal(entry.route, route); assert.equal(entry.data.text, text); assert.equal(entry.data.expectedTurnId, undefined);
+      assert.equal(!!(entry.data.enqueue || entry.data.intent === 'queue-and-open'), queued);
+      await page.close();
+    }
+    assert.equal(requests.length, 5); assert.deepEqual(h.errors, []); assert.deepEqual(h.unexpected, []);
+  });
+
+  test(`${engine}: a live Mac without an active ID confirms the displayed latest turn before sending`, async t => {
+    const h = await createHarness(engine); t.after(() => h.close());
+    const threadId = ids.regular, turn = ids.empty, text = 'steer the latest displayed turn';
+    h.patchHistory(threadId, { source: 'desktop', runtime: 'active', canSend: true, canCheckActiveTurn: true,
+      activeTurnId: null, latestTurnId: turn, latestTurnStatus: 'inProgress',
+      messages: [{ id: 'latest-legacy-turn', role: 'assistant', text: 'Earlier Mac is working on A', turnId: turn }] });
+    const calls = []; let currentTurn = threadId;
+    await h.route('**/tasks/*/send', route => {
+      calls.push(route.request().method());
+      return route.fulfill({ json: { threadId, activeTurnId: currentTurn } });
+    });
+    await h.route('**/tasks/*/messages', route => {
+      const data = route.request().postDataJSON(); calls.push(data.expectedTurnId);
+      return route.fulfill({ json: { requestId: data.requestId, expectedTurnId: data.expectedTurnId, turnId: currentTurn,
+        status: 'accepted', submittedTextSha256: createHash('sha256').update(data.text).digest('hex') } });
+    });
+    const page = await h.open(), input = editor(page);
+    await page.getByText('Earlier Mac is working on A', { exact: true }).waitFor();
+    await input.fill(text); await primary(page).click();
+    await page.getByText('会话状态已变化，本次操作已停止，请确认后再操作。', { exact: true }).waitFor();
+    assert.deepEqual(calls, ['GET']); assert.equal(await input.inputValue(), text);
+    currentTurn = turn;
+    await primary(page).click(); await page.locator('article[data-query-state="accepted"]').waitFor();
+    assert.deepEqual(calls, ['GET', 'GET', turn]); assert.equal(await input.inputValue(), '');
+    assert.deepEqual(h.errors, []); assert.deepEqual(h.unexpected, []);
+  });
+
   test(`${engine}: a reconnect check binds one submit to the original active turn and preserves a newer draft`, { timeout: 30000 }, async t => {
     const h = await createHarness(engine); t.after(() => h.close());
     const turn = 'a7100000-0000-4000-8000-000000000023';
