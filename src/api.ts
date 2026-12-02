@@ -34,8 +34,9 @@ export function createApiClient(scope: () => MachineId | null = currentMachineId
       const changesAuthentication = method === "POST" && (path === "/api/auth/logout" || path === "/api/auth/login");
       // Cookies can change as soon as headers arrive, before response.json().
       // Supersede preceding requests before dispatch, even if this action fails.
+      // A logout that revokes this device uses the CSRF token of the ending session.
+      let token = path === "/api/auth/login" ? "" : tokens.get(machine) ?? "";
       if (changesAuthentication) invalidateAuthentication(machine);
-      let token = tokens.get(machine) ?? "";
       const kind = readResponseKind(path, method), key = `${machine}:${method}:${path}`, epoch = readEpoch;
       const authEpoch = authenticationEpoch(machine);
       const currentAuthentication = () => authEpoch === authenticationEpoch(machine);
@@ -89,7 +90,7 @@ export function createApiClient(scope: () => MachineId | null = currentMachineId
         }
         if (response.status === 401) expireAuthentication();
         if (!response.ok) throw Object.assign(new Error(data.error || "请求失败"), { status: response.status, ...(typeof data.code === "string" ? { code: data.code } : {}) });
-        if (changesAuthentication) invalidateAuthentication(machine);
+        if (changesAuthentication && currentAuthentication()) invalidateAuthentication(machine);
         const version = kind ? response.headers?.get("ETag") : undefined;
         if (kind && epoch === readEpoch && isReadVersion(version)) reads.put(key, version!, data);
         return data;

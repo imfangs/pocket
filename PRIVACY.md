@@ -79,6 +79,8 @@ The feedback delivery event sent to an enabled analytics service includes the su
 
 Enabling Web Push stores the device's push subscription on the Mac and uses the browser platform's push provider. The encrypted payload includes the conversation title, completion/failure/attention status, machine and conversation identifiers, and an event identifier. The device can display the title on its lock screen under its notification preview settings. A push provider is still an external dependency and can observe connection/delivery metadata.
 
+Notification settings check the selected Mac’s registration for this browser. While an enrollment is being resolved, the page can retain its endpoint in memory to check the outcome after a lost reply. When you sign out, Pocket asks that Mac to remove the current endpoint and a previous enrollment endpoint still known to the page, together with their pending deliveries. The browser’s push subscription remains available to other Macs you have enabled. A notification already delivered to the operating system may remain in Notification Center.
+
 When a notification is tapped, the service worker can store one routing record in the browser’s IndexedDB with the target machine and conversation IDs, click time and browser window IDs. An installed Pocket window can claim the route for up to 30 seconds. A later click replaces it, a successful claim consumes it, and signing out attempts to clear the selected machine’s record. The time limit governs use. An unused record can remain on disk until another notification or installed launch checks it, or the browser clears site data.
 
 ## Practical choices

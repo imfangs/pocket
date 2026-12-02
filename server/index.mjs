@@ -308,7 +308,20 @@ export function makeApp(options = {}) {
         });
       }
       if (method === "POST" && path === "/api/auth/logout") {
-        auth.logout(req);
+        const jsonRequest = String(req.headers["content-type"] || "").startsWith("application/json");
+        const endpoints = jsonRequest ? (await body(req, 8192, true))?.notificationEndpoints : undefined;
+        if (endpoints !== undefined && (!Array.isArray(endpoints) || endpoints.length > 2 ||
+            endpoints.some(endpoint => typeof endpoint !== "string" || !endpoint || endpoint.length > 2048) ||
+            new Set(endpoints).size !== endpoints.length))
+          throw new AppError("通知订阅无效", 400);
+        if (endpoints?.length) {
+          if (!safeEqual(req.headers["x-navigator-token"], csrf)) throw new AppError("请求已过期，请刷新页面", 403);
+          desktop.transaction(() => {
+            if (!auth.authenticate(req)) throw new AppError("请先输入口令", 401);
+            for (const endpoint of endpoints) notifications.unsubscribe(endpoint);
+            auth.logout(req);
+          });
+        } else auth.logout(req);
         res.setHeader(
           "Set-Cookie",
           auth.cookie("", origin.startsWith("https:")),
@@ -398,10 +411,12 @@ export function makeApp(options = {}) {
       }
       if (method === "GET" && path === "/api/notifications")
         return json(res, 200, notifications.config());
-      if (path === "/api/notifications/subscription" && method === "POST")
-        return json(res, 200, notifications.subscribe(await body(req, 4096)));
-      if (path === "/api/notifications/subscription" && method === "DELETE")
-        return json(res, 200, notifications.unsubscribe((await body(req, 4096)).endpoint));
+      if (path === "/api/notifications/subscription" && (method === "POST" || method === "DELETE")) {
+        const input = await body(req, 4096);
+        // A logout may finish while the phone's request body is arriving.
+        if (!auth.authenticate(req, localBearerAllowed)) throw new AppError("请先输入口令", 401);
+        return json(res, 200, method === "POST" ? notifications.subscribe(input) : notifications.unsubscribe(input?.endpoint));
+      }
       if (path === "/api/notifications/state" && method === "POST")
         return json(res, 200, notifications.subscriptionState((await body(req, 4096)).endpoint));
       if (method === "POST" && path === "/api/sync") {

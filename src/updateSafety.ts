@@ -49,6 +49,7 @@ export function useReloadGuard(getter: ReloadGuard) {
 export function isReloadBlockingRequest(path: string, method: string) {
   const verb = method.toUpperCase();
   if (["GET", "HEAD", "OPTIONS"].includes(verb)) return false;
-  // Source synchronization reads Codex and does not submit user-authored work.
-  return !(verb === "POST" && path.split("?")[0] === "/api/sync");
+  // Both POST reads carry request parameters but make no user-authored change.
+  const pathname = path.split("?", 1)[0];
+  return !(verb === "POST" && (pathname === "/api/sync" || pathname === "/api/notifications/state"));
 }

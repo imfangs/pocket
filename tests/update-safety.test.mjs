@@ -46,6 +46,9 @@ test('catalog polling and source sync do not block update, while mutations do', 
   for (const verb of ['GET', 'get', 'HEAD', 'OPTIONS']) assert.equal(isReloadBlockingRequest('/api/tasks/id/history', verb), false);
   assert.equal(isReloadBlockingRequest('/api/sync', 'POST'), false);
   assert.equal(isReloadBlockingRequest('/api/sync?manual=1', 'post'), false);
+  assert.equal(isReloadBlockingRequest('/api/notifications/state', 'POST'), false);
+  assert.equal(isReloadBlockingRequest('/api/notifications/subscription', 'POST'), true);
+  assert.equal(isReloadBlockingRequest('/api/notifications/subscription', 'DELETE'), true);
   for (const verb of ['POST', 'PATCH', 'DELETE']) assert.equal(isReloadBlockingRequest('/api/tasks/id', verb), true);
   assert.equal(isReloadBlockingRequest('/api/sync-other', 'POST'), true);
 });

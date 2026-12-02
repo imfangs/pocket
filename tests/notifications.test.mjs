@@ -108,6 +108,73 @@ test('rotating the Pocket passphrase revokes notification endpoints and pending 
  const {service:s,state,store}=fixture(t);const auth=new AccessControl(store.directory,store.db);s.subscribe(subscription());s.watch(id,state.history);s.watch(id,{...state.history,latestTurnStatus:'completed'});
  auth.setPassphrase('new-private-test-passphrase');assert.equal(s.devices().length,0);assert.equal(store.db.prepare('SELECT count(*) AS n FROM push_deliveries').get().n,0);
 });
+
+test('signing out retires the named phone subscriptions and their notifications together with its session', async t => {
+  const { makeApp } = await import('../server/index.mjs');
+  const directory = mkdtempSync(join(tmpdir(), 'pocket-notification-signout-'));
+  const app = makeApp({ dataDir:directory, codexHome:directory, notifications:{send:async()=>{}},
+    readSource:()=>({threads:[{id,title:'Fixture',archived:false}],projects:[],sourceInfo:{}}) });
+  await new Promise(done => app.server.listen(0, '127.0.0.1', done));
+  t.after(async () => {
+    app.server.closeAllConnections(); await new Promise(done=>app.server.close(done)); rmSync(directory,{recursive:true,force:true});
+  });
+  const origin = 'http://127.0.0.1:' + app.server.address().port;
+  const signIn = async () => {
+    const response = await fetch(origin+'/api/auth/login', {method:'POST', headers:{Origin:origin,'Content-Type':'application/json'},
+      body:JSON.stringify({passphrase:readFileSync(app.auth.passphrasePath,'utf8').trim()})});
+    assert.equal(response.status,200);
+    return response.headers.get('set-cookie').split(';')[0];
+  };
+  const phone = await signIn(), other = await signIn();
+  const {csrfToken} = await fetch(origin+'/api/catalog',{headers:{Cookie:phone}}).then(response=>response.json());
+  const checksAfterBody = new Set();
+  const authenticate = app.auth.authenticate.bind(app.auth);
+  t.mock.method(app.auth,'authenticate',(request, ...args) => {
+    if (request.url === '/api/notifications/subscription' && request.readableEnded)
+      checksAfterBody.add(request.method);
+    return authenticate(request,...args);
+  });
+  const write = (path, cookie, input, csrf = csrfToken, method = 'POST') => fetch(origin+path, {
+    method, headers:{Cookie:cookie,Origin:origin,'Content-Type':'application/json','X-Navigator-Token':csrf},body:JSON.stringify(input)});
+  const older = subscription('https://web.push.apple.com/previous-phone');
+  const current = subscription('https://web.push.apple.com/current-phone');
+  const kept = subscription('https://web.push.apple.com/other-device');
+  for (const item of [older,current,kept]) {
+    assert.equal((await write('/api/notifications/subscription',item===kept ? other : phone,item)).status,200);
+  }
+  // Another open Settings can finish registering the phone between the
+  // compatibility DELETE and the final sign-out.
+  assert.equal((await write('/api/notifications/subscription',phone,{endpoint:current.endpoint},csrfToken,'DELETE')).status,200);
+  assert.equal((await write('/api/notifications/subscription',phone,current)).status,200);
+  assert.deepEqual(checksAfterBody,new Set(['POST','DELETE']));
+  const scheduler = new Notifications(app.store, {}, {send:async()=>{}});
+  scheduler.enqueue(id,'completed','fixture-turn');
+  const db = app.store.db;
+  const snapshot = () => ({
+    devices:db.prepare('SELECT id FROM push_devices ORDER BY id').all().map(r=>r.id),
+    deliveries:db.prepare('SELECT device_id FROM push_deliveries ORDER BY device_id').all().map(r=>r.device_id),
+  });
+  const before = snapshot(), logout = {notificationEndpoints:[older.endpoint,current.endpoint]};
+  assert.equal(before.devices.length,3); assert.deepEqual(before.deliveries,before.devices);
+  assert.equal((await write('/api/auth/logout',phone,logout,'')).status,403);
+  const tooMany = {notificationEndpoints:[...logout.notificationEndpoints,kept.endpoint]};
+  assert.equal((await write('/api/auth/logout',phone,tooMany)).status,400);
+  assert.deepEqual(snapshot(),before);
+  // Both valid records remain intact if an operation fails midway through sign-out.
+  db.exec("CREATE TEMP TRIGGER fixture_stop_logout BEFORE DELETE ON auth_sessions BEGIN SELECT RAISE(ABORT,'fixture'); END");
+  assert.equal((await write('/api/auth/logout',phone,logout)).status,500);
+  db.exec('DROP TRIGGER fixture_stop_logout');
+  assert.deepEqual(snapshot(),before);
+  const completed = await write('/api/auth/logout',phone,logout);
+  assert.equal(completed.status,200); assert.equal((await completed.json()).authenticated,false);
+  const retained = createHash('sha256').update(kept.endpoint).digest('hex');
+  assert.deepEqual(snapshot(),{devices:[retained],deliveries:[retained]});
+  const signedIn = cookie => fetch(origin+'/api/auth/status',{headers:{Cookie:cookie}}).then(r=>r.json());
+  assert.deepEqual(await signedIn(phone),{authenticated:false});
+  assert.deepEqual(await signedIn(other),{authenticated:true});
+  assert.equal((await write('/api/notifications/subscription',phone,current)).status,401);
+  assert.deepEqual(await (await write('/api/notifications/state',other,{endpoint:kept.endpoint})).json(),{enabled:true});
+});
 test('a send accepted before any browser history read is followed through completion',async t=>{
  const {service:s,state}=fixture(t);s.subscribe(subscription());s.followSubmission(id,'turn-1');
  state.history={source:'desktop',runtime:'idle',latestTurnId:'turn-1',latestTurnStatus:'completed',pendingRequests:[]};state.now+=11000;

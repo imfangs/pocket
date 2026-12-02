@@ -20,6 +20,7 @@ import BootSplash from "./BootSplash";
 import { api, invalidateAuthentication } from "./api";
 import { clearReadingCache, subscribeReadingCacheInvalidation } from "./readingCache";
 import { clearSignedOutNotification } from "./notificationTarget";
+import { clearNotificationSession, logoutWithNotifications, unknownLogoutMessage } from "./notificationBinding";
 import { clearQueueReceiptJournal } from "./queueReceiptJournal";
 import { clearFeedbackDrafts } from "./feedbackClient";
 import { createAccessCheck } from "./accessCheck";
@@ -72,7 +73,7 @@ export default function AccessGate() {
   const cachePurge = useRef<ReturnType<typeof clearReadingCache> | null>(null);
   const purgeCache = () => {
     clearQueueReceiptJournal(machine);
-    if (machine) invalidateAuthentication(machine);
+    if (machine) { clearNotificationSession(machine); invalidateAuthentication(machine); }
     const pending = Promise.all([clearReadingCache(machine ?? undefined), clearFeedbackDrafts(machine ?? undefined)])
       .then(([reading, feedbackCleared]) => ({ ...reading, invalidated: reading.invalidated && feedbackCleared }));
     cachePurge.current = pending;
@@ -84,11 +85,13 @@ export default function AccessGate() {
   const [checks] = useState(() => createAccessCheck({
     async request() {
       const d = await api<{ authenticated: boolean }>("/api/auth/status", "GET", undefined, { signal: AbortSignal.timeout(12000) });
-      return d.authenticated === true;
+      if (typeof d?.authenticated !== "boolean") throw new Error("暂时无法读取登录状态");
+      return d.authenticated;
     },
     onResult(authenticated) {
       if (!authenticated && machine) void purgeCache();
       if (authenticated && machine) void authorizeImageReadCache(machine, null);
+      setError(previous => previous === unknownLogoutMessage ? (authenticated ? "退出未完成，请检查连接后重试。" : "") : previous);
       setState(authenticated ? "authenticated" : "locked");
     },
     onFailure() {
@@ -120,7 +123,7 @@ export default function AccessGate() {
     window.addEventListener("navigator-auth-expired", expired);
     const unsubscribeCache = subscribeReadingCacheInvalidation(event => {
       if (event.machine && event.machine !== machine) return;
-      if (machine) invalidateAuthentication(machine);
+      if (machine) { clearNotificationSession(machine); invalidateAuthentication(machine); }
       checks.invalidate(); setState("locked");
     });
     window.addEventListener("online", online);
@@ -144,6 +147,7 @@ export default function AccessGate() {
     setBusy(true);
     setError("");
     try {
+      clearNotificationSession(machine);
       const result = await api<{ authenticated: boolean }>("/api/auth/login", "POST", { passphrase });
       if (!result.authenticated) throw new Error("登录未完成");
       if (machine) void authorizeImageReadCache(machine, null);
@@ -164,21 +168,14 @@ export default function AccessGate() {
     checks.pause();
     setBusy(true);
     try {
-      if ('serviceWorker' in navigator && 'PushManager' in window) {
-        const registration = await navigator.serviceWorker.getRegistration();
-        const subscription = await registration?.pushManager.getSubscription();
-        if (subscription) {
-          await api('/api/notifications/subscription', 'DELETE', {endpoint: subscription.endpoint});
-        }
-      }
-      await api("/api/auth/logout", "POST", {});
-      if (machine) clearSignedOutNotification(machine);
-      const cleared = await purgeCache();
+      if (!machine || !await logoutWithNotifications(machine)) return;
+      clearSignedOutNotification(machine);
       setState("locked");
+      const cleared = await purgeCache();
       setError(cleared.invalidated ? "" : "已退出登录，但本地缓存未能清理，请清除本站数据。");
       setPassphrase("");
-    } catch {
-      setError("退出未完成，请检查连接后重试。");
+    } catch (error) {
+      setError(error instanceof Error && error.message === unknownLogoutMessage ? unknownLogoutMessage : "退出未完成，请检查连接后重试。");
     } finally {
       release();
       checks.resume();
