@@ -579,8 +579,12 @@ export default function Conversation({
   }, [thread.id, historyCache]);
   useEffect(earlierWindow.bindScroll, [earlierWindow.bindScroll]);
   const checkSubmissionReceipt = useCallback(async (requestId: string, options: { automatic?: boolean } = {}) => {
-    if (checkingSubmissions.current.has(requestId)) return;
     const entry = submissions.getThread(thread.id).find(item => item.requestId === requestId);
+    const previous = checkingSubmissions.current.get(requestId);
+    if (previous) {
+      if (options.automatic || !entry?.nativeDelivery) return;
+      previous.abort();
+    }
     if (entry?.nativeStatus && options.automatic) {
       if (document.visibilityState !== "visible" || !submissionReadPolicy.current.claimNative(thread.id, requestId, entry.nativeStatus)) return;
     } else if (entry?.status === "unknown" && !submissionReadPolicy.current.claimUnknown(thread.id, requestId, !options.automatic)) return;
@@ -588,7 +592,7 @@ export default function Conversation({
     checkingSubmissions.current.set(requestId, controller);
     try {
       const receipt = await readOriginalSubmissionReceipt(thread.id, requestId, submissions, api<SubmittedQueryReceipt>,
-        { automatic: options.automatic, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) });
+        { automatic: options.automatic, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(!options.automatic && entry?.nativeDelivery ? 20000 : 10000)]) });
       if (!controller.signal.aborted && receipt?.status === "accepted") {
         confirmAccepted({ requestId, status: "accepted" }); onActivity?.();
       }
@@ -813,7 +817,7 @@ export default function Conversation({
           if (prior) {
             const [id, expected] = prior;
             try {
-              const receipt = await api<Receipt>(`/api/tasks/${thread.id}/messages/${id}`, "GET");
+              const receipt = await api<Receipt>(`/api/tasks/${thread.id}/messages/${id}?depth=deep`, "GET");
               const receivedFiles = receipt.attachmentUploads?.map(file => file.id) ?? [];
               const received = await queueFingerprint(runScope, draft.text.trim(), receivedFiles);
               if (!owns()) return;

@@ -55,6 +55,13 @@ const loopbackSocket = req => {
   const ipv4 = typeof address === "string" ? address.replace(/^::ffff:/i, "") : "";
   return isIP(ipv4) === 4 && ipv4.startsWith("127.");
 };
+function receiptReadOptions(url, individual = true) {
+  const depths = url.searchParams.getAll("depth");
+  if (depths.length && (!individual || depths.length !== 1 || depths[0] !== "deep"))
+    throw new AppError("回执核对范围无效", 400);
+  return { deep: depths.length === 1 };
+}
+
 export function makeApp(options = {}) {
   const deployment = options.deploymentConfig === undefined ? readDeploymentConfig() : normalizeDeploymentConfig(options.deploymentConfig);
   const machineId = options.machineId ?? process.env.NAVIGATOR_MACHINE_ID ?? deployment.machineId ?? "ged";
@@ -493,8 +500,12 @@ export function makeApp(options = {}) {
         }
       }
       const codexQueue = path.match(/^\/api\/tasks\/([a-f0-9-]{36})\/codex-queue(?:\/([a-f0-9-]{36}))?$/i);
-      if (codexQueue && method === "GET")
-        return json(res, 200, codexQueue[2] ? await officialQueue.check(codexQueue[1], codexQueue[2]) : await officialQueue.list(codexQueue[1]));
+      if (codexQueue && method === "GET") {
+        const options = receiptReadOptions(url, !!codexQueue[2]);
+        return json(res, 200, codexQueue[2]
+          ? await officialQueue.check(codexQueue[1], codexQueue[2], options)
+          : await officialQueue.list(codexQueue[1]));
+      }
       if (codexQueue && !codexQueue[2] && method === "POST")
         return json(res, 200, await officialQueue.add(codexQueue[1], await body(req, 70000)));
       const threadAutomations = path.match(/^\/api\/tasks\/([a-f0-9-]{36})\/automations$/i);
@@ -710,7 +721,7 @@ export function makeApp(options = {}) {
         /^\/api\/tasks\/([a-f0-9-]{36})\/messages\/([a-f0-9-]{36})$/i,
       );
       if (receipt && method === "GET")
-        return json(res, 200, await desktop.checkReceipt(receipt[1], receipt[2]));
+        return json(res, 200, await desktop.checkReceipt(receipt[1], receipt[2], receiptReadOptions(url)));
       const outbox = path.match(/^\/api\/tasks\/([a-f0-9-]{36})\/outbox\/([a-f0-9-]{36})(\/(?:send|edit|resume))?$/i);
       const compact = path.match(/^\/api\/tasks\/([a-f0-9-]{36})\/compact$/i);
       const stop = path.match(/^\/api\/tasks\/([a-f0-9-]{36})\/stop$/i);

@@ -119,17 +119,33 @@ function createQueueView(threadId: string, scope: string, trustedReadingScope?: 
     }
     return true;
   };
-  const check = async (expected: CodexQueueReceipt, signal: AbortSignal) => {
+  const receiptReads = new Map<string, { deep: boolean; done: Promise<void> }>();
+  const readReceipt = async (expected: CodexQueueReceipt, signal: AbortSignal, deep: boolean) => {
     const id = expected.requestId;
-    if (busy.has(id) || signal.aborted) return;
     busy.add(id); failedChecks.delete(id); emit();
     try {
-      const row = await api<CodexQueueReceipt>(`${path}/${id}`, "GET", undefined, { signal });
+      const row = await api<CodexQueueReceipt>(`${path}/${id}${deep ? "?depth=deep" : ""}`, "GET", undefined, { signal });
       if (signal.aborted) return;
       if (!validReceipt(row) || !matches(row, expected) || !await adopt(row,signal)) throw Error();
       setWithdrawalRevision(row);
     } catch { if (!signal.aborted) failedChecks.add(id); }
-    finally { busy.delete(id); emit(); }
+    finally { receiptReads.delete(id); busy.delete(id); emit(); }
+  };
+  const check = async (expected: CodexQueueReceipt, signal: AbortSignal, deep = false): Promise<void> => {
+    const id = expected.requestId;
+    if (signal.aborted) return;
+    const reading = receiptReads.get(id);
+    if (reading) {
+      await reading.done;
+      const current = rows.get(id) ?? expected;
+      if (deep && !reading.deep && !signal.aborted && !terminal(current))
+        await check(current, signal, true);
+      return;
+    }
+    if (busy.has(id)) return; // The original submission is still being sent.
+    const done = readReceipt(expected, signal, deep);
+    receiptReads.set(id, { deep, done });
+    await done;
   };
   const requestWithdrawal = async (id: string, revision: number | null, signal: AbortSignal, priorId?: string) => {
     const result = await withdrawals.request(id,revision,signal,priorId);
@@ -222,7 +238,7 @@ function createQueueView(threadId: string, scope: string, trustedReadingScope?: 
         syncJournal();
         const prior = [...rows.values()].find(row => (unsettled(row) || needsReview.has(row.requestId)) && (sameQueueDraft(hashes.get(row.requestId), hash) ||
           knownContent.has(row.requestId) && row.text === text && sameQueueFiles(row.attachmentIds, ids)));
-        if (prior) { await check(prior, signal); return; }
+        if (prior) { await check(prior, signal, true); return; }
         requestId = crypto.randomUUID();
         const pending: CodexQueueReceipt = { requestId, text, status: "pending", ...(ids.length ? {attachmentIds:ids} : {}) };
         if (ids.length) names.set(requestId, files.map(file => file.name));
@@ -332,5 +348,5 @@ export function useCodexQueue(threadId: string, scope: string, eligible: boolean
     add: async (text: string, files: readonly PublicAttachment[], owns: () => boolean, consume: () => void) => {
       if (lifetime.current) await view.add(text, files, owns, consume, lifetime.current.signal);
     },
-    check: async (row: CodexQueueReceipt) => { if (lifetime.current) await view.check(row, lifetime.current.signal); } };
+    check: async (row: CodexQueueReceipt) => { if (lifetime.current) await view.check(row, lifetime.current.signal, true); } };
 }

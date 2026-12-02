@@ -14,11 +14,11 @@ type ReservationPhase = "posting" | "unknown" | "rejected" | "reserved";
 type SubmissionState = "active" | "cancelling" | "native" | "accepted" | "cancelled" | "restored" | "disposed";
 type UploadSubmission = Intent & { machine: MachineId | null; state: SubmissionState; reservation: ReservationPhase; unsubscribe?: () => void;
   nativeReported?: boolean;
-  timer?: ReturnType<typeof setTimeout>; read?: Promise<SubmissionReceipt>;
+  timer?: ReturnType<typeof setTimeout>; read?: { deep: boolean; result: Promise<SubmissionReceipt> };
   recovery?: { attachments: readonly PublicAttachment[]; remaining: Set<string>; released: boolean } };
 type Transport = {
   reserve: (intent: Intent, signal?: AbortSignal) => Promise<SubmissionReceipt>;
-  receipt: (threadId: string, requestId: string, signal?: AbortSignal) => Promise<SubmissionReceipt>;
+  receipt: (threadId: string, requestId: string, signal?: AbortSignal, deep?: boolean) => Promise<SubmissionReceipt>;
   cancel: (threadId: string, requestId: string, revision: number, signal?: AbortSignal) => Promise<unknown>;
 };
 const transport: Transport = {
@@ -28,7 +28,7 @@ const transport: Transport = {
     attachmentUploads: intent.files.map(file => ({ id: file.id, name: file.name, size: file.size, mime: file.mime,
       ...(file.sourceSha256 ? { sourceSha256: file.sourceSha256 } : {}) })),
   }, { signal, timeoutMs: 18000 }),
-  receipt: (threadId, requestId, signal) => api(`/api/tasks/${threadId}/messages/${requestId}`, "GET", undefined, { signal, timeoutMs: 10000 }),
+  receipt: (threadId, requestId, signal, deep) => api(`/api/tasks/${threadId}/messages/${requestId}${deep ? "?depth=deep" : ""}`, "GET", undefined, { signal, timeoutMs: deep ? 20000 : 10000 }),
   cancel: (threadId, requestId, revision, signal) => api(`/api/tasks/${threadId}/outbox/${requestId}`, "DELETE", { expectedRevision: revision }, { signal }),
 };
 
@@ -127,14 +127,15 @@ export function createAttachmentSubmissionManager(drafts: Map<string, QueryDraft
     }
     else schedule(record);
   };
-  const check = (record: UploadSubmission): Promise<SubmissionReceipt> => {
-    if (record.read) return record.read;
+  const check = (record: UploadSubmission, deep = false): Promise<SubmissionReceipt> => {
+    if (record.read && (!deep || record.read.deep)) return record.read.result;
     if (!current(record)) return Promise.reject(new Error("提交所属电脑已变化，请重新核对。"));
-    const pending = request.receipt(record.threadId, record.requestId, lifetime.signal).then(receipt => {
+    const pending = request.receipt(record.threadId, record.requestId, lifetime.signal, deep).then(receipt => {
       if (receipt.requestId !== record.requestId) throw new Error("回执与当前消息不匹配，请重新核对。");
-      apply(record, receipt); return receipt;
-    }).finally(() => { if (record.read === pending) record.read = undefined; schedule(record); });
-    record.read = pending; return pending;
+      if (record.read?.result === pending) apply(record, receipt);
+      return receipt;
+    }).finally(() => { if (record.read?.result === pending) record.read = undefined; schedule(record); });
+    record.read = { deep, result: pending }; return pending;
   };
   const cancel = async (threadId: string, requestId: string): Promise<number | void> => {
     requireOwner();
@@ -375,9 +376,10 @@ export function createAttachmentSubmissionManager(drafts: Map<string, QueryDraft
           requireOwner();
           const record = find(requestId);
           if (record?.state === "cancelling" && current(record)) { await actions.cancel(requestId); return; }
-          if (record && current(record)) { await uploads.checkSubmission(threadId, requestId); publish(record); await check(record); }
+          if (record && current(record)) { await uploads.checkSubmission(threadId, requestId); publish(record); await check(record, !!record.nativeDelivery); }
           else {
-            const receipt = await request.receipt(threadId, requestId, lifetime.signal);
+            const native = submissions.getThread(threadId).find(item => item.requestId === requestId)?.nativeDelivery;
+            const receipt = await request.receipt(threadId, requestId, lifetime.signal, !!native);
             requireOwner();
             if (receipt.requestId !== requestId) throw new Error("回执与当前消息不匹配，请重新核对。");
             const entry = submissions.getThread(threadId).find(item => item.requestId === requestId);

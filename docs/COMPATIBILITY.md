@@ -44,6 +44,8 @@ On a Mac that supports withdrawal, a Pocket message still waiting in the Codex q
 
 The native attachment route accepts up to 16 registered uploads, up to 20 MiB per file, with a combined limit of 20 MiB for images after conversion. Ordinary documents count toward the per-file and file-count limits. When a Mac supports upload reservations, the user can submit before uploads finish and leave the conversation. Completed uploads and a matching user item in the original Codex turn are reported separately.
 
+A manual **Check status** for a Codex queue receipt searches up to 1,600 recent native conversation items. Automatic checks search up to 200. Both use the original request ID and submission boundary, keep the same time and image-frame limits, and leave inconclusive delivery unconfirmed.
+
 - Pocket outbox and desktop queue are separate. An accepted submission is not proof that a model turn completed; unconfirmed results must be checked by the original request ID before replay.
 - Pocket reading watermarks are browser/origin, machine and source scoped. Native read-state writeback is not stable; cross-phone read synchronization is unavailable. Clearing site data or reinstalling the PWA loses browser state.
 - Rename, creation, approvals, questions, stop and model-setting controls depend on the original desktop's available capabilities. Pocket does not advertise cross-model switching.

@@ -674,3 +674,82 @@ for(const reservation of [false,true])test('confirmed withdrawal returns the exa
   else assert.deepEqual((await(await f.post({...message,intent:'queue-and-open',attachments:[aid]},'send')).json()).withdrawal,got);
   assert.equal(adds,1);
 });
+
+test('manual receipt recovery can read deeper than an in-flight poll; terminal proof wins across both receipt routes', {timeout:10000}, async t => {
+  const message=input(), queueId=randomUUID(), turnId=randomUUID(), calls=[];
+  const shallowStarted=pause(), deepStarted=pause(), releaseShallow=pause(), releaseDeep=pause();
+  let armed=false;
+  const f=await fixture(t, async payload => {
+    calls.push([payload.operation, payload.historyDepth]);
+    if (payload.operation==='probe') return {state:'available'};
+    if (payload.operation==='baseline') return baseline;
+    if (payload.operation==='add') return {state:'native_queued',queueId};
+    assert.equal(payload.operation,'check');
+    if (!armed) return {state:'native_queued',queueId};
+    assert.equal(payload.requestId,message.requestId);
+    if (payload.historyDepth==='deep') {
+      deepStarted.release(); await releaseDeep.promise; return {state:'accepted',turnId,itemId:'original-native-item'};
+    }
+    shallowStarted.release(); await releaseShallow.promise; return {state:'unknown'};
+  }, true, async()=>{});
+  const queue='codex-queue/'+message.requestId, original='messages/'+message.requestId;
+  // Reserve and really upload one file so both receipt routes own this original ID.
+  const attachmentId=randomUUID(), bytes=Buffer.from('bounded receipt check');
+  const descriptor={id:attachmentId,name:'receipt.txt',mime:'text/plain',size:bytes.length};
+  await f.post({...message,enqueue:true,autoDirect:true,nativeDelivery:'queue-and-open',attachmentUploads:[descriptor]},'messages');
+  for (let i=0;i<60 && !f.db.prepare('SELECT 1 FROM attachment_upload_messages WHERE request_id=?').get(message.requestId);i++)
+    await new Promise(resolve=>setTimeout(resolve,20));
+  assert.equal((await f.upload(attachmentId,bytes,descriptor.name,descriptor.mime)).status,200);
+  const native=f.db.prepare('SELECT status FROM official_queue_items WHERE id=?');
+  for (let i=0;i<180 && native.get(message.requestId)?.status!=='native_queued';i++)
+    await new Promise(resolve=>setTimeout(resolve,25));
+  assert.equal(native.get(message.requestId)?.status,'native_queued');
+  const priorChecks=calls.filter(([op])=>op==='check').length;
+  armed=true;
+  for (const url of [queue+'?depth=all',queue+'?depth=deep&depth=deep',original+'?depth=all','codex-queue?depth=deep'])
+    assert.equal((await f.get(url)).status,400);
+  assert.equal((await f.get(queue+'?depth=deep',threadId,false)).status,401);
+  assert.equal((await f.get(queue+'?depth=deep',otherId)).status,404);
+  const shallow=f.get(queue); await shallowStarted.promise;
+  try {
+    const deep=f.get(original+'?depth=deep'); await deepStarted.promise;
+    const secondDeep=f.get(queue+'?depth=deep');
+    assert.equal(f.db.prepare('SELECT count(*) AS n FROM official_queue_readers').get().n,2);
+    releaseDeep.release();
+    for (const res of [await deep,await secondDeep]) {
+      const receipt=await res.json();
+      assert.equal(receipt.requestId,message.requestId);
+      assert.equal(receipt.status,'accepted'); assert.equal(receipt.turnId,turnId);
+    }
+  } finally { releaseDeep.release(); releaseShallow.release(); }
+  assert.equal((await (await shallow).json()).status,'accepted');
+  assert.deepEqual(calls.filter(([op])=>op==='check').slice(priorChecks),[['check',undefined],['check','deep']]);
+  assert.equal(calls.filter(([op])=>op==='add').length,1);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM official_queue_readers').get().n,0);
+});
+
+test('withdrawal waits for a local deep receipt check and honors accepted input without sending delete', {timeout:10000}, async t => {
+  const message=input(), queueId=randomUUID(), turnId=randomUUID(), started=pause(), release=pause(), calls=[];
+  const f=await fixture(t, async payload => {
+    calls.push(payload.operation);
+    if (payload.operation==='probe') return {state:'available',canWithdrawOwnQueued:true};
+    if (payload.operation==='baseline') return baseline;
+    if (payload.operation==='add') return {state:'native_queued',queueId};
+    assert.equal(payload.operation,'check');
+    assert.equal(payload.historyDepth,'deep');
+    started.release(); await release.promise; return {state:'accepted',turnId};
+  });
+  const queued=await(await f.post(message)).json();
+  const read=f.get('codex-queue/'+message.requestId+'?depth=deep'); await started.promise;
+  const operationId=randomUUID(), target=withdrawalRoute(message.requestId);
+  try {
+    const withdrawal=f.post({operationId,expectedRevision:queued.withdrawRevision},target);
+    // A blocked local read outlives the normal short HTTP dispatch reply.
+    const reply=await withdrawal;
+    assert.equal((await reply.json()).status,'pending');
+  } finally { release.release(); }
+  assert.equal((await(await read).json()).status,'accepted');
+  const op=await(await f.get(target.replace('/withdraw','/withdrawals/'+operationId))).json();
+  assert.equal(op.status,'not_removed'); assert.equal(op.code,'already_consumed'); assert.equal(op.turnId,turnId);
+  assert.ok(!calls.includes('withdraw')); assert.equal(calls.filter(x=>x==='add').length,1);
+});

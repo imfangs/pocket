@@ -114,6 +114,48 @@ run('check',[page([]),page([row,last,prior],'older')],unknown,baseline={'anchors
 run('check',[page([]),page([row,{**row,'item':{**row['item'],'id':'another-user-item'}},last,prior])],unknown,baseline=base)
 run('check',[page([]),page([row],'1'),page([], '2'),page([], '3'),page([], '4')],unknown,baseline=base)
 run('check',[page([])],unknown,baseline={'anchors':[{},{}], 'atStart':False})
+# Older items are immutable fixture data. Fail if a check requests a different
+# ordering, writes anything, widens image frames, or relies on a cursor offset.
+class LongHistory(Fixture):
+    def __init__(self, rows, limit=50, expire_on=None):
+        super().__init__([])
+        self.rows, self.limit, self.expire_on = rows, limit, expire_on
+        self.history_pages = 0
+    def call(self, method, params):
+        assert params['threadId'] == thread
+        if method == 'thread/queue/list': return page([])
+        assert method == 'thread/items/list' and params['sortDirection'] == 'desc'
+        assert params['limit'] == self.limit
+        start = int(params.get('cursor', 'page-0').split('-')[1])
+        end = start + self.limit
+        self.history_pages += 1
+        if self.history_pages == self.expire_on:
+            expired = q.OfficialQueue.__new__(q.OfficialQueue)
+            expired.sequence, expired.deadline = 0, 0
+            expired.write = lambda _: None
+            return expired.call(method, params)
+        return page(self.rows[start:end], 'page-' + str(end) if end < len(self.rows) else None)
+
+def late_result(later, tail, *, deep=True, expire_on=None):
+    commands = [{'turnId':turn, 'item':{'type':'commandExecution','id':'cmd-'+str(i)}} for i in range(later)]
+    fx = LongHistory(commands + tail, expire_on=expire_on)
+    payload = {'operation':'check','threadId':thread,'requestId':request,'text':text,
+               'baseline':base,'codexHome':os.getcwd(), **({'historyDepth':'deep'} if deep else {})}
+    return q.execute(payload,lambda _:fx), fx.history_pages
+
+for n in (198,397):
+    assert late_result(n,[row,last,prior],deep=False) == (unknown,4)
+    assert late_result(n,[row,last,prior]) == (accepted,(n+3+49)//50)
+assert late_result(1597,[row,last,prior]) == (accepted,32)
+assert late_result(1598,[row,last,prior]) == (unknown,32)
+assert late_result(397,[row,last])[0] == unknown
+assert late_result(397,[row,prior,last])[0] == unknown
+assert late_result(397,[row,{**row,'item':{**row['item'],'id':'duplicate'}},last,prior])[0] == unknown
+assert late_result(397,[row,last,prior],expire_on=5) == (unknown,5)
+for op in ('add','withdraw','withdraw-check','probe','baseline'):
+    run(op,[],{'state':'rejected'},historyDepth='deep')
+run('check',[],{'state':'rejected'},historyDepth=16000)
+
 # The original app can archive its thread in the very turn that consumes our
 # queued input. Its signed queue endpoint now rejects reads of this thread.
 # Only the numeric request error starts the independent archive check. Its
@@ -207,6 +249,24 @@ with tempfile.TemporaryDirectory() as d:
                       [normalized[0],{**normalized[1],'url':normalized[2]['url']},normalized[2]]]:
             assert run('check',[page([]),page([record(wrong)])])=={'state':'unknown'}
         assert run('check',[page([]),page([record(normalized),{**record(normalized),'item':{**record(normalized)['item'],'id':uid()}}])])=={'state':'unknown'}
+    # Deep recovery has a larger total item budget while each image page is
+    # still capped at two records, including when the original is an attachment.
+    commands=[{'turnId':turn,'item':{'id':'cmd-'+str(i),'type':'commandExecution'}} for i in range(200)]
+    image_rows=commands + [record(normalized)]
+    class ImagePages(Fixture):
+        def call(self,method,params):
+            self.methods.append(method)
+            assert params['limit']==2
+            if method=='thread/queue/list': return page([])
+            assert method=='thread/items/list' and params['sortDirection']=='desc'
+            start=int(params.get('cursor','0')); end=start+2
+            return page(image_rows[start:end],str(end) if end<len(image_rows) else None)
+    for deep in (False,True):
+        fx=ImagePages([])
+        payload={'operation':'check','codexHome':d,'threadId':tid,'requestId':rid,'text':text,
+                 'attachments':docs,'baseline':before,**({'historyDepth':'deep'} if deep else {})}
+        assert q.execute(payload,lambda _:fx)==(accepted if deep else {'state':'unknown'})
+        assert fx.methods.count('thread/items/list')==(101 if deep else 100)
     # A crowded read exceeding the bounded frame is retried only as a smaller read;
     # a queue write with an oversized/lost acknowledgement is never retried.
     assert run('check',[q.FrameTooLarge(),page([], 'more'),page([queued])])=={'state':'native_queued','queueId':qi}

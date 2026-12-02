@@ -211,7 +211,7 @@ export class NativeWithdrawals {
     try {
       if (!await this.queue.capable(thread) || !this.queue.supportsWithdrawal(thread)) return this.finish(op,'not_dispatched','unsupported');
       // Drain a local read already in flight before checking source ownership.
-      if (this.queue.checks.has(original)) await this.queue.checks.get(original);
+      await this.queue.waitForChecks(original);
       this.queue.requireWritable(thread);
       const current = this.queue.row(original);
       if (current.status === 'accepted') return this.finish(op,'not_removed','already_consumed',current.turn_id);

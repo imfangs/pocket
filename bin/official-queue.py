@@ -21,6 +21,8 @@ METHODS = frozenset({'initialize', 'thread/queue/list', 'thread/queue/add', 'thr
 # Two independently admitted 20 MiB image messages fit as base64 plus metadata.
 MAX_FRAME = 64 * 1024 * 1024
 PAGE_SIZE = 50
+RECENT_HISTORY_ITEMS = 200
+DEEP_HISTORY_ITEMS = 1600
 
 
 class Unavailable(Exception):
@@ -336,14 +338,16 @@ def baseline_keys(value):
     return keys
 
 
-def accepted_after(rpc, thread, before, request_id, text, attachments, *, strict=False):
+def accepted_after(rpc, thread, before, request_id, text, attachments, *, strict=False, deep_history=False):
     # The ledger supplies the exact pre-submission head. Codex orders this API
     # newest first. An old claim without a head needs the entire history.
     anchors = baseline_keys(before) if before is not None else []
     keys, seen, turns = [], set(), set()
     candidate = None
-    images = any(a['kind'] == 'image' for a in attachments)
-    for batch, complete in pages(rpc, 'thread/items/list', thread, 100 if images else 4, 2 if images else PAGE_SIZE):
+    # Keep image pages inside the frame budget. All pages share the RPC deadline.
+    limit = 2 if any(a['kind'] == 'image' for a in attachments) else PAGE_SIZE
+    budget = DEEP_HISTORY_ITEMS if deep_history else RECENT_HISTORY_ITEMS
+    for batch, complete in pages(rpc, 'thread/items/list', thread, budget // limit, limit):
         for row in batch:
             key = item_key(row)
             if key in seen or (keys and key[0] != keys[-1][0] and key[0] in turns):
@@ -383,7 +387,7 @@ def archived_in_store(rpc, thread):
     return True
 
 
-def check(rpc, thread, request_id, text, before, attachments, *, expected_queue_id=None, report_absence=False):
+def check(rpc, thread, request_id, text, before, attachments, *, expected_queue_id=None, report_absence=False, deep_history=False):
     queued_id = None
     complete = False
     saw_page = False
@@ -415,7 +419,8 @@ def check(rpc, thread, request_id, text, before, attachments, *, expected_queue_
             return result('native_queued', queueId=queued_id)
         if queued_id != expected_queue_id:
             return result('unknown')
-    candidate = accepted_after(rpc, thread, before, request_id, text, attachments, strict=expected_queue_id is not None)
+    candidate = accepted_after(rpc, thread, before, request_id, text, attachments,
+                               strict=expected_queue_id is not None, deep_history=deep_history)
     if candidate and (not archived or archived_in_store(rpc, thread)):
         turn_id, item_id = candidate
         return result('accepted', turnId=turn_id, **({'itemId': item_id} if attachments else {}))
@@ -461,11 +466,12 @@ def withdraw(rpc, thread, request_id, queue_id, text, before, attachments):
 
 
 def execute(data, connect=OfficialQueue):
-    if not isinstance(data, dict) or set(data) - {'operation', 'codexHome', 'threadId', 'requestId', 'text', 'baseline', 'attachments', 'queueId', 'inspectWithdrawal'}:
+    if not isinstance(data, dict) or set(data) - {'operation', 'codexHome', 'threadId', 'requestId', 'text', 'baseline', 'attachments', 'queueId', 'inspectWithdrawal', 'historyDepth'}:
         return result('rejected')
     operation, thread = data.get('operation'), data.get('threadId')
     if (operation not in ('probe', 'baseline', 'add', 'check', 'withdraw', 'withdraw-check') or ('baseline' in data and operation not in ('check', 'withdraw', 'withdraw-check')) or not valid_thread_id(thread)
             or ('queueId' in data and operation not in ('withdraw', 'withdraw-check')) or
+            ('historyDepth' in data and (operation != 'check' or data['historyDepth'] != 'deep')) or
             ('inspectWithdrawal' in data and (operation != 'probe' or type(data['inspectWithdrawal']) is not bool)) or
             (operation in ('withdraw', 'withdraw-check') and (not valid_thread_id(data.get('queueId')) or 'baseline' not in data)) or
             not isinstance(data.get('codexHome'), str) or not Path(data['codexHome']).is_absolute()):
@@ -493,7 +499,8 @@ def execute(data, connect=OfficialQueue):
                     # withdraw() handles uncertain errors after it enters the delete call.
                     return result('not_dispatched', code='queue_unverified')
             if operation == 'check':
-                return check(rpc, thread, request_id, text, data.get('baseline'), attachments)
+                return check(rpc, thread, request_id, text, data.get('baseline'), attachments,
+                             deep_history=data.get('historyDepth') == 'deep')
             if operation == 'baseline':
                 return result('available', baseline=baseline(rpc, thread))
             if operation == 'probe':

@@ -539,10 +539,10 @@ export class DesktopService {
       .get(requestId, id);
     return row ? this.receipt(row) : { requestId, status: "not_found" };
   }
-  async checkReceipt(id, requestId) {
+  async checkReceipt(id, requestId, options) {
     const saved = this.getReceipt(id, requestId);
     if (!saved.nativeStatus || ["accepted", "rejected"].includes(saved.nativeStatus)) return saved;
-    await this.officialQueue.check(id, requestId);
+    await this.officialQueue.check(id, requestId, options);
     return this.getReceipt(id, requestId);
   }
   completeDispatch(id, requestId, result, fallbackStatus) {

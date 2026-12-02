@@ -12,7 +12,7 @@ for (const engine of engines) {
     const h = await createHarness(engine, { width: 375 }); t.after(() => h.close());
     // The previous native-queue service has no combined send/open capability.
     h.patchHistory(ids.regular, disconnected);
-    const requests = [], reads = []; let row, status = 'native_queued', available = true;
+    const requests = [], reads = [], depths = []; let row, status = 'native_queued', available = true;
     const text = 'Only the original Codex queue should receive this';
     await h.route('**/codex-queue**', async route => {
       const req = route.request(), path = new URL(req.url()).pathname;
@@ -23,7 +23,7 @@ for (const engine of engines) {
         return route.abort('failed'); // The backend persisted the original request; the browser lost the response.
       }
       if (path.endsWith('/codex-queue')) return json({ available, items: row ? [row] : [] });
-      reads.push(path.split('/').at(-1));
+      reads.push(path.split('/').at(-1)); depths.push(new URL(req.url()).searchParams.get('depth'));
       if (status === 'missing') return json({ error: 'No receipt' }, 404);
       row = { ...row, status, ...(status === 'accepted' ? { turnId: 'a7100000-0000-4000-8000-000000000007', text: '' } : {}) };
       return json(row);
@@ -44,6 +44,7 @@ for (const engine of engines) {
     await card.getByRole('button', { name: '核对状态' }).click();
     await card.getByText('已加入 Codex 队列，等待桌面接收').waitFor();
     assert.equal(await input.inputValue(), 'An independent new draft');
+    assert.ok(depths.includes('deep'), 'the receipt button asks for a deeper original-ID check');
     status = 'missing';
     await card.getByRole('button', { name: '核对状态' }).click();
     await card.getByText('暂未查到新的回执，可以稍后再核对。').waitFor();
@@ -66,7 +67,7 @@ for (const engine of engines) {
   test(`${engine}: a missing receipt keeps the first UUID after reopening and equal text can be submitted again after acceptance`, { timeout: 45000 }, async t => {
     const h = await createHarness(engine); t.after(() => h.close());
     h.patchHistory(ids.regular, disconnected);
-    const text = 'Synthetic missing original', posts = [], checks = [];
+    const text = 'Synthetic missing original', posts = [], checks = [], depths = [];
     let claim = null, deliver = false;
     await h.route('**/codex-queue**', async route => {
       const req = route.request(), path = new URL(req.url()).pathname;
@@ -77,7 +78,7 @@ for (const engine of engines) {
         return reply({ ...row, status: 'native_queued' });
       }
       if (path.endsWith('/codex-queue')) return reply({ available: true, items: [] });
-      checks.push(path.split('/').at(-1));
+      depths.push(new URL(req.url()).searchParams.get('depth')); checks.push(path.split('/').at(-1));
       return deliver ? reply({ ...claim, status: 'accepted', turnId: 'a7100000-0000-4000-8000-000000000007', text: '' }) : reply({ error: 'No receipt' }, 404);
     });
     const page = await h.open(), input = formInput(page);
@@ -91,8 +92,10 @@ for (const engine of engines) {
     await card.waitFor(); await input.fill(text); await queueAction(page).click();
     await card.getByText('暂未查到新的回执，可以稍后再核对。').waitFor();
     assert.equal(posts.length, 1); assert.ok(checks.every(id => id === posts[0]));
+    assert.ok(depths.includes('deep'), 'submitting identical unknown text checks deeply instead of posting');
     deliver = true;
-    await card.getByText('原会话已接收').waitFor({ timeout: 25000 }); // Bounded read-only automatic reconciliation.
+    await card.getByText('原会话已接收').waitFor({ timeout: 25000 });
+    assert.ok(depths.includes(null), 'automatic reconciliation keeps the shallow default');
     await card.getByRole('button',{name:'完成核对'}).click();
     await input.click(); assert.equal(await input.inputValue(),text);
     await queueAction(page).click(); await page.getByText('已加入 Codex 队列，等待桌面接收').waitFor();

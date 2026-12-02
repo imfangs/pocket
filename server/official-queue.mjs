@@ -336,22 +336,33 @@ export class OfficialQueue {
       ...(files.length ? {attachments:files.map(({id,name,path,mime,kind,sha256,size})=>({id,name,path,mime,kind,sha256,size}))} : {}),
       ...(before ? {baseline:before} : {}) };
   }
-  async check(id, requestId) {
+  async waitForChecks(requestId) {
+    const reads = this.checks.get(requestId);
+    if (reads) await Promise.all(reads.values());
+  }
+  async check(id, requestId, { deep = false } = {}) {
     this.store.thread(id);
     const row = this.row(requestId);
     if (!row || row.thread_id !== id) throw new AppError('没有这条 Codex 队列回执', 404);
     if (!this.enabled || terminal(row.status) || this.adding.has(row.id)) return this.receipt(row);
-    if (this.checks.has(row.id)) return this.checks.get(row.id);
+    // A background poll can share a deeper read. Give a manual check its own
+    // deadline if another client is already reading only the recent window.
+    const reads = this.checks.get(row.id) ?? new Map();
+    const existing = reads.get(true) ?? reads.get(deep);
+    if (existing) return existing;
     if (this.withdrawals.latest(row)?.status === 'withdrawn') return this.receipt(row);
     const input = this.verificationInput(row);
     if (!input) return this.update(row, null, false);
     const reader = this.withdrawals.beginRead(row);
     if (!reader) return this.receipt(this.row(requestId));
+    if (deep) input.historyDepth = 'deep';
     const checked = this.request('check', id, input).then(result => this.update(row, result, false)).finally(() => {
-      this.checks.delete(row.id);
+      reads.delete(deep);
+      if (!reads.size) this.checks.delete(row.id);
       this.withdrawals.endRead(row,reader);
     });
-    this.checks.set(row.id, checked);
+    reads.set(deep, checked);
+    this.checks.set(row.id, reads);
     return checked;
   }
 }

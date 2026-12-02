@@ -39,7 +39,14 @@ test('a native upload reservation requires its ordered original files and a conf
     await assert.rejects(readOriginalSubmissionReceipt(threadId, requestId, store, async () => ({...receipt, ...patch}), options()), /不匹配/);
     assert.equal(current(store).status, 'queued');
   }
-  await readOriginalSubmissionReceipt(threadId, requestId, store, async () => receipt, options());
+  const shallowPath = `/api/tasks/${threadId}/messages/${requestId}`;
+  const pending = {...receipt, status:'unknown', nativeStatus:'unknown', turnId:undefined};
+  await readOriginalSubmissionReceipt(threadId, requestId, store, async path => {
+    assert.equal(path, shallowPath); return pending;
+  }, options());
+  await readOriginalSubmissionReceipt(threadId, requestId, store, async path => {
+    assert.equal(path, shallowPath + '?depth=deep'); return receipt;
+  }, {...options(), automatic:false});
   assert.equal(current(store).status, 'accepted');
 });
 

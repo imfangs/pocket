@@ -45,8 +45,10 @@ type ReceiptGet = (path: string, method: "GET", body: undefined, options: { sign
 export async function readOriginalSubmissionReceipt(threadId: string, requestId: string, submissions: SubmittedQueryStore,
   request: ReceiptGet, options: { signal: AbortSignal; automatic?: boolean }) {
   options.signal.throwIfAborted();
-  const wasUnknown = submissions.getThread(threadId).some(entry => entry.requestId === requestId && entry.status === "unknown");
-  const receipt = await request(`/api/tasks/${threadId}/messages/${requestId}`, "GET", undefined, { signal: options.signal });
+  const original = submissions.getThread(threadId).find(entry => entry.requestId === requestId);
+  const wasUnknown = original?.status === "unknown";
+  const search = original?.nativeDelivery && !options.automatic ? "?depth=deep" : "";
+  const receipt = await request(`/api/tasks/${threadId}/messages/${requestId}${search}`, "GET", undefined, { signal: options.signal });
   options.signal.throwIfAborted();
   if (receipt.requestId !== requestId) throw new Error("回执与这条消息不匹配，请重新核对。");
   const current = submissions.getThread(threadId).find(entry => entry.requestId === requestId);

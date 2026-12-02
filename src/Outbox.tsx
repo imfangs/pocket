@@ -157,7 +157,7 @@ export default function Outbox({ withdrawalFor, threadId, items, paused, disable
           if (currentView()) await refresh();
           return;
         }
-        const result = await api<SubmittedQueryReceipt>(`/api/tasks/${threadId}/messages/${item.id}`);
+        const result = await api<SubmittedQueryReceipt>(`/api/tasks/${threadId}/messages/${item.id}${item.nativeDelivery ? "?depth=deep" : ""}`);
         if (result.requestId !== item.id) throw new Error("回执与这条待发消息不匹配，请核对状态。");
         verifyNativeUploadReceipt(threadId, item.nativeDelivery, item.attachmentUploads, result);
         submissions?.receipt(threadId, result);
