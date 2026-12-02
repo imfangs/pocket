@@ -15,6 +15,7 @@ export function showsOriginalReceipt(receipt?: DisplayWithdrawal) {
 }
 const checkFeedback: Record<ManualReceiptCheck, string> = {
   checking: "正在核对原消息…",
+  absent_without_echo: "本次核对时，Codex 待发队列中已没有这条消息，尚未查到对应的执行记录。",
   pending: "已核对，入队请求仍在处理中。",
   native_queued: "已核对，已有入队回执，原会话是否收到仍待确认。",
   unknown: "已核对，仍无法确认原会话是否收到这条消息。",
@@ -25,7 +26,7 @@ const checkFeedback: Record<ManualReceiptCheck, string> = {
 export function ReceiptCheckFeedback({ result, status, withdrawal }: {
   result?: ManualReceiptCheck; status?: keyof typeof nativeQueueLabels; withdrawal?: DisplayWithdrawal;
 }) {
-  const show = result && showsOriginalReceipt(withdrawal) && status !== "accepted" && status !== "rejected" &&
+  const show = result && (result !== "absent_without_echo" || status === "unknown" && !withdrawal) && showsOriginalReceipt(withdrawal) && status !== "accepted" && status !== "rejected" &&
     (result !== "pending" && result !== "unknown" && result !== "native_queued" || result === status);
   return <small role="status" aria-atomic="true">{show && t(checkFeedback[result])}</small>;
 }

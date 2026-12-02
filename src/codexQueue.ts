@@ -11,6 +11,7 @@ import { manualReceiptFailure, ReceiptMismatchError, type ManualReceiptCheck, ty
 
 const statuses = ["pending", "native_queued", "unknown", "accepted", "rejected"] as const;
 export type CodexQueueReceipt = { requestId: string; text: string; status: typeof statuses[number]; turnId?: string; attachmentIds?: readonly string[];
+  queueObservation?: { state: "absent_without_echo"; threadId: string; requestId: string };
   withdrawRevision?: number; withdrawal?: Withdrawal;
   openStatus?: "not_attempted" | "skipped" | "unknown" | "requested" };
 const uuid = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
@@ -144,7 +145,9 @@ function createQueueView(threadId: string, scope: string, trustedReadingScope?: 
       setWithdrawalRevision(row);
       if (deep && row.withdrawal?.status !== "withdrawn" &&
           (row.status === "unknown" || row.status === "pending" || row.status === "native_queued"))
-        manualChecks.set(id, row.status);
+        manualChecks.set(id, row.status === "unknown" && !row.withdrawal && !row.attachmentIds?.length &&
+          row.queueObservation?.state === "absent_without_echo" && row.queueObservation.threadId === threadId &&
+          row.queueObservation.requestId === id ? "absent_without_echo" : row.status);
     } catch (error) {
       if (deep && !signal.aborted) manualChecks.set(id, manualReceiptFailure(error));
     } finally {

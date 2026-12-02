@@ -753,3 +753,92 @@ test('withdrawal waits for a local deep receipt check and honors accepted input 
   assert.equal(op.status,'not_removed'); assert.equal(op.code,'already_consumed'); assert.equal(op.turnId,turnId);
   assert.ok(!calls.includes('withdraw')); assert.equal(calls.filter(x=>x==='add').length,1);
 });
+
+test('a manual anchored text check reports a missing queue item once without settling or replaying the request', async t => {
+  const message = input(), queueId = randomUUID();
+  const observed = { state:'absent', threadId, requestId:message.requestId, queueId };
+  let reply = observed;
+  const checks = [];
+  const f = await fixture(t, async payload => {
+    if (payload.operation === 'probe') return { state:'available' };
+    if (payload.operation === 'baseline') return baseline;
+    if (payload.operation === 'add') return { state:'native_queued', queueId };
+    assert.equal(payload.operation, 'check');
+    checks.push(payload);
+    return reply;
+  });
+  await f.post(message);
+  const path = 'codex-queue/' + message.requestId, deep = path + '?depth=deep';
+  const read = async url => (await f.get(url)).json();
+  const original = { ...message, status:'unknown' };
+  assert.deepEqual(await read(path), original);
+  assert.equal(checks[0].queueId, undefined);
+  const observation = { threadId, requestId:message.requestId, state:'absent_without_echo' };
+  assert.deepEqual(await read(deep), { ...original, queueObservation:observation });
+  assert.equal(checks.at(-1).queueId, queueId);
+  assert.deepEqual((await read('codex-queue')).items, [original]);
+  for (const bad of [{...observed, threadId:otherId}, {...observed, requestId:randomUUID()}, {...observed, queueId:randomUUID()}, {state:'unknown'}]) {
+    reply = bad;
+    assert.deepEqual(await read(deep), original);
+  }
+  reply = observed;
+  f.db.prepare('UPDATE official_queue_items SET baseline=NULL WHERE id=?').run(message.requestId);
+  assert.deepEqual(await read(deep), original);
+  assert.equal(checks.at(-1).queueId, undefined);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM official_queue_items').get().n, 1);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM official_queue_withdrawals').get().n, 0);
+});
+
+
+test('a passive caller shares the native deep read without receiving its observation; a later original echo supersedes it', async t => {
+  const message = input(), queueId = randomUUID(), turnId = randomUUID();
+  let hold = pause(), started = pause(), phase = 'shared';
+  const reads = [];
+  const f = await fixture(t, async payload => {
+    if (payload.operation === 'probe') return {state:'available'};
+    if (payload.operation === 'baseline') return baseline;
+    if (payload.operation === 'add') return {state:'native_queued',queueId};
+    assert.equal(payload.operation,'check');
+    reads.push(payload.historyDepth ?? 'recent');
+    started.release();
+    if (phase === 'shared' || payload.historyDepth === 'deep') {
+      await hold.promise;
+      return {state:'absent',threadId,requestId:message.requestId,queueId};
+    }
+    return {state:'accepted',turnId};
+  });
+  await f.post(message);
+  const service = f.app.lifecycle.officialQueue;
+  const deep = service.check(threadId,message.requestId,{deep:true});
+  await started.promise;
+  const passive = service.check(threadId,message.requestId);
+  hold.release();
+  assert.equal((await deep).queueObservation.state,'absent_without_echo');
+  assert.equal((await passive).queueObservation,undefined);
+  assert.deepEqual(reads,['deep']);
+
+  // The shallow read was already underway; a later deep snapshot must yield to the durable positive receipt.
+  phase = 'racing';
+  const releaseShallow = pause(), shallowStarted = pause();
+  const originalRun = service.run;
+  service.run = async payload => {
+    if (payload.operation === 'check' && !payload.historyDepth) {
+      shallowStarted.release();
+      await releaseShallow.promise;
+    }
+    return originalRun(payload);
+  };
+  const recent = service.check(threadId,message.requestId);
+  await shallowStarted.promise;
+  started = pause(); hold = pause();
+  const delayed = service.check(threadId,message.requestId,{deep:true});
+  await started.promise;
+  releaseShallow.release();
+  const accepted = await recent;
+  hold.release();
+  const delayedReceipt = await delayed;
+  assert.equal(accepted.turnId,turnId);
+  assert.equal(delayedReceipt.status,'accepted');
+  assert.equal(delayedReceipt.turnId,turnId);
+  assert.equal(delayedReceipt.queueObservation,undefined);
+});

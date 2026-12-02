@@ -7,6 +7,46 @@ const turnId='a7100000-0000-4000-8000-000000000032';
 const offline={source:'rollout',runtime:'unavailable',canSend:false,canAttemptSend:false};
 const text='Original queued input';
 for (const engine of engines) {
+  test(`${engine}: a deep queue observation describes only the original unresolved message and preserves the draft`, async t => {
+    const h = await createHarness(engine, { width:390 });
+    t.after(() => h.close());
+    h.patchHistory(ids.regular, offline);
+    const base = `/api/tasks/${ids.regular}/codex-queue`;
+    const message = { requestId:original, text, status:'unknown' };
+    const observed = { threadId:ids.regular, requestId:original, state:'absent_without_echo' };
+    const actions = [];
+    let result = observed, wrongMachine = false;
+    await h.route('**/codex-queue**', route => {
+      const req = route.request(), url = new URL(req.url());
+      assert.equal(req.method(),'GET');
+      if (url.pathname === base) return route.fulfill({json:{available:true,items:[message]}});
+      assert.equal(url.pathname,base + '/' + original);
+      if (url.search) actions.push(url.search);
+      return route.fulfill({json:{...message, queueObservation:result}, headers:wrongMachine ? {'X-Pocket-Machine':'wandou'} : undefined});
+    });
+    const page = await h.open(), card = page.locator(`[data-codex-request="${original}"]`);
+    const note = card.locator('small[role="status"]');
+    const draft = page.getByRole('textbox',{name:'发送消息',exact:true});
+    await draft.fill('unsent independent draft');
+    await card.getByText('Codex 队列回执待核对',{exact:true}).waitFor();
+    assert.equal(await note.textContent(),'');
+    const check = card.getByRole('button',{name:'核对状态',exact:true});
+    await check.click();
+    await note.filter({hasText:'本次核对时，Codex 待发队列中已没有这条消息，尚未查到对应的执行记录。'}).waitFor();
+    for (const mismatch of [{...observed,threadId:ids.empty}, {...observed,requestId:turnId}]) {
+      result = mismatch;
+      await check.click();
+      await note.filter({hasText:'已核对，仍无法确认原会话是否收到这条消息。'}).waitFor();
+    }
+    result = observed;
+    wrongMachine = true;
+    await check.click();
+    await note.filter({hasText:'这次未能核对回执，可以重试。'}).waitFor();
+    assert.deepEqual(actions, Array(4).fill('?depth=deep'));
+    assert.equal(await draft.inputValue(),'unsent independent draft');
+    assert.equal(h.calls.filter(c=>c.method !== 'GET' && !c.path.endsWith('/sync')).length,0);
+    assert.deepEqual(h.unexpected,[]);
+  });
   test(`${engine}: explicitly checking a receipt announces the result only on that message`, { timeout: 30000 }, async t => {
     const h = await createHarness(engine, { width: 390 });
     t.after(() => h.close());

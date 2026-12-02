@@ -1,4 +1,4 @@
-export type ManualReceiptCheck = "checking" | "pending" | "unknown" | "native_queued" | "missing" | "failed" | "mismatch";
+export type ManualReceiptCheck = "checking" | "absent_without_echo" | "pending" | "unknown" | "native_queued" | "missing" | "failed" | "mismatch";
 export type ReceiptCheckReporter = (requestId: string, result: ManualReceiptCheck | undefined) => void;
 
 export class ReceiptMismatchError extends Error {

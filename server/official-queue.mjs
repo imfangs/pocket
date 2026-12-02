@@ -127,7 +127,8 @@ export class OfficialQueue {
       ...(this.desktop.officialQueue === this ? { canReserveNativeAttachments:true } : {}) } : {}),
       items: rows.map(row => this.receipt(row)) };
   }
-  update(row, result, fromAdd) {
+  update(row, result, fromAdd, inspectQueue = false) {
+    let observedAbsent = false;
     let status = 'unknown', turn = null, queueId = null;
     if (result?.state === 'unavailable') this.probes.delete(row.thread_id);
     if (!fromAdd && result?.state === 'accepted' && typeof result.turnId === 'string' && uuid.test(result.turnId) &&
@@ -148,6 +149,8 @@ export class OfficialQueue {
         WHERE id=? AND status NOT IN ('accepted','rejected') AND (revision=? OR ?)`).run(
         status, queueId, turn, row.text_hash ?? textHash(row.text), Number(terminal(status)), row.id, row.revision, Number(status === 'accepted'));
       if (!changed.changes) return;
+      observedAbsent = inspectQueue && !withdrawal && result?.state === 'absent' &&
+        result.threadId === row.thread_id && result.requestId === row.id && result.queueId === row.queue_id;
       // Register the new enqueue in the same commit, before the desktop opener.
       // Receipt checks and old queued requests must not create a new watch.
       if (fromAdd && status === 'native_queued') this.onQueued?.(row.thread_id, row.id, row.created_at);
@@ -169,6 +172,8 @@ export class OfficialQueue {
       }
     });
     const receipt = this.receipt(this.row(row.id));
+    if (observedAbsent && receipt.status === 'unknown')
+      return { ...receipt, queueObservation:{state:'absent_without_echo', threadId:row.thread_id, requestId:row.id} };
     // This one response can still reconcile the caller's draft with the original
     // text. Subsequent reads have only the fingerprint and native identities.
     return terminal(receipt.status) ? { ...receipt, text: row.text } : receipt;
@@ -349,14 +354,21 @@ export class OfficialQueue {
     // deadline if another client is already reading only the recent window.
     const reads = this.checks.get(row.id) ?? new Map();
     const existing = reads.get(true) ?? reads.get(deep);
-    if (existing) return existing;
+    if (existing) {
+      const receipt = await existing;
+      if (deep || !receipt.queueObservation) return receipt;
+      const {queueObservation, ...passiveReceipt} = receipt;
+      return passiveReceipt;
+    }
     if (this.withdrawals.latest(row)?.status === 'withdrawn') return this.receipt(row);
     const input = this.verificationInput(row);
     if (!input) return this.update(row, null, false);
     const reader = this.withdrawals.beginRead(row);
     if (!reader) return this.receipt(this.row(requestId));
     if (deep) input.historyDepth = 'deep';
-    const checked = this.request('check', id, input).then(result => this.update(row, result, false)).finally(() => {
+    if (deep && uuid.test(row.queue_id) && !input.attachments && input.baseline?.anchors.length && !this.withdrawals.latest(row))
+      input.queueId = row.queue_id;
+    const checked = this.request('check', id, input).then(result => this.update(row, result, false, !!input.queueId)).finally(() => {
       reads.delete(deep);
       if (!reads.size) this.checks.delete(row.id);
       this.withdrawals.endRead(row,reader);

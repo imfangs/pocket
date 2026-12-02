@@ -97,6 +97,22 @@ last = {'turnId':old_turn,'item':{'type':'agentMessage','id':'latest'}}
 prior = {'turnId':old_turn,'item':{'type':'userMessage','id':'previous'}}
 heads = [{'turnId':old_turn,'itemId':'latest'},{'turnId':old_turn,'itemId':'previous'}]
 base = {'anchors':heads,'atStart':False}
+# A deep query may describe one known queue admission without settling the send.
+manual = {'queueId':queue_id, 'historyDepth':'deep', 'baseline':base}
+absent = {'state':'absent','threadId':thread,'requestId':request,'queueId':queue_id}
+assert run('check',[page([]),page([last,prior],'older')],absent,**manual) == ['thread/queue/list','thread/items/list']
+run('check',[page([queued])],native,**manual)
+run('check',[page([]),page([row,last,prior],'older')],accepted,**manual)
+run('check',[page([]),page([last])],unknown,**manual)
+run('check',[page([], 'partial'),q.Unavailable()],unknown,**manual)
+run('check',[page([dict(queued,clientUserMessageId=turn)])],unknown,**manual)
+other_queue = dict(queued,id=old_turn,clientUserMessageId=turn)
+run('check',[page([other_queue],'next'),page([other_queue]),page([last,prior])],unknown,**manual)
+run('check',[page([dict(other_queue,id=None)]),page([last,prior])],unknown,**manual)
+run('check',[page([]),page([dict(row,item=dict(row['item'],clientId=turn)),last,prior])],unknown,**manual)
+run('check',[page([]),page([dict(row,item=dict(row['item'],content=[])),last,prior])],unknown,**manual)
+run('check',[page([]),page([last,prior])],unknown,baseline=base,historyDepth='deep')
+run('check',[],{'state':'rejected'},queueId=queue_id,baseline=base)
 run('baseline',[page([last,prior],'older')],{'state':'available','baseline':base})
 run('baseline',[page([last,last])],{'state':'unavailable'})
 run('baseline',[page([])],{'state':'available','baseline':{'anchors':[],'atStart':True}})

@@ -338,12 +338,13 @@ def baseline_keys(value):
     return keys
 
 
-def accepted_after(rpc, thread, before, request_id, text, attachments, *, strict=False, deep_history=False):
+def accepted_after(rpc, thread, before, request_id, text, attachments, *, strict=False, deep_history=False, observe_absence=False):
     # The ledger supplies the exact pre-submission head. Codex orders this API
     # newest first. An old claim without a head needs the entire history.
     anchors = baseline_keys(before) if before is not None else []
     keys, seen, turns = [], set(), set()
     candidate = None
+    ambiguous_input = False
     # Keep image pages inside the frame budget. All pages share the RPC deadline.
     limit = 2 if any(a['kind'] == 'image' for a in attachments) else PAGE_SIZE
     budget = DEEP_HISTORY_ITEMS if deep_history else RECENT_HISTORY_ITEMS
@@ -356,19 +357,27 @@ def accepted_after(rpc, thread, before, request_id, text, attachments, *, strict
             seen.add(key)
             keys.append(key)
             item = row['item']
-            if ((not anchors or anchors[0] not in seen) and item['type'] == 'userMessage' and
-                    item.get('clientId') == request_id):
+            if item['type'] != 'userMessage' or anchors and anchors[0] in seen:
+                continue
+            if item.get('clientId') == request_id:
                 # Two sightings before the first anchor cannot prove unique delivery.
                 if candidate is not None or not matching_input(item.get('content'), text, attachments):
                     if strict:
                         raise Unavailable()
                     return None
                 candidate = key
+            elif observe_absence:
+                content = item.get('content')
+                if not isinstance(content, list) or not content or matching_input(content, text, attachments):
+                    # A possible echo without the original client ID cannot settle where the message went.
+                    ambiguous_input = True
         if anchors and all(anchor in seen for anchor in anchors):
             start = keys.index(anchors[0])
             if keys[start:start + len(anchors)] != anchors:
                 raise Unavailable()
             if before['atStart'] and (not complete or start + len(anchors) != len(keys)):
+                raise Unavailable()
+            if observe_absence and ambiguous_input and candidate is None:
                 raise Unavailable()
             return candidate
         if complete and not anchors:
@@ -389,6 +398,9 @@ def archived_in_store(rpc, thread):
 
 def check(rpc, thread, request_id, text, before, attachments, *, expected_queue_id=None, report_absence=False, deep_history=False):
     queued_id = None
+    manual_observation = deep_history and report_absence
+    queue_ids = set()
+    queue_identities_complete = True
     complete = False
     saw_page = False
     archived = False
@@ -399,6 +411,12 @@ def check(rpc, thread, request_id, text, before, attachments, *, expected_queue_
             if any(not isinstance(i.get('clientUserMessageId'), str) for i in batch):
                 return result('unknown')
             for item in batch:
+                if manual_observation:
+                    queue_id = item.get('id')
+                    if not valid_thread_id(queue_id) or queue_id in queue_ids or not item['clientUserMessageId']:
+                        queue_identities_complete = False
+                    else:
+                        queue_ids.add(queue_id)
                 if expected_queue_id and item.get('id') == expected_queue_id and item['clientUserMessageId'] != request_id:
                     return result('unknown')
                 if item['clientUserMessageId'] != request_id:
@@ -419,14 +437,21 @@ def check(rpc, thread, request_id, text, before, attachments, *, expected_queue_
             return result('native_queued', queueId=queued_id)
         if queued_id != expected_queue_id:
             return result('unknown')
+        if manual_observation:
+            return result('native_queued', queueId=queued_id)
     candidate = accepted_after(rpc, thread, before, request_id, text, attachments,
-                               strict=expected_queue_id is not None, deep_history=deep_history)
+                               strict=expected_queue_id is not None, deep_history=deep_history,
+                               observe_absence=manual_observation and not archived)
     if candidate and (not archived or archived_in_store(rpc, thread)):
         turn_id, item_id = candidate
         return result('accepted', turnId=turn_id, **({'itemId': item_id} if attachments else {}))
     if queued_id is not None:
         return result('native_queued', queueId=queued_id)
     if report_absence and not archived and before is not None:
+        if manual_observation:
+            if not before['anchors'] or not queue_identities_complete:
+                return result('unknown')
+            return result('absent', threadId=thread, requestId=request_id, queueId=expected_queue_id)
         return result('absent', requestId=request_id, queueId=expected_queue_id)
     return result('unknown')
 
@@ -470,7 +495,9 @@ def execute(data, connect=OfficialQueue):
         return result('rejected')
     operation, thread = data.get('operation'), data.get('threadId')
     if (operation not in ('probe', 'baseline', 'add', 'check', 'withdraw', 'withdraw-check') or ('baseline' in data and operation not in ('check', 'withdraw', 'withdraw-check')) or not valid_thread_id(thread)
-            or ('queueId' in data and operation not in ('withdraw', 'withdraw-check')) or
+            or ('queueId' in data and operation not in ('withdraw', 'withdraw-check') and not
+                (operation == 'check' and data.get('historyDepth') == 'deep' and valid_thread_id(data['queueId']) and
+                 'baseline' in data and not data.get('attachments'))) or
             ('historyDepth' in data and (operation != 'check' or data['historyDepth'] != 'deep')) or
             ('inspectWithdrawal' in data and (operation != 'probe' or type(data['inspectWithdrawal']) is not bool)) or
             (operation in ('withdraw', 'withdraw-check') and (not valid_thread_id(data.get('queueId')) or 'baseline' not in data)) or
@@ -500,6 +527,7 @@ def execute(data, connect=OfficialQueue):
                     return result('not_dispatched', code='queue_unverified')
             if operation == 'check':
                 return check(rpc, thread, request_id, text, data.get('baseline'), attachments,
+                             expected_queue_id=data.get('queueId'), report_absence='queueId' in data,
                              deep_history=data.get('historyDepth') == 'deep')
             if operation == 'baseline':
                 return result('available', baseline=baseline(rpc, thread))
