@@ -45,3 +45,89 @@ export function readInitialNotificationTarget(storage: Storage, search: string, 
   } catch { /* The explicit URL remains usable without storage. */ }
   return matchesReceipt ? pending : explicit ?? pending;
 }
+
+let latestSelection = -Infinity;
+export function markNotificationSelection(at = Date.now()) { latestSelection = Math.max(latestSelection, at); }
+export function supersededNotification(clickedAt: unknown) {
+  return clickedAt !== undefined && (typeof clickedAt !== "number" || !Number.isFinite(clickedAt) || clickedAt < latestSelection ||
+    Date.now() < clickedAt || Date.now() - clickedAt > 30_000);
+}
+
+// A new Home Screen window may have an active registration before gaining
+// a controller. Only Pocket's own root registration can recover its click.
+async function notificationWorker(): Promise<ServiceWorker | undefined> {
+  const workers = navigator.serviceWorker;
+  if (!workers) return;
+  if (workers.controller) return workers.controller;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const registration = await Promise.race([
+      workers.getRegistration("/"),
+      new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 500); }),
+    ]);
+    const worker = registration?.active;
+    if (registration?.scope === new URL("/", location.origin).href &&
+        worker?.scriptURL === new URL("/sw.js", location.origin).href) return worker;
+  } catch { /* Direct chat links and ordinary startup still work. */ }
+  finally { clearTimeout(timer); }
+}
+
+export function clearSignedOutNotification(machineId: MachineId) {
+  const clearedAt = Date.now();
+  markNotificationSelection(clearedAt);
+  try { clearNotificationTarget(sessionStorage, machineId); } catch {}
+  void notificationWorker().then(worker => worker?.postMessage({
+    type: "pocket-clear-notification-launch", machineId, clearedAt,
+  })).catch(() => {});
+}
+
+function waitForLaunchFocus(): Promise<boolean> {
+  if (document.visibilityState === "visible") return Promise.resolve(true);
+  return new Promise(resolve => {
+    const finish = (visible: boolean) => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+      resolve(visible);
+    };
+    const onVisible = () => { if (document.visibilityState === "visible") finish(true); };
+    const timer = setTimeout(() => finish(false), 30_000);
+    document.addEventListener("visibilitychange", onVisible);
+  });
+}
+
+// Only a fresh, bare Home Screen launch can take an overriding route; explicit
+// URLs still tell the worker which window opened without delaying app startup.
+export function recoverNotificationLaunch(): Promise<void> | undefined {
+  if (!navigator.serviceWorker || window.top !== window || !["/", "/index.html"].includes(location.pathname)) return;
+  const standalone = matchMedia("(display-mode: standalone)").matches || (navigator as Navigator & { standalone?: boolean }).standalone;
+  const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
+  if (!standalone || navigation && navigation.type !== "navigate") return;
+
+  const original = location.href;
+  const bare = location.pathname === "/" && !location.search && !location.hash;
+  const handoff = notificationWorker().then(async worker => {
+    if (!worker || bare && !await waitForLaunchFocus() || location.href !== original) return;
+    await new Promise<void>(resolve => {
+      const channel = new MessageChannel();
+      const finish = () => { clearTimeout(timer); channel.port1.close(); resolve(); };
+      // Older installed workers can ignore this request.
+      const timer = setTimeout(finish, 1500);
+      channel.port1.onmessage = event => {
+        const target = event.data;
+        if (bare && location.href === original && document.visibilityState === "visible" &&
+            isMachineId(target?.machineId) && validTask(target.threadId) &&
+            typeof target.clickedAt === "number" && !supersededNotification(target.clickedAt)) {
+          try {
+            history.replaceState(history.state, "", notificationRouteUrl(original, target.machineId, target.threadId));
+            markNotificationSelection(target.clickedAt);
+            try { clearNotificationTarget(sessionStorage, target.machineId); } catch {}
+          } catch {}
+        }
+        finish();
+      };
+      try { worker.postMessage({ type: "pocket-notification-start" }, [channel.port2]); }
+      catch { finish(); }
+    });
+  });
+  if (bare) return handoff;
+}

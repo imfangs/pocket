@@ -71,7 +71,7 @@ import { updateThreadPriority } from "./updateThreadPriority";
 import { hiddenFields, pocketHidden, updateThreadHidden } from "./hiddenThreads";
 import { focusInspectorEntry, inspectorEntryFromClick, scheduleInspectorReturnFocus, type InspectorEntryOrigin } from "./inspectorFocus";
 import { machineStorageKey, currentMachineId } from "./machineScope";
-import { clearNotificationTarget, readInitialNotificationTarget, notificationRouteUrl, type NotificationEntryEvent } from "./notificationTarget";
+import { clearNotificationTarget, markNotificationSelection, readInitialNotificationTarget, notificationRouteUrl, type NotificationEntryEvent } from "./notificationTarget";
 import { createReadingCache, readingCatalogScope, type ReadingCache } from "./readingCache";
 import useTranscriptPrefetch from "./useTranscriptPrefetch";
 import type { TranscriptReader } from "./transcriptReader";
@@ -190,10 +190,11 @@ export default function App({
   const [animateSelection, setAnimateSelection] = useState(false);
   const [entryOrigin, setEntryOrigin] = useState<InspectorEntryOrigin>("programmatic");
   const [newConversationClosing, setNewConversationClosing] = useState(false);
-  const setSelected = useCallback((id: string | null, animate = false, origin: InspectorEntryOrigin = "programmatic", navigation: "root" | "push" | "back" = "root") => {
+  const setSelected = useCallback((id: string | null, animate = false, origin: InspectorEntryOrigin = "programmatic", navigation: "root" | "push" | "back" | "notification" = "root") => {
     returnFocusController.current?.abort(); returnFocusController.current = null;
     const from = selectedRef.current;
-    if (navigation === "root") latestConversationStack.current.replace();
+    if (navigation === "root" || navigation === "notification") latestConversationStack.current.replace();
+    if (navigation !== "notification") markNotificationSelection();
     selectionRevision.current++;
     selectedRef.current = id;
     if (navigation === "push" && id) latestConversationStack.current.push(from, id);
@@ -638,8 +639,11 @@ export default function App({
         if (retained) {
           if (readInitialNotificationTarget(sessionStorage, location.search) !== retained || selectionRevision.current > 0 && selected !== retained)
             clearNotificationTarget(sessionStorage);
-          else if (selected === retained && !catalog.sourceError && catalog.threads.some(thread => thread.id === retained) && pinNotificationRoute(retained))
+          else if (!catalog.sourceError && catalog.threads.some(thread => thread.id === retained) && pinNotificationRoute(retained)) {
+            // A worker message can arrive after the initializer but before the effect listener mounts.
+            if (selected !== retained) setSelected(retained, false, "programmatic", "notification");
             clearNotificationTarget(sessionStorage);
+          }
         }
       } catch {}
       return;
@@ -655,7 +659,7 @@ export default function App({
       replaceReadingRoute(selectedRef.current);
     } else if (!catalog.sourceError && catalog.threads.some(thread => thread.id === pending.id)) {
       notificationTarget.current = null;
-      setSelected(pending.id, false, pending.origin, pending.stack === latestConversationStack.current ? "push" : "root"); setMobile(false);
+      setSelected(pending.id, false, pending.origin, pending.stack === latestConversationStack.current ? "push" : "notification"); setMobile(false);
       if (pinNotificationRoute(pending.id)) try { clearNotificationTarget(sessionStorage); } catch {}
     }
   }, [catalog.threads, catalog.sourceError, selected, setSelected]);
@@ -670,7 +674,7 @@ export default function App({
       event.preventDefault(); // The durable route now owns this click even if storage or auth later fails.
       if (catalog.threads.some(thread => thread.id === id)) {
         notificationTarget.current = null;
-        setSelected(id, false, origin, reference ? "push" : "root"); setMobile(false);
+        setSelected(id, false, origin, reference ? "push" : "notification"); setMobile(false);
         notificationRouteOwner.current = { id, selection: selectionRevision.current };
         try { clearNotificationTarget(sessionStorage); } catch {}
       } else notificationTarget.current = { id, selection: selectionRevision.current,

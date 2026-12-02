@@ -77,7 +77,9 @@ The feedback delivery event sent to an enabled analytics service includes the su
 
 ## Optional notifications
 
-Enabling Web Push stores the device's push subscription on the Mac and uses the browser platform's push provider. The encrypted payload contains a generic completion/failure/attention status, machine/conversation identifiers and an event identifier, not the conversation title or reply text. A push provider is still an external dependency and can observe connection/delivery metadata.
+Enabling Web Push stores the device's push subscription on the Mac and uses the browser platform's push provider. The encrypted payload includes the conversation title, completion/failure/attention status, machine and conversation identifiers, and an event identifier. The device can display the title on its lock screen under its notification preview settings. A push provider is still an external dependency and can observe connection/delivery metadata.
+
+When a notification is tapped, the service worker can store one routing record in the browser’s IndexedDB with the target machine and conversation IDs, click time and browser window IDs. An installed Pocket window can claim the route for up to 30 seconds. A later click replaces it, a successful claim consumes it, and signing out attempts to clear the selected machine’s record. The time limit governs use. An unused record can remain on disk until another notification or installed launch checks it, or the browser clears site data.
 
 ## Practical choices
 

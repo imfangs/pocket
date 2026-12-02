@@ -65,42 +65,175 @@ self.addEventListener("push", event => {
     tag: `pocket-${machineId}-${data.eventId}`, data: { threadId: data.threadId, machineId },
   }));
 });
+const validTask = value => typeof value === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value);
+const launchLifetime = 30_000;
+const offerLifetime = 3000;
+function freshClick(clickedAt) {
+  const age = Date.now() - clickedAt;
+  return Number.isFinite(clickedAt) && age >= 0 && age <= launchLifetime;
+}
+let latestClick;
+function pocketWindow(client) {
+  if (!client || client.frameType === "nested") return null;
+  try {
+    const url = new URL(client.url);
+    return url.origin === self.location.origin && ["/", "/index.html"].includes(url.pathname) ? url : null;
+  } catch { return null; }
+}
+function windowMachine(url) {
+  const machines = url.searchParams.getAll("machine");
+  return machines.length === 0 ? defaultMachine : machines.length === 1 && validMachine(machines[0]) ? machines[0] : null;
+}
+// One short-lived routing record outside the public shell cache. Each edit is
+// a single transaction, including compare-and-delete on consumption/sign-out.
+function editLaunch(edit) {
+  if (!globalThis.indexedDB) return Promise.resolve(null);
+  return new Promise((resolve, reject) => {
+    let db, tx, finished = false, result = null;
+    const finish = error => {
+      if (finished) return;
+      finished = true; clearTimeout(timer); db?.close();
+      if (error) reject(error); else resolve(result);
+    };
+    // A blocked/private store must never prevent opening the real deep link.
+    const timer = setTimeout(() => { try { tx?.abort(); } catch {} finish(new Error("Notification launch storage timed out")); }, 650);
+    const open = indexedDB.open("pocket-notification-launch-v1", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("launch");
+    open.onerror = () => finish(open.error);
+    open.onsuccess = () => {
+      db = open.result;
+      if (finished) { db.close(); return; }
+      tx = db.transaction("launch", "readwrite");
+      const store = tx.objectStore("launch"), read = store.get("latest");
+      read.onsuccess = () => {
+        const previous = read.result, fresh = freshClick(previous?.clickedAt);
+        const next = edit(fresh ? previous : null);
+        result = next.result ?? null;
+        if (next.write) store.put(next.write, "latest");
+        else if (previous && (!fresh || next.remove)) store.delete("latest");
+      };
+      tx.oncomplete = () => finish();
+      tx.onabort = tx.onerror = () => finish(tx.error || new Error("Notification launch was interrupted"));
+    };
+  });
+}
+const appWindows = () => self.clients.matchAll({ type: "window", includeUncontrolled: true });
+self.addEventListener("message", event => {
+  const client = event.source, url = pocketWindow(client), port = event.ports[0];
+  if (!url || client.type !== "window" || !client.id) return;
+  if (event.data?.type === "pocket-clear-notification-launch" && validMachine(event.data.machineId)) {
+    const clearedAt = Math.min(Date.now(), event.data.clearedAt ?? Date.now());
+    const predatesLogout = click => click?.machineId === event.data.machineId && click.clickedAt <= clearedAt;
+    if (predatesLogout(latestClick)) latestClick.claimed = true;
+    event.waitUntil(editLaunch(old => ({ remove: predatesLogout(old) })).catch(() => {}));
+    return;
+  }
+  if (event.data?.type !== "pocket-notification-start" || !port) return;
+  event.waitUntil((async () => {
+    let target = null;
+    try {
+      const windows = (await appWindows()).filter(other => pocketWindow(other));
+      target = await editLaunch(old => {
+        if (!old || !validMachine(old.machineId) || !validTask(old.threadId)) return {};
+        if (latestClick && (latestClick.claimed || latestClick.clickedAt !== old.clickedAt ||
+            latestClick.machineId !== old.machineId || latestClick.threadId !== old.threadId)) return {remove:true};
+        const bareStart = url.pathname === "/" && !url.search && !url.hash;
+        if (old.recipient) {
+          // A newly waking, already enumerated client can start before its
+          // message listener exists. Only this exact window can claim.
+          if (client.id !== old.recipient) return {};
+        } else {
+          // Only a unique new window can take the openWindow fallback.
+          const fresh = windows.filter(other => !old.existing.includes(other.id));
+          if (fresh.length !== 1 || fresh[0].id !== client.id) return {};
+        }
+        return {remove:true, result:{machineId:old.machineId, threadId:old.threadId, clickedAt:old.clickedAt, apply:bareStart}};
+      });
+    } catch { /* The actual URL and normal login still work without IndexedDB. */ }
+    if (target && latestClick?.machineId === target.machineId && latestClick.threadId === target.threadId &&
+        latestClick.clickedAt === target.clickedAt) latestClick.claimed = true;
+    port.postMessage(target?.apply ? {machineId:target.machineId, threadId:target.threadId, clickedAt:target.clickedAt} : null);
+  })());
+});
+
+function offerTask(client, machineId, threadId, clickedAt) {
+  return new Promise(resolve => {
+    const channel = new MessageChannel();
+    const finish = accepted => { clearTimeout(timer); channel.port1.close(); resolve(accepted); };
+    const timer = setTimeout(() => finish(false), offerLifetime);
+    channel.port1.onmessage = message => {
+      if (message.data === "pocket-task-received" || message.data === "pocket-task-superseded") finish(message.data);
+    };
+    // Older clients only understand the unscoped message for the default Mac.
+    try { client.postMessage({type:machineId === defaultMachine ? "pocket-open-task" : "pocket-open-machine-task", threadId, machineId, clickedAt, expiresAt:Date.now() + offerLifetime}, [channel.port2]); }
+    catch { finish(false); }
+  });
+}
 self.addEventListener("notificationclick", event => {
   event.notification.close();
-  const id = event.notification.data?.threadId;
-  if (!/^[a-f0-9-]{36}$/i.test(id)) return;
+  const threadId = event.notification.data?.threadId;
   const machineId = event.notification.data?.machineId ?? defaultMachine;
-  if (!validMachine(machineId)) return;
-  const target = machineId === defaultMachine ? `/?task=${encodeURIComponent(id)}`
-    : `/?machine=${encodeURIComponent(machineId)}&task=${encodeURIComponent(id)}`;
+  if (!validTask(threadId) || !validMachine(machineId)) return;
+  const clickedAt = Date.now();
+  const click = latestClick = {clickedAt, machineId, threadId, claimed:false};
+  const current = () => click === latestClick && !click.claimed && freshClick(clickedAt);
+  const target = machineId === defaultMachine ? `/?task=${encodeURIComponent(threadId)}`
+    : `/?machine=${encodeURIComponent(machineId)}&task=${encodeURIComponent(threadId)}`;
   event.waitUntil((async () => {
-    const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    const windows = await appWindows();
     const existing = windows.find(client => {
-      let url;
-      try { url = new URL(client.url); } catch { return false; }
-      return client.frameType !== "nested" && url.origin === self.location.origin &&
-        ["/", "/index.html"].includes(url.pathname) && (url.searchParams.get("machine") ?? defaultMachine) === machineId;
+      const url = pocketWindow(client);
+      return url && windowMachine(url) === machineId;
     });
-    if (existing) {
-      let acknowledged = false;
+    const existingIds = windows.filter(pocketWindow).map(client => client.id);
+    const remember = recipient => editLaunch(() => {
+      if (!current()) return {};
+      if (existingIds.length > 64) return {remove:true};
+      return {write:{machineId, threadId, clickedAt, recipient, existing:existingIds}};
+    }).catch(() => {});
+    if (existing && current()) {
+      let focusTimer;
       try {
-        await existing.focus();
-        acknowledged = await new Promise(resolve => {
-        const channel = new MessageChannel();
-        const timer = setTimeout(() => { channel.port1.close(); resolve(false); }, 3000);
-        channel.port1.onmessage = message => {
-          if (message.data !== "pocket-task-received") return;
-          clearTimeout(timer); channel.port1.close(); resolve(true);
-        };
-        // Older clients do not understand machine IDs. Never send them a
-        // remote task through the legacy unscoped message type.
-          try { existing.postMessage({ type: machineId === defaultMachine ? "pocket-open-task" : "pocket-open-machine-task", threadId: id, machineId }, [channel.port2]); }
-          catch { clearTimeout(timer); channel.port1.close(); resolve(false); }
-        });
-      } catch { /* A closed/unfocusable client cannot own this click; use a new target window. */ }
-      // A silent/old client can still own drafts. Keep it intact on fallback.
-      if (!acknowledged) await self.clients.openWindow(target);
-    } else await self.clients.openWindow(target);
+        const saved = remember(existing.id);
+        const focused = Promise.race([existing.focus().then(() => true, () => false),
+          new Promise(resolve => { focusTimer = setTimeout(() => resolve(false), 1500); })]);
+        // A waking WebKit client may not finish focus before its page starts.
+        const [didFocus, receipt] = await Promise.all([focused, offerTask(existing, machineId, threadId, clickedAt), saved]);
+        if (receipt === "pocket-task-superseded" || didFocus && receipt) {
+          await editLaunch(old => ({remove:click === latestClick && old?.clickedAt === clickedAt && old?.recipient === existing.id})).catch(() => {});
+          return;
+        }
+      } catch { /* A closed client cannot own this click. Never navigate a silent draft window. */ }
+      finally { clearTimeout(focusTimer); }
+    }
+    if (!current()) return;
+    // An installed host can open the manifest start_url even when asked to
+    // open a deep link. Record the click before requesting its new window.
+    await remember(null);
+    if (!current()) return;
+    let opened;
+    try { opened = await self.clients.openWindow(target); }
+    catch { /* No confirmed launch. Discard the unclaimed fallback below. */ }
+    if (!globalThis.indexedDB) return;
+    if (opened === null) {
+      // Installed hosts can return null even after starting a same-origin
+      // window. Give it a brief chance to appear, then bind its actual ID.
+      for (let attempt = 0; !opened && current() && attempt < 8; attempt++) {
+        const fresh = (await appWindows()).filter(client => pocketWindow(client) && !existingIds.includes(client.id));
+        if (fresh.length > 1) break;
+        if (fresh.length === 1) opened = fresh[0];
+        else await new Promise(resolve => setTimeout(resolve, 250));
+      }
+    }
+    const openedUrl = pocketWindow(opened);
+    await editLaunch(old => {
+      if (!old || !current() || old.clickedAt !== clickedAt || old.machineId !== machineId || old.threadId !== threadId) return {};
+      // A returned direct link already owns its route. An unrelated or absent
+      // window must never leave a ticket for a later Home Screen icon launch.
+      if (!openedUrl || !opened.id || existingIds.includes(opened.id) ||
+          openedUrl.pathname !== "/" || openedUrl.search || openedUrl.hash) return {remove:true};
+      return {write:{...old, recipient:opened.id}};
+    }).catch(() => {});
   })());
 });
 self.addEventListener("activate", (event) => {

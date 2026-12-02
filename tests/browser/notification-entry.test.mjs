@@ -2,10 +2,10 @@ import test,{after} from 'node:test';import assert from 'node:assert/strict';imp
 import {createHarness,engines,ids,refresh} from './fixture.mjs';import {runScenario} from './scenario.mjs';
 const results=[];after(()=>{const path=resolve(process.env.POCKET_NOTIFICATION_REPORT||'.local/qa/browser-notifications/scenarios.json');mkdirSync(dirname(path),{recursive:true});writeFileSync(path,JSON.stringify({scenarios:results},null,2)+'\n');});
 const c='a7100000-0000-4000-8000-000000000003';
-const notify=(page,id,machine='ged')=>page.evaluate(({id,machine})=>{
+const notify=(page,id,machine='ged',clickedAt,expiresAt)=>page.evaluate(({id,machine,clickedAt,expiresAt})=>{
  const channel=new MessageChannel();window.notificationAcks=[];channel.port1.onmessage=e=>window.notificationAcks.push(e.data);
- navigator.serviceWorker.dispatchEvent(new MessageEvent('message',{data:{type:machine==='ged'?'pocket-open-task':'pocket-open-machine-task',threadId:id,machineId:machine},ports:[channel.port2]}));
-},{id,machine});
+ navigator.serviceWorker.dispatchEvent(new MessageEvent('message',{data:{type:machine==='ged'?'pocket-open-task':'pocket-open-machine-task',threadId:id,machineId:machine,clickedAt,expiresAt},ports:[channel.port2]}));
+},{id,machine,clickedAt,expiresAt});
 const catalog=(h,extra=[])=>({threads:[h.metadata(ids.regular),h.metadata(ids.empty),...extra],groups:[],projects:[{id:'fixture',name:'合成项目',paths:['/synthetic'],order:0,separator:false}],sourceInfo:{syncedAt:Date.now(),scope:'synthetic',pocketRead:{available:true,scope:'smoke-ged'}},sourceError:null,csrfToken:'synthetic-token'});
 const routeUnknown=async(page,h)=>{
  const template={...h.metadata(ids.empty),id:c,title:'Synthetic notification target',pocketContent:{known:true,scope:'smoke-ged',revision:1,version:'1'.repeat(64),messageId:'unknown-u'}};
@@ -29,6 +29,22 @@ for(const engine of engines){
   await notify(page,ids.regular);await page.locator('.inspector-title-trigger').filter({hasText:'合成已有会话'}).waitFor();
   assert.equal(await page.locator('.conversation-composer textarea').inputValue(),'Keep this unsent notification draft.');gate.release();
   assert.ok(h.calls.filter(x=>x.method!=='GET').every(x=>x.path==='/api/sync'));
+ });
+ flow(engine,'a worker message delayed across a newer manual selection cannot replace its draft',async h=>{
+  const page=await h.open(null), clickedAt=await page.evaluate(()=>Date.now());
+  await page.locator(`.task-select[data-thread-id="${ids.regular}"]`).click();
+  const draft=page.locator('.conversation-composer textarea'); await draft.fill('Keep my newer selection');
+  await notify(page,ids.empty,'ged',clickedAt);
+  await page.waitForFunction(()=>window.notificationAcks.includes('pocket-task-superseded'));
+  assert.equal(new URL(page.url()).searchParams.get('task'),ids.regular);
+  assert.equal(await draft.inputValue(),'Keep my newer selection');
+ });
+ flow(engine,'a frozen window ignores an expired direct offer after the worker has moved on',async h=>{
+  const page=await h.open(), now=await page.evaluate(()=>Date.now());
+  await notify(page,ids.empty,'ged',now-4000,now-1000);
+  await page.waitForFunction(()=>window.notificationAcks.includes('pocket-task-superseded'));
+  assert.equal(new URL(page.url()).searchParams.get('task'),ids.regular);
+  assert.equal(await page.evaluate(()=>sessionStorage.getItem('pocket.pending-task')),null);
  });
  flow(engine,'notification unknown target survives a failed sync and enters on quiet foreground recovery',async h=>{
   const page=await h.open(null),unknown=await routeUnknown(page,h);let fail=true;

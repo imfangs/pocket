@@ -19,6 +19,7 @@ import ThemeSwitch from "./ThemeSwitch";
 import BootSplash from "./BootSplash";
 import { api, invalidateAuthentication } from "./api";
 import { clearReadingCache, subscribeReadingCacheInvalidation } from "./readingCache";
+import { clearSignedOutNotification } from "./notificationTarget";
 import { clearQueueReceiptJournal } from "./queueReceiptJournal";
 import { clearFeedbackDrafts } from "./feedbackClient";
 import { createAccessCheck } from "./accessCheck";
@@ -171,6 +172,7 @@ export default function AccessGate() {
         }
       }
       await api("/api/auth/logout", "POST", {});
+      if (machine) clearSignedOutNotification(machine);
       const cleared = await purgeCache();
       setState("locked");
       setError(cleared.invalidated ? "" : "已退出登录，但本地缓存未能清理，请清除本站数据。");
