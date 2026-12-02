@@ -15,6 +15,9 @@ export type SubmittedQueryStatus = "uploading" | "upload_failed" | "submitting" 
 export type SubmittedQuery = Readonly<NativeUploadDelivery & {
   threadId: string;
   requestId: string;
+  expectedTurnId?: string;
+  submittedTextSha256?: string;
+  pinnedScope?: string;
   text: string;
   status: SubmittedQueryStatus;
   createdAt: number;
@@ -27,7 +30,7 @@ export type SubmittedQuery = Readonly<NativeUploadDelivery & {
   uploadProgress?: AttachmentUploadProgress;
   attachmentUploads?: readonly AttachmentUploadDescriptor[];
 }>;
-export type SubmittedQuerySeed = Pick<SubmittedQuery, "threadId" | "requestId" | "text" | "status" | "attachments" | "uploadProgress" | "attachmentUploads" | "nativeDelivery"> & { createdAt?: number; code?: string };
+export type SubmittedQuerySeed = Pick<SubmittedQuery, "threadId" | "requestId" | "text" | "status" | "expectedTurnId" | "submittedTextSha256" | "pinnedScope" | "attachments" | "uploadProgress" | "attachmentUploads" | "nativeDelivery"> & { createdAt?: number; code?: string };
 export type SubmittedQueryReceipt = Omit<SubmissionReceipt, "status"> & {status: SubmittedQueryStatus};
 export type SubmittedUploadUpdate = { progress?: AttachmentUploadProgress; descriptors?: readonly AttachmentUploadDescriptor[]; attachments?: readonly PublicAttachment[] };
 
@@ -100,8 +103,9 @@ export const submittedQueryTextLimits = { entries: 20, bytes: 256 * 1024 } as co
 
 // Identity confirms which submission this is; exact complete text confirms the
 // visible history can replace its full local copy. Text alone confirms neither.
-export function completeSubmittedEcho(entry: Pick<SubmittedQuery, "requestId" | "text" | "status" | "attachments" | "bodyReleased" | "uploadProgress" | "attachmentUploads">, messages: readonly Message[]) {
+export function completeSubmittedEcho(entry: Pick<SubmittedQuery, "requestId" | "text" | "status" | "expectedTurnId" | "attachments" | "bodyReleased" | "uploadProgress" | "attachmentUploads">, messages: readonly Message[]) {
   return !entry.bodyReleased && entry.status === "accepted" && messages.some(message => message.role === "user" && message.clientMessageId === entry.requestId
+    && (!entry.expectedTurnId || message.turnId === entry.expectedTurnId)
     && !message.truncated && message.text.trim() === entry.text.trim() && completeSubmittedAttachments(entry, message.attachments));
 }
 
@@ -165,6 +169,9 @@ export function createSubmittedQueryStore() {
     const index = entries.findIndex(entry => entry.requestId === result.requestId);
     if (index < 0) return entries;
     const entry = entries[index];
+    if (entry.expectedTurnId && result.status === "accepted" &&
+        (result.expectedTurnId !== entry.expectedTurnId || result.turnId !== entry.expectedTurnId ||
+        !entry.submittedTextSha256 || result.submittedTextSha256 !== entry.submittedTextSha256)) return entries;
     if (result.withdrawal && (entry.nativeDelivery !== "queue-and-open" || result.nativeDelivery !== entry.nativeDelivery ||
         !validWithdrawal(result.withdrawal, entry.requestId))) return entries;
     const withdrawn = result.status === "cancelled" && result.withdrawal?.status === "withdrawn";
@@ -256,7 +263,7 @@ export function createSubmittedQueryStore() {
               nativeDelivery:item.nativeDelivery, nativeStatus:item.nativeStatus })];
             continue;
           }
-          if (entry.nativeStatus) continue;
+          if (entry.nativeStatus || entry.expectedTurnId) continue;
           if (entry.echoed || entry.dismissed || entry.bodyReleased || entry.status === "cancelled" || (entry.queueRevision ?? -1) > item.revision) continue;
           if (entry.status === "accepted") {
             // A saved edit can be acknowledged after auto-dispatch already
@@ -318,13 +325,14 @@ export async function withSubmittedQueryPost<T>(store: SubmittedQueryStore | und
 
 export function visibleSubmittedQueries(entries: readonly SubmittedQuery[], messages: readonly Message[], outbox: readonly QueuedMessage[]) {
   const queued = new Set(outbox.map(item => item.id));
-  return entries.filter(entry => !entry.echoed && !entry.dismissed && !completeSubmittedEcho(entry, messages) && !queued.has(entry.requestId));
+  return entries.filter(entry => !entry.echoed && !entry.dismissed && !completeSubmittedEcho(entry, messages) &&
+    (entry.expectedTurnId || !queued.has(entry.requestId)));
 }
 
 export function submittedOutbox(entries: readonly SubmittedQuery[], messages: readonly Message[], outbox: readonly QueuedMessage[]) {
   return outbox.flatMap(item => {
     const entry = entries.find(value => value.requestId === item.id);
-    if (entry?.echoed || entry?.dismissed || entry?.status === "cancelled" || completeSubmittedEcho(entry ?? { requestId: item.id, text: item.text, status: item.status, attachments: item.attachments,
+    if (entry?.expectedTurnId || entry?.echoed || entry?.dismissed || entry?.status === "cancelled" || completeSubmittedEcho(entry ?? { requestId: item.id, text: item.text, status: item.status, attachments: item.attachments,
       uploadProgress: item.uploadProgress, attachmentUploads: item.attachmentUploads }, messages)) return [];
     if (!entry) return [item];
     const display = { ...item, nativeDelivery: entry.nativeDelivery ?? item.nativeDelivery, nativeStatus: entry.nativeStatus ?? item.nativeStatus,

@@ -12,6 +12,16 @@ const digest = value => createHash('sha256').update(JSON.stringify(canonical(val
 const fresh = at => Number.isFinite(at) && at <= Date.now() + 100 && Date.now() - at <= 2000;
 const settingsFields = ['model', 'modelProvider', 'effort', 'cwd', 'approvalPolicy', 'approvalsReviewer', 'sandboxPolicy', 'activePermissionProfile', 'collaborationMode'];
 const safeTurn = uuid;
+function turnWindow(result) {
+  if (!object(result) || !Array.isArray(result.data) || result.data.some(turn => !safeTurn(turn?.id) ||
+      !['inProgress', 'completed', 'failed', 'interrupted'].includes(turn.status))) throw fault('turn_unconfirmed');
+  return result.data;
+}
+function currentActiveTurn(turns) {
+  const active = turns.filter(turn => turn.status === 'inProgress');
+  if (active.length !== 1 || turns[0] !== active[0]) throw fault('turn_unconfirmed');
+  return active[0].id;
+}
 function validPermissions(value) {
   const policy = value.approvalPolicy;
   const granular = object(policy) && object(policy.granular) && Object.keys(policy).length === 1 &&
@@ -39,10 +49,12 @@ export class OriginalCoreAdapter {
     this.reader = coreReadFacade(rpc);
     this.sending = new Set();
   }
-  async owner(threadId, codexHome) {
+  async owner(threadId, codexHome, signal) {
     if (typeof this.verifyOwner !== 'function') throw fault('original_core_unverified');
+    signal?.throwIfAborted();
     const initialized = await this.rpc.initialize();
-    const proof = await this.verifyOwner({ rpc: this.reader, initialized, threadId });
+    signal?.throwIfAborted();
+    const proof = await this.verifyOwner({ rpc: this.reader, initialized, threadId, signal });
     if (!object(proof) || proof.verified !== true || !fresh(proof.verifiedAt) || proof.desktopAttached !== true ||
         proof.socketPath !== this.rpc.socketPath || proof.socketIdentity !== this.rpc.socketIdentity || proof.rpcEpoch !== this.rpc.epoch ||
         proof.codexHome !== codexHome || initialized.codexHome !== codexHome || proof.userAgent !== initialized.userAgent ||
@@ -53,10 +65,10 @@ export class OriginalCoreAdapter {
     const { verifiedAt, desktopLoadedThreadIds, ...binding } = proof;
     return { proof, fingerprint: digest(binding) };
   }
-  async loaded(threadId) {
+  async loaded(threadId, signal) {
     let cursor; const seen = new Set();
     for (let page = 0; page < 16; page++) {
-      const result = await this.rpc.request('thread/loaded/list', { limit: 100, ...(cursor ? { cursor } : {}) });
+      const result = await this.rpc.request('thread/loaded/list', { limit: 100, ...(cursor ? { cursor } : {}) }, { signal });
       if (!object(result) || !Array.isArray(result.data) || result.data.some(id => typeof id !== 'string')) throw fault('core_protocol_error');
       if (result.data.includes(threadId)) return;
       if (!result.nextCursor) throw fault('original_thread_not_loaded');
@@ -65,19 +77,21 @@ export class OriginalCoreAdapter {
     }
     throw fault('core_read_incomplete');
   }
-  async snapshot(payload, { settings = false } = {}) {
-    const owner = await this.owner(payload.threadId, payload.codexHome);
-    await this.loaded(payload.threadId);
-    const result = await this.rpc.request('thread/read', { threadId: payload.threadId, includeTurns: false });
+  async snapshot(payload, { settings = false, signal } = {}) {
+    const owner = await this.owner(payload.threadId, payload.codexHome, signal);
+    signal?.throwIfAborted();
+    await this.loaded(payload.threadId, signal);
+    const result = await this.rpc.request('thread/read', { threadId: payload.threadId, includeTurns: false }, { signal });
     const thread = result?.thread;
     if (!object(thread) || thread.id !== payload.threadId || typeof thread.sessionId !== 'string' || !thread.sessionId ||
         !object(thread.status) || !['idle', 'active', 'systemError'].includes(thread.status.type) ||
         typeof thread.cwd !== 'string' || !isAbsolute(thread.cwd)) throw fault('original_thread_not_loaded');
     let settingsProof, inheritance;
     if (settings) {
-      if (typeof this.readSettings === 'function') settingsProof = await this.readSettings({ rpc: this.reader, thread, binding: owner.proof });
+      if (typeof this.readSettings === 'function') settingsProof = await this.readSettings({ rpc: this.reader, thread, binding: owner.proof, signal });
       if (!settingsProof && typeof this.verifyInheritance === 'function') {
-        inheritance = await this.verifyInheritance({ rpc: this.reader, thread, binding: owner.proof });
+        signal?.throwIfAborted();
+        inheritance = await this.verifyInheritance({ rpc: this.reader, thread, binding: owner.proof, signal });
         if (!object(inheritance) || inheritance.threadId !== payload.threadId || inheritance.binding !== owner.proof.desktopConnectionId ||
             inheritance.source !== 'official-minimal-no-overrides-inheritance' || !fresh(inheritance.observedAt) ||
             !/^[a-f0-9]{64}$/.test(inheritance.sourceReceiptSha256 || '') || !/^[a-f0-9]{64}$/.test(owner.proof.coreExecutableSha256 || '') ||
@@ -133,7 +147,8 @@ export class OriginalCoreAdapter {
         // A short reading window cannot prove that an unknown UUID is unique
         // in older history. A durable native turn acknowledgment can.
         const correlated = this.ledger?.durable === true && exactInput && echoCounts.get(item.clientId) === 1 &&
-          attempt?.identity.threadId === threadId && attempt.identity.fingerprint === digest({ text }) &&
+          attempt?.identity.threadId === threadId && (attempt.identity.fingerprint === digest({ text }) ||
+            attempt.identity.fingerprint === digest({ text, expectedTurnId: turnId })) &&
           (attempt.turnId ? attempt.turnId === turnId : complete);
         return text ? [{ id: item.id, turnId, role: 'user', text, ...(correlated ? { clientMessageId: item.clientId } : {}) }] : [];
       }
@@ -199,6 +214,12 @@ export class OriginalCoreAdapter {
       ['idle', 'active'].includes(thread.status.type) &&
       (thread.status.type !== 'active' || Array.isArray(thread.status.activeFlags) && thread.status.activeFlags.length === 0);
   }
+  async activeTurn(threadId, codexHome, signal) {
+    const { thread } = await this.snapshot({ threadId, codexHome }, { settings: true, signal });
+    if (!this.writable(thread) || thread.status.type !== 'active') return null;
+    const result = await this.rpc.request('thread/turns/list', { threadId, limit: 10, sortDirection: 'desc' }, { signal });
+    return currentActiveTurn(turnWindow(result));
+  }
   echo(rows, payload) {
     const matches = rows.filter(({ item }) => item.type === 'userMessage' && item.clientId === payload.requestId);
     if (matches.length > 1) throw fault('core_receipt_conflict');
@@ -231,15 +252,21 @@ export class OriginalCoreAdapter {
     try {
       if (!object(payload) || !uuid(payload.threadId) || typeof payload.codexHome !== 'string' || !isAbsolute(payload.codexHome) ||
           !['history', 'send'].includes(payload.operation)) throw fault('core_operation_unsupported');
-      if (Object.keys(payload).some(key => !['operation', 'threadId', 'codexHome', 'ownerLookupTimeoutMs', 'requestId', 'text', 'delivery', 'resumeAfterTurnId', 'attachments'].includes(key))) throw fault('core_operation_unsupported');
+      if (Object.keys(payload).some(key => !['operation', 'threadId', 'codexHome', 'ownerLookupTimeoutMs', 'requestId', 'text', 'delivery', 'resumeAfterTurnId', 'attachments', 'expectedTurnId'].includes(key))) throw fault('core_operation_unsupported');
+      if (payload.expectedTurnId !== undefined && (payload.operation !== 'send' || payload.delivery !== 'now' || !safeTurn(payload.expectedTurnId))) throw fault('invalid_delivery');
       if (payload.operation === 'send' && (!uuid(payload.requestId) || typeof payload.text !== 'string' || !payload.text.trim() || payload.text.length > 16000)) throw fault('invalid_message');
       if (payload.delivery !== undefined && !['now', 'auto-now', 'auto', 'resume'].includes(payload.delivery)) throw fault('invalid_delivery');
       if (payload.attachments?.length) throw fault('core_attachments_unsupported');
-      const identity = payload.operation === 'send' ? { threadId: payload.threadId, fingerprint: digest({ text: payload.text }) } : null;
+      const identity = payload.operation === 'send' ? { threadId: payload.threadId, fingerprint: digest({
+        text: payload.text, ...(payload.expectedTurnId && { expectedTurnId: payload.expectedTurnId }),
+      }) } : null;
       const existing = payload.operation === 'send' ? this.ledger?.lookup(payload.requestId) : null;
       if (existing && digest(existing.identity) !== digest(identity)) throw fault('request_identity_mismatch');
       knownAttempt = !!existing;
-      if (existing?.turnId) return { ok: true, status: 'accepted', turnId: existing.turnId };
+      if (existing?.turnId) {
+        if (payload.expectedTurnId && existing.turnId !== payload.expectedTurnId) throw fault('core_receipt_conflict');
+        return { ok: true, status: 'accepted', turnId: existing.turnId };
+      }
       if (payload.operation === 'send' && !existing && this.ledger?.blocked?.(payload.requestId))
         return { ok: false, sent: null, code: 'dispatch_unknown' };
       const first = await this.snapshot(payload, { settings: payload.operation === 'send' && !existing });
@@ -249,9 +276,8 @@ export class OriginalCoreAdapter {
         const display = await this.displayHistory(payload, window);
         const after = await this.snapshot(payload);
         if (after.owner.fingerprint !== first.owner.fingerprint) throw fault('original_core_changed');
-        const turns = await this.rpc.request('thread/turns/list', { threadId: payload.threadId, limit: 10, sortDirection: 'desc' });
-        if (!object(turns) || !Array.isArray(turns.data) || turns.data.some(turn => !safeTurn(turn?.id) || !['inProgress', 'completed', 'failed', 'interrupted'].includes(turn.status))) throw fault('turn_unconfirmed');
-        const latest = turns.data[0];
+        const turns = turnWindow(await this.rpc.request('thread/turns/list', { threadId: payload.threadId, limit: 10, sortDirection: 'desc' }));
+        const latest = turns[0];
         let canSend = false;
         try { const proven = await this.snapshot(payload, { settings: true }); canSend = this.writable(proven.thread); }
         catch { /* Read capability does not manufacture a missing write proof. */ }
@@ -263,6 +289,7 @@ export class OriginalCoreAdapter {
       }
       if (!this.ledger?.durable || typeof this.ledger.claim !== 'function') throw fault('core_receipt_ledger_unverified');
       const echoed = this.echo(rows, payload);
+      if (echoed && payload.expectedTurnId && echoed !== payload.expectedTurnId) throw fault('core_receipt_conflict');
       if (existing && echoed && window.complete) {
         const after = await this.snapshot(payload);
         if (after.owner.fingerprint !== first.owner.fingerprint || after.thread.sessionId !== first.thread.sessionId) throw fault('original_core_changed');
@@ -274,20 +301,15 @@ export class OriginalCoreAdapter {
       if (!this.writable(first.thread)) throw fault('thread_not_ready');
       const second = await this.snapshot(payload, { settings: true });
       if (second.fingerprint !== first.fingerprint || !this.writable(second.thread) || second.thread.status.type !== first.thread.status.type) throw fault('thread_changed');
-      const turns = await this.rpc.request('thread/turns/list', { threadId: payload.threadId, limit: 10, sortDirection: 'desc' });
-      if (!object(turns) || !Array.isArray(turns.data) || turns.data.some(turn => !safeTurn(turn?.id) || !['inProgress', 'completed', 'failed', 'interrupted'].includes(turn.status))) throw fault('turn_unconfirmed');
-      const latest = turns.data[0];
+      const turns = turnWindow(await this.rpc.request('thread/turns/list', { threadId: payload.threadId, limit: 10, sortDirection: 'desc' }));
+      const latest = turns[0];
       const activeRuntime = second.thread.status.type === 'active';
-      if (activeRuntime ? !latest || latest.status !== 'inProgress' : turns.data.some(turn => turn.status === 'inProgress')) throw fault('thread_changed');
+      if (activeRuntime ? !latest || latest.status !== 'inProgress' : turns.some(turn => turn.status === 'inProgress')) throw fault('thread_changed');
       if (activeRuntime && !['now', 'auto-now'].includes(payload.delivery)) throw fault('thread_active');
       if (['auto', 'auto-now'].includes(payload.delivery) && !activeRuntime && latest && latest.status !== 'completed') throw fault('thread_not_ready');
       if (payload.delivery === 'resume' && (activeRuntime || !latest || latest.id !== payload.resumeAfterTurnId || latest.status !== 'interrupted')) throw fault('thread_changed');
-      let activeTurn;
-      if (activeRuntime) {
-        const active = turns.data.filter(turn => turn.status === 'inProgress');
-        if (!Array.isArray(active) || active.length !== 1 || !safeTurn(active[0].id)) throw fault('turn_unconfirmed');
-        activeTurn = active[0].id;
-      }
+      const activeTurn = activeRuntime ? currentActiveTurn(turns) : null;
+      if (payload.expectedTurnId && activeTurn !== payload.expectedTurnId) throw fault('thread_changed');
       if (this.sending.has(payload.threadId)) throw fault('dispatch_busy');
       if (!this.ledger.claim(payload.requestId, identity)) return { ok: false, sent: null, code: 'dispatch_unknown' };
       this.sending.add(payload.threadId); dispatched = true;

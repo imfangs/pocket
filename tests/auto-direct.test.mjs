@@ -95,6 +95,81 @@ test("a new direct-enabled message steers once using its original request identi
   await assert.rejects(f.service.send(id, { ...input, text: "Different content" }), e => e.status === 409);
 });
 
+test("the original turn is optional to probe and a pinned request never falls back to a queue", async t => {
+  const f = fixture(t);
+  const input = { requestId: rid(21), text: "Use the current turn only", autoDirect: true, expectedTurnId: turnId };
+  assert.equal((await f.service.history(id)).canCheckActiveTurn, undefined);
+  assert.equal(await f.service.checkActiveTurn(id), null);
+  const unavailable = await f.service.send(id, { ...input, requestId: rid(20) });
+  assert.equal(unavailable.status, "rejected"); assert.equal(unavailable.expectedTurnId, turnId);
+  assert.equal(unavailable.submittedTextSha256, messageFingerprint(input.text));
+  let probes = 0;
+  f.service.modernControl = { activeTurn: async () => { probes++; return turnId; } };
+  assert.equal((await f.service.history(id)).canCheckActiveTurn, true);
+  assert.equal(await f.service.checkActiveTurn(id), turnId);
+  f.state.outcome = { ok: false, sent: false, code: "thread_changed" };
+  const receipt = await f.service.send(id, input);
+  assert.equal(receipt.status, "rejected");
+  assert.equal(f.state.sends[0].expectedTurnId, turnId);
+  assert.deepEqual(f.service.outbox(id), []);
+  assert.deepEqual(await f.service.send(id, input), receipt);
+  for (const change of [{ expectedTurnId: rid(22) }, { expectedTurnId: undefined }])
+    await assert.rejects(f.service.send(id, { ...input, ...change }), error => error.status === 409);
+  await f.queue(3, { autoDirect: false });
+  assert.equal(await f.service.checkActiveTurn(id), null);
+  const blocked = await f.service.send(id, { ...input, requestId: rid(22) });
+  assert.equal(blocked.status, "rejected");
+  assert.deepEqual(await f.service.checkReceipt(id, rid(22)), blocked);
+  assert.equal(probes, 1);
+  assert.equal(f.service.outbox(id).length, 1);
+  assert.equal(f.state.sends.length, 1);
+});
+
+test("cancelling a send-time read discards its later owner result without issuing a send", async t => {
+  const f = fixture(t);
+  let complete, ownerSignal;
+  f.service.modernControl = { activeTurn: (_, signal) => { ownerSignal = signal; return new Promise(resolve => { complete = resolve; }); } };
+  const controller = new AbortController();
+  const probe = f.service.checkActiveTurn(id, controller.signal);
+  controller.abort();
+  assert.equal(await probe, null);
+  assert.ok(ownerSignal.aborted);
+  complete(turnId);
+  assert.equal(f.state.sends.length, 0);
+});
+
+test("turn-bound receipt and history only accept a unique complete user echo in the original turn", async t => {
+  const f = fixture(t);
+  f.service.modernControl = { activeTurn: async () => turnId };
+  const requestId = rid(25), text = "This request belongs to the original turn";
+  const input = { requestId, text, autoDirect: true, expectedTurnId: turnId };
+  f.state.outcome = { ok: true, turnId: rid(26) };
+  const first = await f.service.send(id, input);
+  assert.equal(first.status, "unknown");
+  assert.equal(first.turnId, null);
+  assert.equal(first.expectedTurnId, turnId);
+  assert.equal(first.submittedTextSha256, messageFingerprint(text));
+  f.service.modernControl = null;
+  const echo = { id: "native-user", role: "user", text, clientMessageId: requestId, turnId };
+  const history = async (...messages) => {
+    f.state.messages = messages; f.service.cache.clear();
+    return (await f.service.history(id)).messages;
+  };
+  for (const messages of [[{...echo, turnId: undefined}], [{...echo, turnId: rid(26)}],
+    [{...echo, text: "different"}], [{...echo, truncated: true}], [{...echo, role: "assistant"}],
+    [echo, {...echo, id: "another-item", turnId: rid(26)}]]) {
+    assert.ok((await history(...messages)).every(row => !row.clientMessageId));
+    assert.equal(f.service.getReceipt(id, requestId).status, "unknown");
+  }
+  f.store.db.prepare("UPDATE dispatches SET status='accepted',turn_id=? WHERE id=?").run(rid(26),requestId);
+  assert.equal((await f.service.checkReceipt(id, requestId)).status, "unknown");
+  assert.equal((await history(echo))[0].clientMessageId, requestId);
+  assert.equal(f.service.getReceipt(id, requestId).status, "accepted");
+  await history({...echo, turnId: rid(26)});
+  assert.equal(f.service.getReceipt(id, requestId).turnId, turnId);
+  assert.equal(f.state.sends.length, 1);
+});
+
 test("non-boolean autoDirect values fail before reserving a message", async t => {
   const f = fixture(t);
   for (const autoDirect of [null, "true", 1, {}, []]) {

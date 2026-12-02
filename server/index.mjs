@@ -485,6 +485,11 @@ export function makeApp(options = {}) {
       if (taskConnection && method === "GET")
         return json(res, 200, desktop.connection(taskConnection[1]));
       const taskSend = path.match(/^\/api\/tasks\/([a-f0-9-]{36})\/send$/i);
+      if (taskSend && method === "GET") {
+        const turn = await withReadRequest(req, res, signal => desktop.checkActiveTurn(taskSend[1], signal));
+        if (turn !== undefined) json(res, 200, { threadId: taskSend[1], activeTurnId: turn });
+        return;
+      }
       if (taskSend && method === "POST")
         return json(res, 200, await officialQueue.send(taskSend[1], await body(req, 70000)));
       const withdrawal = path.match(/^\/api\/tasks\/([a-f0-9-]{36})\/codex-queue\/([a-f0-9-]{36})\/(withdraw|withdrawals\/([a-f0-9-]{36}))$/i);

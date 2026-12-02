@@ -53,6 +53,7 @@ export type History = {
   canQueue?: boolean;
   codexQueueSupported?: boolean;
   canAttemptSend?: boolean;
+  canCheckActiveTurn?: boolean;
   hint: string;
   hasMore?: boolean;
   checkedAt: number;

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createQueueReceiptJournal, clearQueueReceiptJournal, queueReceiptTtlMs } from "../src/queueReceiptJournal.ts";
+import { createQueueReceiptJournal, createPinnedReceiptJournal, clearQueueReceiptJournal, maxPinnedReceiptsPerThread, queueReceiptTtlMs } from "../src/queueReceiptJournal.ts";
+import { createHash } from "node:crypto";
 import { queueFingerprint } from "../src/queueRequestIdentity.ts";
 
 const tid = "a5602bc0-04d9-4359-9632-9eaa7131f02e", tid2 = "41c0c030-feed-43f4-9756-da6018abf971";
@@ -196,4 +197,114 @@ test("logout cleanup preserves requests already written by a newly authenticated
   };
   clearQueueReceiptJournal("alpha", old);
   assert.deepEqual(fresh.read(), new Map([[b,hashB]]));
+});
+
+const pinnedBody = "Inspect the original 轮次 after reconnect";
+function pinnedTab(shared, locks = navigator.locks) {
+  const tab = new Tab(shared);
+  tab.navigator = { locks };
+  return tab;
+}
+const pinned = tab => createPinnedReceiptJournal(run, "source-a", tab);
+
+test("pinned writes reserve a recoverable scoped identity, keeping text, its bare digest and attachments off disk", async () => {
+  const shared = new MemoryStorage(), tab = pinnedTab(shared), journal = pinned(tab);
+  const digest = createHash("sha256").update(pinnedBody).digest("hex");
+  const result = await journal.reserve("  " + pinnedBody + "\n", a, tid2);
+  assert.equal(result.kind, "reserved");
+  assert.deepEqual(result.record, { route: "messages", requestId: a, expectedTurnId: tid2,
+    fingerprint: await queueFingerprint(run, pinnedBody, []), submittedTextSha256: digest });
+  assert.equal(shared.length, 1); assert.equal(tab.sessionStorage.length, 0);
+  const saved = [...shared.data].flat().join(" ");
+  assert.ok(saved.includes(a) && saved.includes(tid2));
+  assert.ok(!saved.includes(pinnedBody) && !saved.includes(digest));
+  assert.equal(createQueueReceiptJournal(run, "source-a", tab).read().size, 0);
+  assert.deepEqual(await pinned(pinnedTab(shared)).match(pinnedBody), result.record);
+  assert.equal(await journal.match(pinnedBody + "!"), null);
+  const repeated = await pinned(pinnedTab(shared)).reserve(pinnedBody, b, tid);
+  assert.deepEqual(repeated, { kind: "existing", record: result.record });
+});
+
+test("simultaneous tabs claim one original; concurrent queue and pinned clicks never wait to become another send", async () => {
+  const shared = new MemoryStorage(), first = pinned(pinnedTab(shared)), second = pinned(pinnedTab(shared));
+  const records = await Promise.all([first.reserve(pinnedBody, a, tid), second.reserve(pinnedBody, b, tid2)]);
+  assert.deepEqual(records.map(item => item.kind).sort(), ["existing", "reserved"]);
+  assert.deepEqual(records[0].record, records[1].record);
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const sending = first.withSendLock(pinnedBody, async () => { started.resolve(); await release.promise; });
+  try {
+    await started.promise;
+    assert.equal(await second.withSendLock("  " + pinnedBody, async () => assert.fail("sibling wrote")), false);
+    assert.equal(await second.withSendLock(pinnedBody + " independent", async () => {}), true);
+  } finally { release.resolve(); }
+  assert.equal(await sending, true);
+});
+
+test("the original claim never crosses source, chat, machine or logout; no capability or blocked storage prevents a first pin", async () => {
+  const shared = new MemoryStorage(), tab = pinnedTab(shared), old = pinned(tab);
+  assert.equal((await old.reserve(pinnedBody, a, tid2)).kind, "reserved");
+  for (const [scope, source] of [[`beta:source-a:${tid}`, "source-a"], [`alpha:source-b:${tid}`, "source-b"],
+      [`alpha:source-a:${tid2}`, "source-a"]]) {
+    assert.equal(await createPinnedReceiptJournal(scope, source, tab).match(pinnedBody), null);
+  }
+  const cached = createPinnedReceiptJournal(run, undefined, tab);
+  await assert.rejects(cached.match(pinnedBody));
+  assert.deepEqual(await cached.reserve(pinnedBody, b, tid), { kind: "unavailable" });
+  const older = pinned(pinnedTab(shared, null));
+  assert.equal(await older.withSendLock(pinnedBody, async () => {}), true);
+  assert.deepEqual(await older.match(pinnedBody), await old.match(pinnedBody));
+  assert.deepEqual(await older.reserve("older", b, tid), { kind: "unavailable" });
+  const readOnly = new MemoryStorage(); readOnly.setItem = () => { throw Error("storage full"); };
+  assert.deepEqual(await pinned(pinnedTab(readOnly)).reserve(pinnedBody, b, tid), { kind: "unavailable" });
+  clearQueueReceiptJournal("alpha", tab);
+  assert.ok([...shared.data.keys()].every(key => !key.startsWith("pocket.messages.pinned.")));
+  await assert.rejects(old.match(pinnedBody));
+  const fresh = pinned(pinnedTab(shared));
+  assert.equal(await fresh.match(pinnedBody), null);
+  assert.equal((await fresh.reserve(pinnedBody, b, tid2)).kind, "reserved");
+});
+
+test("matching at the retention boundary checks only the captured ID, without extending its on-disk lifetime", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+  const shared = new MemoryStorage(), journal = pinned(pinnedTab(shared));
+  const prior = (await journal.reserve(pinnedBody, a, tid)).record, raw = [...shared.data.values()];
+  t.mock.timers.tick(queueReceiptTtlMs - 1);
+  const reopened = pinned(pinnedTab(shared));
+  assert.deepEqual(await reopened.match(pinnedBody), prior);
+  assert.deepEqual([...shared.data.values()], raw);
+  t.mock.timers.tick(1);
+  const atExpiry = pinned(pinnedTab(shared));
+  await atExpiry.pruneExpired();
+  assert.equal(shared.length, 0);
+  assert.deepEqual(await atExpiry.match(pinnedBody), prior);
+  assert.equal(await pinned(pinnedTab(shared)).match(pinnedBody), null);
+  assert.deepEqual(await reopened.reserve(pinnedBody, b, tid2), { kind: "existing", record: prior });
+  assert.deepEqual(await atExpiry.match(pinnedBody), prior);
+  await atExpiry.settle(prior);
+  assert.equal(await atExpiry.match(pinnedBody), null);
+  const later = await atExpiry.reserve(pinnedBody, b, tid2);
+  assert.equal(later.kind, "reserved");
+  await reopened.settle(prior);
+  assert.deepEqual(await reopened.match(pinnedBody), later.record);
+});
+
+test("a corrupt matching row blocks a fresh write and the per-thread cap preserves unresolved IDs", async () => {
+  const shared = new MemoryStorage(), journal = pinned(pinnedTab(shared));
+  const { record } = await journal.reserve(pinnedBody, a, tid);
+  const key = shared.key(0), raw = shared.getItem(key);
+  shared.setItem(key, "malformed");
+  const recovered = pinned(pinnedTab(shared));
+  await assert.rejects(recovered.match(pinnedBody));
+  assert.deepEqual(await recovered.reserve(pinnedBody, b, tid2), { kind: "unavailable" });
+  assert.equal(shared.getItem(key), "malformed");
+  shared.setItem(key, raw);
+  for (let index = 1; index < maxPinnedReceiptsPerThread; index++) {
+    assert.equal((await journal.reserve("Independent input " + index, crypto.randomUUID(), tid)).kind, "reserved");
+  }
+  assert.deepEqual(await journal.reserve("One more", b, tid2), { kind: "unavailable" });
+  assert.equal(shared.getItem(key), raw);
+  await journal.settle({ ...record, expectedTurnId: tid2 });
+  assert.equal(shared.getItem(key), raw);
+  await journal.settle(record);
+  assert.equal((await journal.reserve("One more", b, tid2)).kind, "reserved");
 });

@@ -1,6 +1,7 @@
-import { persistQueueFingerprint, unconfirmedQueueRequests } from "./queueRequestIdentity.ts";
+import { persistQueueFingerprint, queueFingerprint, sha256Text, unconfirmedQueueRequests } from "./queueRequestIdentity.ts";
 
 const sharedPrefix = "pocket.codex-queue.receipt.v1:";
+const pinnedPrefix = "pocket.messages.pinned.v1:";
 const logoutPrefix = "pocket.codex-queue.logout.v1:";
 const sessionPrefix = "pocket.codex-queue.pending.v1.";
 const localLogouts = new Map<string, string>();
@@ -9,7 +10,8 @@ const plainHash = /^[a-f\d]{64}$/;
 const attachmentHash = /^[a-f\d]{64}\.[a-f\d]{64}$/;
 export const queueReceiptTtlMs = 24 * 60 * 60 * 1000;
 
-type Browser = Pick<Window, "localStorage" | "sessionStorage" | "addEventListener" | "removeEventListener">;
+type Browser = Pick<Window, "localStorage" | "sessionStorage" | "addEventListener" | "removeEventListener"> &
+  { navigator?: Pick<Navigator, "locks"> };
 const currentBrowser = () => typeof window === "undefined" ? undefined : window;
 function storage(browser: Browser | undefined, name: "localStorage" | "sessionStorage") {
   try { return browser?.[name] ?? null; } catch { return null; }
@@ -47,10 +49,12 @@ export function clearQueueReceiptJournal(machine: string | null, browser: Browse
     marked = !!shared;
   } catch { /* A full store may accept the marker after cleanup. */ }
   try {
-    const prefix = sharedPrefix + machine + ":";
-    for (const id of keys(shared, prefix)) {
-      // A new login can already use the new generation in another tab.
-      if (!marked || !id.startsWith(prefix + generation(shared, machine) + ":")) shared?.removeItem(id);
+    for (const family of [sharedPrefix, pinnedPrefix]) {
+      const prefix = family + machine + ":";
+      for (const id of keys(shared, prefix)) {
+        // A new login can already use the new generation in another tab.
+        if (!marked || !id.startsWith(prefix + generation(shared, machine) + ":")) shared?.removeItem(id);
+      }
     }
     if (shared && !marked) shared.setItem(key, next);
   } catch { /* Browser storage may be disabled. */ }
@@ -68,8 +72,7 @@ function decode(raw: string | null, now: number) {
     now - recorded < queueReceiptTtlMs && plainHash.test(hash) ? hash : null;
 }
 
-/** The authenticated catalog supplies trustedReadingScope. Draft contents stay in their tab. */
-export function createQueueReceiptJournal(runScope: string, trustedReadingScope?: string, browser: Browser | undefined = currentBrowser()) {
+function receiptScope(runScope: string, trustedReadingScope: string | undefined, browser: Browser | undefined) {
   const first = runScope.indexOf(":"), last = runScope.lastIndexOf(":");
   const machine = runScope.slice(0, first), threadId = runScope.slice(last + 1);
   const source = runScope.slice(first + 1, last);
@@ -78,13 +81,20 @@ export function createQueueReceiptJournal(runScope: string, trustedReadingScope?
     !["unscoped", "unknown", "pending"].includes(source);
   const tabOnly = validScope && source === "unscoped" && !trustedReadingScope;
   const local = storage(browser, "localStorage"), session = storage(browser, "sessionStorage");
-  const shared = trusted ? local : null, recover = trusted || tabOnly;
-  const sessionKey = sessionPrefix + runScope, logoutKey = logoutPrefix + machine;
   const epoch = () => generation(local, machine) || generation(session, machine);
   const initialGeneration = epoch(), initialLocalLogout = localLogouts.get(machine);
+  const current = () => epoch() === initialGeneration && localLogouts.get(machine) === initialLocalLogout;
+  return { machine, threadId, source, trusted, tabOnly, local, session, initialGeneration, current };
+}
+
+/** The authenticated catalog supplies trustedReadingScope. Draft contents stay in their tab. */
+export function createQueueReceiptJournal(runScope: string, trustedReadingScope?: string, browser: Browser | undefined = currentBrowser()) {
+  const { machine, threadId, source, trusted, tabOnly, local, session, initialGeneration, current } =
+    receiptScope(runScope, trustedReadingScope, browser);
+  const shared = trusted ? local : null, recover = trusted || tabOnly;
+  const sessionKey = sessionPrefix + runScope, logoutKey = logoutPrefix + machine;
   const machinePrefix = sharedPrefix + machine + ":";
   const prefix = machinePrefix + initialGeneration + ":" + JSON.stringify([source, threadId]) + ":";
-  const current = () => epoch() === initialGeneration && localLogouts.get(machine) === initialLocalLogout;
   const volatile = new Map<string, { hash: string; at: number }>();
   // The old session journal had no timestamps. After a logout, ignore a cloned or dormant
   // tab's old plaintext identities before migration; attachments keep their existing behavior.
@@ -169,4 +179,136 @@ export function createQueueReceiptJournal(runScope: string, trustedReadingScope?
     return () => browser.removeEventListener("storage", changed);
   };
   return { read, remember, forget, subscribe };
+}
+
+export interface PinnedReceiptRecord {
+  route: "messages";
+  requestId: string;
+  expectedTurnId: string;
+  fingerprint: string;
+  submittedTextSha256: string;
+}
+type PinnedReservation = { kind: "reserved" | "existing"; record: PinnedReceiptRecord } | { kind: "unavailable" };
+type PinnedIdentity = Pick<PinnedReceiptRecord, "requestId" | "expectedTurnId">;
+export const maxPinnedReceiptsPerThread = 50;
+
+function pinnedIdentity(raw: string | null) {
+  if (!raw) return null;
+  const fields = raw.split(":");
+  if (fields.length !== 3) return null;
+  const [at, requestId, expectedTurnId] = fields;
+  const createdAt = Number(at);
+  return Number.isSafeInteger(createdAt) && createdAt > 0 &&
+    uuid.test(requestId) && uuid.test(expectedTurnId) ? { createdAt, requestId, expectedTurnId } : null;
+}
+
+/** A pinned write can outlive both its tab and the writer connection. Only a verified original receipt settles it. */
+export function createPinnedReceiptJournal(runScope: string, trustedReadingScope?: string, browser: Browser | undefined = currentBrowser()) {
+  const { machine, threadId, source, trusted, local, initialGeneration, current } = receiptScope(runScope, trustedReadingScope, browser);
+  const threadPrefix = pinnedPrefix + machine + ":" + initialGeneration + ":" + threadId + ":";
+  const prefix = threadPrefix + JSON.stringify(source) + ":";
+  const locks = browser?.navigator?.locks;
+  const captured = new Map<string, PinnedIdentity>();
+  const unavailable = () => new Error("暂时无法读取，请重试。");
+
+  // Retire the disk metadata after 24h. A view that saw the original can still check that ID;
+  // passing the disk deadline during a click or receipt read never changes its destination.
+  // Mutations to these keys share the same short Web Lock across browser processes.
+  const prune = (matching?: string) => {
+    if (!local || !current()) throw unavailable();
+    const now = Date.now();
+    for (const key of keys(local, prefix)) {
+      const identity = pinnedIdentity(local.getItem(key)), fingerprint = key.slice(prefix.length);
+      if (!identity || !plainHash.test(fingerprint)) continue;
+      const age = now - identity.createdAt;
+      if (age >= 0 && age < queueReceiptTtlMs) continue;
+      if ((!matching || fingerprint === matching) && !captured.has(fingerprint)) captured.set(fingerprint, identity);
+      local.removeItem(key);
+    }
+  };
+  const pruneExpired = async () => {
+    if (!trusted || !local || !locks || !current()) return;
+    try {
+      if (keys(local, prefix).length) await locks.request(prefix, async () => prune());
+    } catch { /* The next read or admission will check storage again. */ }
+  };
+  const original = (fingerprint: string) => {
+    if (!current()) throw unavailable();
+    const observed = captured.get(fingerprint);
+    if (observed) return observed;
+    const raw = local?.getItem(prefix + fingerprint) ?? null;
+    if (raw === null) return null;
+    const identity = pinnedIdentity(raw);
+    if (!identity) throw unavailable();
+    captured.set(fingerprint, identity);
+    return identity;
+  };
+  const recordFor = (identity: PinnedIdentity, fingerprint: string, submittedTextSha256: string): PinnedReceiptRecord =>
+    ({ route: "messages", requestId: identity.requestId, expectedTurnId: identity.expectedTurnId, fingerprint, submittedTextSha256 });
+  const hashes = (text: string) => Promise.all([queueFingerprint(runScope, text.trim(), []), sha256Text(text.trim())]);
+  const match = async (text: string): Promise<PinnedReceiptRecord | null> => {
+    if (!current()) throw unavailable();
+    if (!trusted) {
+      // A legacy Mac without a reading scope has never issued a shared pinned submission.
+      // A cached or missing scope must wait if this Mac/chat already has an unresolved pin.
+      if (keys(local, threadPrefix).length) throw unavailable();
+      return null;
+    }
+    if (!captured.size && !keys(local, prefix).length) return null;
+    const [fingerprint, submittedTextSha256] = await hashes(text);
+    // A read-only recovery remains possible on a browser that lost Web Locks support.
+    const find = async () => {
+      const prior = original(fingerprint);
+      if (locks && local) prune(fingerprint);
+      return prior ? recordFor(prior, fingerprint, submittedTextSha256) : null;
+    };
+    return locks ? locks.request(prefix, find) : find();
+  };
+  const reserve = async (text: string, requestId: string, expectedTurnId: string): Promise<PinnedReservation> => {
+    if (!text.trim() || !trusted || !local || !locks || !uuid.test(requestId) || !uuid.test(expectedTurnId)) return { kind: "unavailable" };
+    try {
+      const [fingerprint, submittedTextSha256] = await hashes(text);
+      return await locks.request(prefix, async (): Promise<PinnedReservation> => {
+        prune(fingerprint);
+        const prior = original(fingerprint);
+        if (prior) return { kind: "existing", record: recordFor(prior, fingerprint, submittedTextSha256) };
+        const rows = keys(local, prefix);
+        if (rows.length >= maxPinnedReceiptsPerThread || rows.some(key => pinnedIdentity(local.getItem(key))?.requestId === requestId))
+          return { kind: "unavailable" };
+        const key = prefix + fingerprint, raw = [Date.now(), requestId, expectedTurnId].join(":");
+        local.setItem(key, raw);
+        if (!current()) { local.removeItem(key); return { kind: "unavailable" }; }
+        if (local.getItem(key) !== raw) return { kind: "unavailable" };
+        const record = recordFor({ requestId, expectedTurnId }, fingerprint, submittedTextSha256);
+        captured.set(fingerprint, { requestId, expectedTurnId });
+        return { kind: "reserved", record };
+      });
+    } catch { return { kind: "unavailable" }; }
+  };
+  const settle = async (record: PinnedReceiptRecord) => {
+    if (!trusted || !current() || record.route !== "messages" || !plainHash.test(record.fingerprint)) return;
+    const matches = (identity?: PinnedIdentity | null) =>
+      identity?.requestId === record.requestId && identity.expectedTurnId === record.expectedTurnId;
+    if (matches(captured.get(record.fingerprint))) captured.delete(record.fingerprint);
+    if (!locks || !local) return;
+    try {
+      await locks.request(prefix, async () => {
+        const key = prefix + record.fingerprint;
+        if (current() && matches(pinnedIdentity(local.getItem(key)))) local.removeItem(key);
+      });
+    } catch { /* A later verified check may release an inaccessible record. */ }
+  };
+  const withSendLock = async (text: string, attempt: () => Promise<void>): Promise<boolean> => {
+    if (!locks) { await attempt(); return true; }
+    // All plaintext routes for this chat share this short-lived per-draft admission fence,
+    // including tabs whose authenticated reading scope is still loading. Sibling clicks
+    // never queue up to become fresh POSTs after the first writer releases its lock.
+    const fingerprint = await queueFingerprint(machine + ":" + threadId, text.trim(), []);
+    return locks.request("pocket.send:" + fingerprint, { ifAvailable: true }, async lock => {
+      if (!lock) return false;
+      await attempt();
+      return true;
+    });
+  };
+  return { match, reserve, settle, withSendLock, pruneExpired };
 }

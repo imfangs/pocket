@@ -57,6 +57,39 @@ test('an active original thread steers with the authoritative expected turn inst
   assert.equal(f.calls.some(c => c.method === 'turn/start'), false);
 });
 
+test('the send-time probe reads the writable original turn and a pinned send cannot follow a different turn', async () => {
+  const f = fixture({ active: true });
+  assert.equal(await f.adapter.activeTurn(threadId, payload.codexHome), activeId);
+  assert.ok(f.calls.every(call => call.method.startsWith('thread/') && call.method !== 'thread/resume'));
+  const result = await f.adapter.request({ ...payload, expectedTurnId: startedId });
+  assert.equal(result.sent, false);
+  assert.equal(f.attempts.size, 0);
+  const input = { ...payload, expectedTurnId: activeId };
+  assert.equal((await f.adapter.request(input)).turnId, activeId);
+  assert.equal((await f.adapter.request(input)).turnId, activeId);
+  assert.equal((await f.adapter.request({ ...input, expectedTurnId: startedId })).code, 'request_identity_mismatch');
+  assert.deepEqual(f.calls.filter(call => call.method.startsWith('turn/')).map(call =>
+    [call.method, call.params.expectedTurnId, call.params.clientUserMessageId]), [['turn/steer', activeId, messageId]]);
+  const idle = fixture();
+  assert.equal(await idle.adapter.activeTurn(threadId, payload.codexHome), null);
+  assert.equal((await idle.adapter.request(input)).sent, false);
+  assert.equal(idle.attempts.size, 0);
+});
+
+test('a turn-bound unknown UUID is reconciled only in its original turn', async () => {
+  const f = fixture({ active: true, drop: true });
+  const input = { ...payload, expectedTurnId: activeId };
+  assert.equal((await f.adapter.request(input)).sent, null);
+  // The test RPC initially reports the matching bytes in a different turn.
+  assert.notEqual(f.echoes[0].turnId, activeId);
+  assert.equal((await f.adapter.request(input)).sent, null);
+  assert.equal(f.adapter.messages(threadId, { rows: f.echoes, complete: true })[0].clientMessageId, undefined);
+  f.echoes[0].turnId = activeId;
+  assert.equal((await f.adapter.request(input)).turnId, activeId);
+  assert.equal(f.adapter.messages(threadId, { rows: f.echoes, complete: true })[0].clientMessageId, messageId);
+  assert.equal(f.calls.filter(call => call.method === 'turn/steer').length, 1);
+});
+
 test('an absent original-App proof or an unloaded target never resumes or executes', async () => {
   for (const options of [{ proof: false }, { loaded: false }]) {
     const f = fixture(options); const result = await f.adapter.request(payload);

@@ -8,12 +8,23 @@ export type NativeUploadDelivery = { withdrawal?: Withdrawal; nativeDelivery?: "
 export type SubmissionReceipt = NativeUploadDelivery & {
   requestId: string;
   turnId?: string | null;
+  expectedTurnId?: string;
+  submittedTextSha256?: string;
   status: import("../shared/submission-contracts").SubmissionStatus;
   code?: string;
   queueRevision?: number;
   uploadProgress?: import("./submittedQueries").AttachmentUploadProgress;
   attachmentUploads?: readonly (import("./submittedQueries").AttachmentUploadDescriptor & { attachment?: import("./attachments").PublicAttachment })[];
 };
+
+type PinnedIntent = { requestId: string; expectedTurnId?: string; submittedTextSha256?: string };
+export function verifyPinnedReceipt(intent: PinnedIntent, receipt: PinnedIntent & { status: string; turnId?: string | null }) {
+  if (!intent.expectedTurnId) return;
+  if (receipt.requestId !== intent.requestId || receipt.expectedTurnId !== intent.expectedTurnId ||
+      !intent.submittedTextSha256 || receipt.submittedTextSha256 !== intent.submittedTextSha256 ||
+      !["pending", "accepted", "rejected", "unknown"].includes(receipt.status) ||
+      (receipt.status === "accepted" ? receipt.turnId !== intent.expectedTurnId : receipt.turnId != null)) throw new ReceiptMismatchError();
+}
 
 type UploadReceiptIdentity = Pick<SubmissionReceipt, "nativeDelivery" | "nativeStatus" | "turnId" | "attachmentUploads" | "uploadProgress" | "queueRevision"> & {status:string};
 export function verifyNativeUploadReceipt(threadId: string, delivery: NativeUploadDelivery["nativeDelivery"], files: readonly AttachmentUploadManifestEntry[] | undefined, receipt: UploadReceiptIdentity, knownAttachments?: readonly PublicAttachment[]) {

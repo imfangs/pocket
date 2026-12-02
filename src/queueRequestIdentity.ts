@@ -18,9 +18,12 @@ export function persistQueueFingerprint(key: string, id: string, hash?: string, 
     return true;
   } catch { return false; }
 }
-export async function hashParts(parts: readonly unknown[]) {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(parts)));
+export async function sha256Text(text: string) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+}
+export function hashParts(parts: readonly unknown[]) {
+  return sha256Text(JSON.stringify(parts));
 }
 export async function queueFingerprint(scope: string, text: string, ids: readonly string[]) {
   // The server lists unbound draft files by upload completion time. The content

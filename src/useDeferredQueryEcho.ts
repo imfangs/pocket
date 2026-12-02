@@ -9,6 +9,7 @@ const awaitingEcho = new Set(["submitting", "connecting", "pending", "queued", "
 function candidate(message: Message, entries: readonly SubmittedQuery[]) {
   if (message.role !== "user" || message.origin === "codex_delegation" || message.clientMessageId || message.truncated) return false;
   return entries.some(entry => !entry.echoed && !entry.dismissed && awaitingEcho.has(entry.status)
+    && (!entry.expectedTurnId || message.turnId === entry.expectedTurnId)
     && message.text.trim() === entry.text.trim() && sameAttachments(message.attachments, entry.attachments));
 }
 

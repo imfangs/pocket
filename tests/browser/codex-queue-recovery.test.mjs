@@ -13,6 +13,7 @@ const reply = (route,data,status=200) => route.fulfill({status,contentType:'appl
 
 async function queue(h, { loseFirst = true, listOriginal = true } = {}) {
   const posts = [], reads = [];
+  const firstPost = Promise.withResolvers();
   let accepted = false;
   const receipt = () => ({requestId:posts[0].requestId,text:accepted?'':text,status:accepted?'accepted':'native_queued',...(accepted?{turnId:turn}:{})});
   h.patchHistory(ids.regular,rollout);
@@ -26,10 +27,11 @@ async function queue(h, { loseFirst = true, listOriginal = true } = {}) {
   await h.route('**/tasks/*/send',route=>{
     const body=route.request().postDataJSON();posts.push(body);
     assert.deepEqual([body.intent,body.text],['queue-and-open',text]);
+    firstPost.resolve(body.requestId);
     if(loseFirst && posts.length===1)return route.abort('failed');
     return reply(route,{requestId:body.requestId,status:'native_queued',text:body.text});
   });
-  return {posts,reads,complete(){accepted=true;}};
+  return {posts,reads,firstId:firstPost.promise,complete(){accepted=true;}};
 }
 
 async function sendOnce(h) {
@@ -42,7 +44,7 @@ for (const engine of engines) {
     const h=await createHarness(engine,{width:390});t.after(()=>h.close());
     // The original UUID may also have fallen outside the server's recent list.
     const ledger=await queue(h,{listOriginal:false});let page=await sendOnce(h);
-    const original=ledger.posts[0].requestId;
+    const original=await ledger.firstId;
     await card(page,original).getByText('Codex 队列回执待核对',{exact:true}).waitFor();
     const context=page.context();await context.setOffline(true);await page.close();ledger.complete();
     await context.setOffline(false);
@@ -64,7 +66,7 @@ for (const engine of engines) {
   test(`${engine}: complete saved history releases the original and unblocks a deliberate same-text follow-up`, {timeout:25000}, async t=>{
     const h=await createHarness(engine,{width:390});t.after(()=>h.close());
     const ledger=await queue(h);let page=await sendOnce(h);
-    const original=ledger.posts[0].requestId;
+    const original=await ledger.firstId;
     await card(page,original).getByText('Codex 队列回执待核对',{exact:true}).waitFor();
     await page.close();ledger.complete();
     page=await h.open();
@@ -91,7 +93,7 @@ for (const engine of engines) {
   test(`${engine}: a normal foreground send receipt allows intentionally sending the same text again`, {timeout:18000}, async t=>{
     const h=await createHarness(engine,{width:390});t.after(()=>h.close());
     const ledger=await queue(h,{loseFirst:false});const page=await sendOnce(h);
-    await card(page,ledger.posts[0].requestId).getByText('已加入 Codex 队列，等待桌面接收',{exact:true}).waitFor();
+    await card(page,await ledger.firstId).getByText('已加入 Codex 队列，等待桌面接收',{exact:true}).waitFor();
     assert.equal(await page.getByRole('button',{name:'完成核对'}).count(),0);
     await input(page).fill(text);await send(page).click();
     await page.locator('[data-codex-request]').nth(1).waitFor();

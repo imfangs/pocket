@@ -24,17 +24,17 @@ export function createSubmissionFeedbackTracker(now = Date.now) {
       observedQueue.add(requestId);
       if (upload?.uploadProgress) receiptRequired.add(requestId);
     },
-    observeHistory(history: Pick<History, "source" | "messages" | "outbox">) {
+    observeHistory(history: Pick<History, "source" | "messages" | "outbox">, needsOriginalReceipt?: (id: string) => boolean) {
       const confirmed: AcceptedFeedback[] = [];
       if (history.source === "desktop") for (const message of history.messages) {
         const id = message.clientMessageId;
-        if (message.role !== "user" || !id || !observedQueue.has(id) || receiptRequired.has(id)
+        if (message.role !== "user" || !id || !observedQueue.has(id) || receiptRequired.has(id) || needsOriginalReceipt?.(id)
           || history.outbox?.some(item => item.id === id && item.uploadProgress)) continue;
         observedQueue.delete(id);
         const feedback = accept({ requestId: id, status: "accepted" }, "queue");
         if (feedback) confirmed.push(feedback);
       }
-      for (const item of history.outbox ?? []) if (item.status !== "accepted") {
+      for (const item of history.outbox ?? []) if (item.status !== "accepted" && !needsOriginalReceipt?.(item.id)) {
         observedQueue.add(item.id);
         if (item.uploadProgress) receiptRequired.add(item.id);
       }

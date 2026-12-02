@@ -32,7 +32,9 @@ export function createCoreControl({ store, codexHome, config, providerFactory = 
   const value = config.originalCore;
   const configured = value && typeof value === 'object' && !Array.isArray(value) &&
     Object.keys(value).every(key => ['socketPath', 'proofModule', 'proofModuleSha256'].includes(key)) &&
-    typeof value.socketPath === 'string' && isAbsolute(value.socketPath);
+    typeof value.socketPath === 'string' && isAbsolute(value.socketPath) &&
+    (providerFactory !== productionProvider || typeof value.proofModule === 'string' && isAbsolute(value.proofModule) &&
+      /^[a-f0-9]{64}$/.test(value.proofModuleSha256 || ''));
   let rpc, adapter, pending, provider, stopped = false;
   const get = () => {
     if (stopped) return Promise.reject(Error('original_core_unverified'));
@@ -50,6 +52,9 @@ export function createCoreControl({ store, codexHome, config, providerFactory = 
   };
   const bridge = {
     modern: true,
+    ...(configured && { async activeTurn(threadId, signal) {
+      try { return await (await get()).activeTurn(threadId, codexHome, signal); } catch { return null; }
+    } }),
     async request(payload) { try { return await (await get()).request(payload); } catch { return unavailable(); } },
     async readStatuses(payload, options) {
       try { return await (await get()).statuses(payload, options); }

@@ -46,6 +46,27 @@ test('accepted text remains until an exact rendered user echo, never similar tex
   assert.equal(store.reloadBlocker(), null);
 });
 
+test('a pinned submission keeps its row through a wrong receipt, wrong-turn echo and conflicting outbox', () => {
+  const store = createSubmittedQueryStore();
+  const original = { threadId: 'thread', requestId: 'query', text: 'Original submitted query', status: 'unknown',
+    expectedTurnId: 'turn-A', submittedTextSha256: 'digest' };
+  store.seed(original);
+  for (const turnId of [null, 'turn-B']) {
+    store.receipt('thread', { ...original, status: 'accepted', turnId });
+    store.observeMessages('thread', [echo({turnId})]);
+    store.observeQueue('thread', [queued('accepted')]);
+    assert.equal(store.getThread('thread')[0].status, 'unknown');
+    assert.equal(cards(store, [echo({turnId})]).length, 1);
+  }
+  store.receipt('thread', {...original, status:'accepted', turnId:'turn-A'});
+  for (const turnId of [null, 'turn-B']) {
+    store.observeMessages('thread', [echo({turnId})]);
+    assert.equal(cards(store, [echo({turnId})]).length, 1);
+  }
+  store.observeMessages('thread', [echo({turnId:'turn-A'})]);
+  assert.equal(cards(store).length, 0);
+});
+
 test('native acceptance before a late pending or queued response cannot regress or resurrect text', () => {
   const store = createSubmittedQueryStore(); seed(store);
   store.receipt('thread', { requestId: 'query', status: 'accepted' });

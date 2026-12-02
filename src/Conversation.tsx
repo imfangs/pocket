@@ -11,13 +11,14 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, use
 import { ArchiveRestore, ArrowDown, ChevronDown, RefreshCw, Send, LoaderCircle } from "lucide-react";
 import { api } from "./api";
 import { sameQueueFiles, useCodexQueue } from "./codexQueue";
+import { createPinnedReceiptJournal, type PinnedReceiptRecord } from "./queueReceiptJournal";
 import { forgetUploadReservation, queueFingerprint, reservationFingerprints, sameQueueDraft } from "./queueRequestIdentity";
 import { CodexQueueReceipts } from "./CodexQueueReceipts";
-import { withManualNativeCheck } from "./receiptCheck";
+import { isMissingOriginalReceipt, withManualNativeCheck } from "./receiptCheck";
 import type { WithdrawalFor } from "./QueueWithdrawalAction";
 import { unresolvedWithdrawal } from "./nativeQueueWithdrawal";
 import { captureDraft } from "./draftTransaction";
-import { readableRequestError } from "./requestError";
+import { isNetworkError, readableRequestError } from "./requestError";
 import "./conversation-recovery.css";
 import "./message-region-focus.css";
 import { bindMessageRegionFocus } from "./messageRegionFocus";
@@ -41,7 +42,7 @@ import { displayedTurnFailures, turnFailurePlacement } from "./turnFailures";
 import { createLiveReadingAnchor } from "./liveReadingAnchor";
 import { emptyConversationState } from "./conversationReadState";
 import Outbox from "./Outbox";
-import { waitForSubmission, type SubmissionReceipt as Receipt } from "./submissionReceipt";
+import { verifyPinnedReceipt, waitForSubmission, type SubmissionReceipt as Receipt } from "./submissionReceipt";
 import { requestSubmissionReceipt } from "./submissionTransport";
 import { createSubmissionReadPolicy, readOriginalSubmissionReceipt } from "./submissionReadPolicy";
 import { holdReload, useReloadGuard } from "./updateSafety";
@@ -169,6 +170,8 @@ export default function Conversation({
   const previewReadingTouched = useRef(false);
   const activityEpoch = useRef(0);
   const runScope = `${currentMachineId() ?? "local"}:${readingScope ?? "unscoped"}:${thread.id}`;
+  const pinnedJournal = useMemo(() => createPinnedReceiptJournal(runScope, trustedReceiptScope), [runScope, trustedReceiptScope]);
+  useEffect(() => { void pinnedJournal.pruneExpired(); }, [pinnedJournal]);
   const runScopeRef = useRef(runScope); runScopeRef.current = runScope;
   const [runObservation, setRunObservation] = useState<RuntimeObservation | null>(null);
   const [runAuthority, setRunAuthority] = useState<{ key: string; current: boolean } | null>(null);
@@ -491,6 +494,9 @@ export default function Conversation({
     liveSample.current?.scope === runScope && performance.now() - liveSample.current.receivedAt <= runtimeObservationFreshMs;
   const useDeliveryQueue = newMessage && !freshDesktop();
   const nativePrimary = useDeliveryQueue && canDeliverText && (!attachments.length || codexQueue.canSendAttachments);
+  const canRecheckOriginalTurn = autoDirect && !attachments.length && canDeliverText && networkObserved.current.history &&
+    history?.source === "rollout" && history.canCheckActiveTurn && history.canAttemptSend !== false && !compatibilityCode &&
+    !history.queuePaused && !history.outbox?.length && !history.pendingRequests?.length;
   const waitingForUploads = nativePrimary && !filesReady && !codexQueue.canReserveNativeAttachments;
   const imageBytesExceeded = nativePrimary && attachments.reduce((bytes, file) => bytes +
     (file.attachment?.kind === "image" ? file.attachment.size : 0), 0) > codexQueue.maxNativeImageBytes;
@@ -688,14 +694,15 @@ export default function Conversation({
         if (readingActivityEpoch === activityEpoch.current) readingListObserver?.(thread.id, data, readingListStartedAt);
         receivedHistory.current = true;
         if (data.messages.length || receivedTranscript.current) setCachedPreview(null);
-        feedbackTracker.observeHistory(data).forEach(showAcceptedFeedback);
+        const originals = new Map(submissions.getThread(thread.id).map(item => [item.requestId, item]));
+        feedbackTracker.observeHistory(data, id => !!originals.get(id)?.expectedTurnId).forEach(showAcceptedFeedback);
         const cancelledRequests = new Set(submissions.getThread(thread.id).filter(item => item.status === "cancelled").map(item => item.requestId));
         uploads.claim(thread.id, [...(data.outbox ?? []).filter(item => !cancelledRequests.has(item.id)).flatMap(item => item.attachments?.map(file => file.id) ?? []), ...data.messages.flatMap(message => message.attachments?.map(file => file.id) ?? [])]);
         const queueChecks = new Set(submissions.observeQueue(thread.id, data.outbox ?? []));
         if (data.source === "desktop") for (const message of data.messages) {
           if (message.role === "user" && message.clientMessageId) {
-            const pendingUpload = submissions.getThread(thread.id).find(item => item.requestId === message.clientMessageId && item.uploadProgress);
-            if (pendingUpload) queueChecks.add(message.clientMessageId);
+            const original = originals.get(message.clientMessageId);
+            if (original?.uploadProgress || original?.expectedTurnId) queueChecks.add(message.clientMessageId);
             else submissions.receipt(thread.id, { requestId: message.clientMessageId, status: "accepted" });
           }
         }
@@ -714,7 +721,7 @@ export default function Conversation({
         setLoading(false);
         const saved = drafts.get(thread.id);
         if (
-          saved?.requestId && data.source === "desktop" &&
+          saved?.requestId && data.source === "desktop" && !entries.some(entry => entry.requestId === saved.requestId && entry.expectedTurnId) &&
           data.messages.some((m) => m.role === "user" && m.clientMessageId === saved.requestId && !m.truncated && m.text.trim() === saved.text.trim()
             && sameAttachments(attachmentRefs(saved.attachments ?? []), m.attachments))
         ) {
@@ -801,18 +808,86 @@ export default function Conversation({
       );
     } // Pending/unknown feedback belongs to the original submission card.
   };
-  const submit = async (e: React.SyntheticEvent, saveInPocket = false) => {
-    e.preventDefault();
+  const performSubmit = async (saveInPocket: boolean) => {
     if (!online || sending || composer.composing || checkingNativeDraft.current || codexQueue.preparing || (!draft.requestId && ((!draft.text.trim() && !attachments.length) || attachments.length > MAX_ATTACHMENTS ||
       attachments.some(item => item.status === "removing" || item.deletePending)))) return;
     if (!draft.requestId && !targetAvailable) return;
     const original = captureDraft(drafts, thread.id), generation = readViewGeneration.current;
-    const owns = () => original.current() && generation === readViewGeneration.current && runScopeRef.current === runScope;
+    const submittingMachine = currentMachineId();
+    const owns = () => original.current() && generation === readViewGeneration.current && runScopeRef.current === runScope &&
+      currentMachineId() === submittingMachine;
     const consumeNativeDraft = () => {
       if (owns()) updateDraft({text:""}, false);
       else if (original.current()) original.clear();
       uploads.consumeDraftFiles(thread.id, selectedIds);
     };
+    const checkPinned = async (record: PinnedReceiptRecord) => {
+      setSending(true);
+      const {requestId, expectedTurnId, submittedTextSha256} = record;
+      submissions.seed({ threadId: thread.id, requestId, expectedTurnId, submittedTextSha256, pinnedScope: runScope, text: draft.text, status: "unknown" });
+      try {
+        const receipt = await api<Receipt>(`/api/tasks/${thread.id}/messages/${requestId}`, "GET", undefined, { timeoutMs: 10000 });
+        if (isMissingOriginalReceipt(receipt, requestId)) {
+          if (owns()) setNotice("暂未查到新的回执，可以稍后再核对。");
+          return;
+        }
+        verifyPinnedReceipt(record, receipt);
+        submissions.receipt(thread.id, receipt);
+        if (receipt.status === "accepted" || receipt.status === "rejected") {
+          if (owns() && receipt.status === "accepted") { updateDraft({ text: "" }, false); confirmAccepted(receipt); }
+          if (owns() && receipt.status === "rejected") setNotice("未能发送");
+          await pinnedJournal.settle(record);
+        } else if (owns()) setNotice("暂未查到新的回执，可以稍后再核对。");
+      } finally { if (generation === readViewGeneration.current) setSending(false); }
+    };
+    const plainText = !draft.requestId && !!draft.text.trim() && !attachments.length;
+    if (plainText) {
+      checkingNativeDraft.current = true;
+      try {
+        let previous = await pinnedJournal.match(draft.text);
+        if (!previous) {
+          const local = submissions.getThread(thread.id).find(item => item.pinnedScope === runScope && item.expectedTurnId &&
+            item.text.trim() === draft.text.trim() && !item.echoed && !item.dismissed && ["submitting", "pending", "unknown", "not_found"].includes(item.status));
+          if (local?.expectedTurnId && local.submittedTextSha256) previous = { route: "messages", requestId: local.requestId,
+            expectedTurnId: local.expectedTurnId, submittedTextSha256: local.submittedTextSha256,
+            fingerprint: await queueFingerprint(runScope, draft.text.trim(), []) };
+        }
+        if (!owns() || uploads.get(thread.id).length) return;
+        if (previous) { await checkPinned(previous); return; }
+      } catch (failure) {
+        if (owns()) setError(readableRequestError(failure, "暂未查到新的回执，可以稍后再核对。"));
+        return;
+      } finally { checkingNativeDraft.current = false; }
+    }
+    let expectedTurnId: string | null = null;
+    if (newMessage && !saveInPocket && canRecheckOriginalTurn && !codexQueue.hasOutstanding()) {
+      // The saved history cannot say whether the original writer reconnected.
+      // Only a Mac that advertises a turn-bound write can promote this click.
+      checkingNativeDraft.current = true;
+      setSending(true);
+      try {
+        const target = await api<{ threadId: string; activeTurnId: string | null }>(
+          `/api/tasks/${thread.id}/send`, "GET", undefined, { timeoutMs: 1500 });
+        if (!target || target.threadId !== thread.id || (target.activeTurnId !== null &&
+            (typeof target.activeTurnId !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(target.activeTurnId)))) {
+          if (owns()) setError("暂时无法读取，请重试。");
+          return;
+        }
+        expectedTurnId = target.activeTurnId;
+      } catch (error) {
+        // A slow or unreachable owner made no submission. A response from
+        // the wrong Mac or an expired login must never initiate a write.
+        if (!isNetworkError(error) && ((error as { status?: number }).status ?? 0) < 500) {
+          if (owns()) setError(readableRequestError(error, "暂时无法读取，请重试。"));
+          return;
+        }
+      } finally {
+        checkingNativeDraft.current = false;
+        if (generation === readViewGeneration.current) setSending(false);
+      }
+      if (!owns() || currentMachineId() !== submittingMachine || !readAutoDirectPreference() ||
+          uploads.get(thread.id).length || navigator.onLine === false) return;
+    }
     const reservations = !draft.requestId && selectedIds.length ? reservationFingerprints(runScope) : null;
     if (!draft.requestId && (reservations?.size || codexQueue.hasOutstanding())) {
       checkingNativeDraft.current = true;
@@ -852,7 +927,8 @@ export default function Conversation({
         }
       } finally { checkingNativeDraft.current = false; }
     }
-    const native = newMessage && !freshDesktop() && !saveInPocket;
+    const native = !expectedTurnId && newMessage && !freshDesktop() && !saveInPocket;
+    const submitQueued = enqueue && !expectedTurnId;
     if (native && (!canDeliverText || (attachments.length > 0 && (!codexQueue.canSendAttachments || imageBytesExceeded ||
       !filesReady && !codexQueue.canReserveNativeAttachments)))) return;
     if (native && filesReady) {
@@ -860,13 +936,33 @@ export default function Conversation({
       await codexQueue.add(draft.text, attachmentRefs(attachments), owns, consumeNativeDraft);
       return;
     }
+    const requestId = draft.requestId || crypto.randomUUID();
+    let pinned: PinnedReceiptRecord | null = null;
+    if (expectedTurnId) {
+      checkingNativeDraft.current = true;
+      try {
+        const claim = await pinnedJournal.reserve(draft.text, requestId, expectedTurnId);
+        if (claim.kind === "unavailable") {
+          if (owns()) setError("无法保存原消息编号，请稍后重试。");
+          return;
+        }
+        if (!owns() || uploads.get(thread.id).length || !readAutoDirectPreference() || navigator.onLine === false) {
+          if (claim.kind === "reserved") await pinnedJournal.settle(claim.record);
+          return;
+        }
+        if (claim.kind === "existing") { await checkPinned(claim.record); return; }
+        pinned = claim.record;
+      } catch (failure) {
+        if (owns()) setError(readableRequestError(failure, "无法保存原消息编号，请稍后重试。"));
+        return;
+      } finally { checkingNativeDraft.current = false; }
+    }
     earlierWindow.leave();
     const release = holdReload();
     setSending(true);
     setError("");
     setNotice("");
     const controller = new AbortController();
-    const requestId = draft.requestId || crypto.randomUUID();
     const submittedText = draft.text;
     if (!draft.requestId && attachments.length && !readyAttachments(attachments)) {
       const ownsView = () => !controller.signal.aborted && receiptRead.current === controller;
@@ -891,13 +987,14 @@ export default function Conversation({
       return;
     }
     const submittedAttachments = attachmentRefs(attachments);
-    usage.submit(thread.id, requestId, { action: draft.requestId ? "check" : "send", mode: enqueue ? "queue" : "direct", attachment_count: submittedAttachments.length });
+    usage.submit(thread.id, requestId, { action: draft.requestId ? "check" : "send", mode: submitQueued ? "queue" : "direct", attachment_count: submittedAttachments.length });
     receiptRead.current = controller;
     nearBottom.current = true;
     // Capture before clearing the composer. Every later receipt updates this
     // request's immutable snapshot, never whatever the user is typing next.
     submissions.seed({ threadId: thread.id, requestId, text: submittedText,
-      attachments: submittedAttachments, status: draft.requestId ? "unknown" : sendAndConnect ? "connecting" : "submitting" });
+      ...(pinned ? { expectedTurnId: pinned.expectedTurnId, submittedTextSha256: pinned.submittedTextSha256, pinnedScope: runScope } : {}),
+      attachments: submittedAttachments, status: draft.requestId ? "unknown" : sendAndConnect && !expectedTurnId ? "connecting" : "submitting" });
     uploads.claim(thread.id, submittedAttachments.map(item => item.id));
     updateDraft({ text: "" }, false); setAttachmentError("");
     const ownsView = () => !controller.signal.aborted && receiptRead.current === controller;
@@ -914,19 +1011,23 @@ export default function Conversation({
             requestId,
             autoDirect,
             ...(submittedAttachments.length ? { attachments: submittedAttachments.map(item => item.id) } : {}),
-            ...(enqueue ? { enqueue: true } : {}),
+            ...(submitQueued ? { enqueue: true } : {}),
+            ...(expectedTurnId ? { expectedTurnId } : {}),
           }, { signal }), { kind: "post", viewSignal: controller.signal },
         ));
       }
+      if (pinned) verifyPinnedReceipt(pinned, receipt);
       usage.receipt(thread.id, requestId, receipt.status);
       submissions.receipt(thread.id, receipt);
       if (!ownsView()) return;
       // The submission card already shows this request is being confirmed.
       const confirmed = await waitForSubmission(receipt, signal => api<Receipt>(`/api/tasks/${thread.id}/messages/${requestId}`, "GET", undefined, { signal }), controller.signal);
+      if (pinned) verifyPinnedReceipt(pinned, confirmed);
       usage.receipt(thread.id, requestId, confirmed.status);
       submissions.receipt(thread.id, confirmed);
       if (!ownsView()) return;
       receive(confirmed);
+      if (pinned && (confirmed.status === "accepted" || confirmed.status === "rejected")) await pinnedJournal.settle(pinned);
       void load();
     } catch (e) {
       const status = (e as Error & { status?: number }).status;
@@ -944,6 +1045,19 @@ export default function Conversation({
         receiptRead.current = null;
         if (!controller.signal.aborted) setSending(false);
       }
+    }
+  };
+  const submit = async (e: React.SyntheticEvent, saveInPocket = false) => {
+    e.preventDefault();
+    if (draft.requestId || !draft.text.trim() || attachments.length) return performSubmit(saveInPocket);
+    const original = captureDraft(drafts, thread.id), generation = readViewGeneration.current, machine = currentMachineId();
+    const current = () => original.current() && generation === readViewGeneration.current &&
+      machine === currentMachineId() && runScopeRef.current === runScope && !uploads.get(thread.id).length;
+    try {
+      const acquired = await pinnedJournal.withSendLock(draft.text, async () => { if (current()) await performSubmit(saveInPocket); });
+      if (!acquired && current()) setNotice("这条消息正在处理中，请稍后核对。");
+    } catch (failure) {
+      if (current()) setError(readableRequestError(failure, "无法保存原消息编号，请稍后重试。"));
     }
   };
   const connect = async (intent?: "reading") => {
@@ -1272,6 +1386,7 @@ export default function Conversation({
           {imageBytesExceeded ? t("图片总量超过此 Mac 的 {{limit}} 上限，请移除部分图片。", {limit: attachmentSize(codexQueue.maxNativeImageBytes)}) :
             attachments.length ? waitingForUploads ? t("附件上传完成后即可发送到 Codex。") :
               t("附件和消息一起送入原会话。忙时排队，本轮完成后自动续发。") :
+            canRecheckOriginalTurn ? t("发送前会核对原会话。能引导当前轮时直接发送，否则加入 Codex 队列。") :
             codexQueue.canSendAndOpen ? t("可能在所选 Mac 打开此会话。忙时排队，本轮完成后自动进入下一轮。") : t("通过 Codex 队列发送。原会话忙时，本轮完成后自动续发。")}
         </small>}
         <div className="composer-actions">

@@ -27,7 +27,7 @@ export function queryTimeline(messages: readonly Message[], entries: readonly Su
   });
   const waiting = new Map([...controls].map(id => [id, localMessage(id, submissions.get(id), queue.get(id))]));
   const candidates = new Map(messages.filter(message => deferred.has(message.id)).map(message => [message.id,
-    [...waiting].filter(([id, local]) => message.text.trim() === local.text.trim()
+    [...waiting].filter(([id, local]) => (!submissions.get(id)?.expectedTurnId || submissions.get(id)?.expectedTurnId === message.turnId) && message.text.trim() === local.text.trim()
       && completeSubmittedAttachments(submissions.get(id) ?? queue.get(id) ?? { attachments: local.attachments }, message.attachments)).map(([id]) => id)]));
   for (const message of messages) {
     if (deferred.has(message.id)) {
@@ -44,6 +44,7 @@ export function queryTimeline(messages: readonly Message[], entries: readonly Su
     }
     if (message.role !== "user" || !message.clientMessageId) continue;
     const requestId = message.clientMessageId, entry = submissions.get(requestId), item = queue.get(requestId);
+    if (entry?.expectedTurnId && entry.expectedTurnId !== message.turnId) continue;
     const local = controls.has(requestId) ? localMessage(requestId, entry, item) : undefined;
     // Exact identity allows one row even before its full history is available.
     // Keep the complete submitted body until text/attachments have caught up.

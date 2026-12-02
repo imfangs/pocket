@@ -12,6 +12,8 @@ import { HistoryActionReconciler } from "./history-action-reconciliation.mjs";
 import { AttachmentUploadReservations } from "./attachment-uploads.mjs";
 import { createCoreControl } from './core-control.mjs';
 
+const boundFingerprint = /^turn:([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}):([a-f0-9]{64})$/i;
+
 const compatibilityHints = {
   desktop_protocol_incompatible: "Mac 中的 Codex 接口与 Pocket 不兼容，暂时无法发送或压缩。草稿和待发消息已保留。",
   desktop_protocol_error: "Mac 中的 Codex 接口与 Pocket 不兼容，暂时无法发送或压缩。草稿和待发消息已保留。",
@@ -107,6 +109,18 @@ export class DesktopService {
     this.store.thread(id);
     const entry = this.connections.get(id);
     return entry ? { ...entry.state } : { status: "idle" };
+  }
+  async checkActiveTurn(id, signal) {
+    this.store.thread(id);
+    if (!this.modernControl?.activeTurn || signal?.aborted || this.readingConnectionBlocked(id)) return null;
+    const timeout = AbortSignal.timeout(1200);
+    const budget = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    let cancel;
+    const expired = new Promise(resolve => { cancel = () => resolve(null); budget.addEventListener('abort', cancel, { once: true }); });
+    try {
+      const turnId = await Promise.race([this.modernControl.activeTurn(id, budget), expired]);
+      return turnId && !budget.aborted && !this.readingConnectionBlocked(id) ? turnId : null;
+    } finally { budget.removeEventListener('abort', cancel); }
   }
   readingConnectionBlocked(id, data) {
     const thread = this.store.thread(id);
@@ -340,16 +354,29 @@ export class DesktopService {
     }
     this.stops.reconcile(id, data);
     this.historyActions.reconcile(actionObservation, data);
-    for (const message of data.source === "desktop" ? data.messages || [] : []) {
-      if (message.clientMessageId)
-        this.store.db
-          .prepare(
-            "UPDATE dispatches SET status='accepted',turn_id=?,code=NULL WHERE id=? AND thread_id=? AND NOT EXISTS(SELECT 1 FROM attachment_upload_messages m WHERE m.request_id=dispatches.id AND (m.status<>'ready' OR m.native_delivery IS NOT NULL))",
-          )
-          .run(message.turnId || null, message.clientMessageId, id);
-      if (message.clientMessageId)
+    if (data.source === "desktop" && data.messages?.length) {
+      const seen = new Set(), duplicates = new Set();
+      for (const {clientMessageId} of data.messages) {
+        if (seen.has(clientMessageId)) duplicates.add(clientMessageId);
+        seen.add(clientMessageId);
+      }
+      data = { ...data, messages: data.messages.map(message => {
+        const requestId = message.clientMessageId;
+        if (!requestId) return message;
+        const row = this.store.db.prepare("SELECT text_hash FROM dispatches WHERE id=? AND thread_id=?").get(requestId, id);
+        if (!row) return message;
+        const pin = boundFingerprint.exec(row.text_hash);
+        if (pin && (duplicates.has(requestId) || message.role !== 'user' || message.truncated || message.turnId !== pin[1] ||
+            typeof message.text !== 'string' || message.attachments?.length || messageFingerprint(message.text) !== pin[2])) {
+          const {clientMessageId, ...reading} = message;
+          return reading;
+        }
+        this.store.db.prepare("UPDATE dispatches SET status='accepted',turn_id=?,code=NULL WHERE id=? AND thread_id=? AND NOT EXISTS(SELECT 1 FROM attachment_upload_messages m WHERE m.request_id=dispatches.id AND (m.status<>'ready' OR m.native_delivery IS NOT NULL))")
+          .run(message.turnId || null, requestId, id);
         this.store.db.prepare("DELETE FROM outgoing_messages WHERE id=? AND thread_id=? AND EXISTS(SELECT 1 FROM dispatches WHERE id=? AND status='accepted')")
-          .run(message.clientMessageId, id, message.clientMessageId);
+          .run(requestId, id, requestId);
+        return message;
+      }) };
     }
     return { ...data, checkedAt: Date.now() };
   }
@@ -391,6 +418,7 @@ export class DesktopService {
       canAttemptCompact: executionAvailable && !blocked && !this.sending.has(id) &&
         (!!data.canCompact || data.source !== "desktop"),
       asyncQuestions,
+      ...(this.modernControl?.activeTurn && { canCheckActiveTurn: true }),
       canQueue: targetAvailable && this.queueSize(id, outbox.length) < 20,
       canAttemptSend: executionAvailable && !blocked && !this.sending.has(id) &&
         (!!data.canSend || data.source !== "desktop"),
@@ -515,6 +543,13 @@ export class DesktopService {
     } finally { this.sending.delete(id); this.cache.delete(id); }
   }
   receipt(row) {
+    const pin = boundFingerprint.exec(row.text_hash);
+    if (pin) {
+      const conflict = row.status === 'accepted' && row.turn_id !== pin[1];
+      return { requestId: row.id, expectedTurnId: pin[1], submittedTextSha256: pin[2],
+        status: conflict ? 'unknown' : row.status, turnId: row.status === 'accepted' && !conflict ? row.turn_id : null,
+        code: conflict ? 'dispatch_unknown' : row.code };
+    }
     const progress = this.uploadReservations.progress(row.thread_id, row.id);
     const queued = progress && this.store.db.prepare("SELECT revision FROM outgoing_messages WHERE id=? AND thread_id=?").get(row.id, row.thread_id);
     const nativeRow = progress?.nativeDelivery && this.officialQueue?.row(row.id);
@@ -549,6 +584,10 @@ export class DesktopService {
     // A correlated native-history receipt outranks a late RPC response, including
     // its turn ID and diagnostic. Both direct and queued delivery settle here.
     const observed = this.getReceipt(id, requestId);
+    if (result.ok && observed.expectedTurnId && result.turnId !== observed.expectedTurnId) {
+      result = { ok: false, sent: null, code: "dispatch_unknown" };
+      fallbackStatus = "unknown";
+    }
     const succeeded = result.ok === true;
     const accepted = observed.status === "accepted" || succeeded;
     const turnId = observed.status === "accepted" ? observed.turnId || (succeeded ? result.turnId : null) || null : result.turnId || observed.turnId || null;
@@ -790,13 +829,16 @@ export class DesktopService {
     }
   }
   async send(id, input) {
-    this.requireLifecycleOpen(id);
+    if (!input?.expectedTurnId) this.requireLifecycleOpen(id);
     const thread = this.store.thread(id);
-    if (thread.missing || thread.archived)
+    if (!input?.expectedTurnId && (thread.missing || thread.archived))
       throw new AppError("请先恢复会话", 409);
     if (
       !input ||
-      Object.keys(input).some((k) => !["text", "requestId", "enqueue", "attachments", "attachmentUploads", "autoDirect", "nativeDelivery"].includes(k)) ||
+      Object.keys(input).some((k) => !["text", "requestId", "enqueue", "attachments", "attachmentUploads", "autoDirect", "nativeDelivery", "expectedTurnId"].includes(k)) ||
+      (input.expectedTurnId !== undefined && (typeof input.expectedTurnId !== "string" ||
+        !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(input.expectedTurnId) ||
+        input.autoDirect !== true || input.enqueue || input.attachments !== undefined || input.attachmentUploads !== undefined)) ||
       (input.nativeDelivery !== undefined && (input.nativeDelivery !== "queue-and-open" || !input.attachmentUploads?.length ||
         typeof input.text !== "string" || !input.text.isWellFormed())) ||
       (input.attachments !== undefined && input.attachmentUploads !== undefined) ||
@@ -815,7 +857,8 @@ export class DesktopService {
     if (this.uploadReservations.row(input.requestId)) throw new AppError("请求编号已用于另一条消息", 409);
     const text = input.text.trim(),
       uploaded = this.attachments.resolve(id, input.attachments === undefined ? [] : input.attachments, input.requestId),
-      hash = messageFingerprint(text, uploaded);
+      contentHash = messageFingerprint(text, uploaded),
+      hash = input.expectedTurnId ? `turn:${input.expectedTurnId}:${contentHash}` : contentHash;
     const old = this.store.db
       .prepare("SELECT * FROM dispatches WHERE id=?")
       .get(input.requestId);
@@ -823,6 +866,15 @@ export class DesktopService {
       if (old.thread_id !== id || old.text_hash !== hash || old.auto_direct !== Number(input.autoDirect === true))
         throw new AppError("请求编号已用于另一条消息", 409);
       return this.receipt(old);
+    }
+    // This intent belongs to one current turn. A changed owner, pending send,
+    // or pause cannot convert it into work for a later turn.
+    if (input.expectedTurnId && (!this.modernControl?.activeTurn || this.readingConnectionBlocked(id))) {
+      // A pause or owner loss after the probe is a definitive refusal. Store
+      // the bound identity so a lost HTTP reply can be checked by the same ID.
+      this.store.db.prepare("INSERT INTO dispatches(id,thread_id,text_hash,status,code,created_at,auto_direct) VALUES(?,?,?,'rejected','thread_not_ready',?,1)")
+        .run(input.requestId, id, hash, Date.now());
+      return this.getReceipt(id, input.requestId);
     }
     if ((this.sending.has(id) || this.compactionPending(id) || this.stops.pending(id) || this.models.pending(id)) && !input.enqueue && !this.outbox(id).length)
       throw new AppError("这条任务正在提交消息，请稍后再试", 409);
@@ -863,6 +915,7 @@ export class DesktopService {
           text,
           requestId: input.requestId,
           ...(input.autoDirect === true ? { delivery: "now" } : {}),
+          ...(input.expectedTurnId ? { expectedTurnId: input.expectedTurnId } : {}),
           ...(attachments.length ? { attachments } : {}),
         });
       }
@@ -874,13 +927,13 @@ export class DesktopService {
       this.queueReservations.delete(id);
     }
     const observed = this.getReceipt(id, input.requestId);
-    if (observed.status !== "accepted" && (deferred || result.sent === false &&
+    if (!input.expectedTurnId && observed.status !== "accepted" && (deferred || result.sent === false &&
         (result.code === "thread_active" || input.autoDirect === true &&
           ["queue_paused", "thread_not_ready", "thread_changed"].includes(result.code)))) {
       this.queue(id, input.requestId, text);
       return this.completeDispatch(id, input.requestId, deferred ? result : { ...result, code: null }, "queued");
     }
-    if (observed.status !== "accepted" && this.recoverableConnectionFailure(result)) {
+    if (!input.expectedTurnId && observed.status !== "accepted" && this.recoverableConnectionFailure(result)) {
       this.queue(id, input.requestId, text);
       this.connectForSubmission(id);
       return this.completeDispatch(id, input.requestId, { ...result, code: null }, "queued");

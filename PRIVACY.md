@@ -16,7 +16,13 @@ These are the defaults for a new installation. An operator can select another ab
 | Browser IndexedDB: `pocket-reading-cache-v1` | Bounded conversation catalog and recent-message reading projections | Browser storage, separate from Git |
 | Browser IndexedDB: `feedback-kit-drafts-v1`; origin-scoped browser preferences/reading watermarks | Optional unsent feedback text/screenshots and local UI/read state | Browser storage, separate from Git |
 
-Ordinary unsent conversation input is protected in the current page's memory; it is not part of the persistent reading cache. Submitted queue text and receipts are persisted on the Mac. To recover a text submission after a lost response, the browser saves its request ID, a fingerprint and a timestamp in local storage for the selected Mac, authenticated source and chat. Recovery uses records less than 24 hours old. The browser removes expired records on a later visit and attempts to clear the selected Mac’s records at sign-out. The records contain no message text or file bytes. An uploaded attachment can already be present on the Mac even before its message is sent. The model provider used by Codex receives the content you submit according to that provider's own policy.
+Ordinary unsent conversation input stays in the current page’s memory. The Mac stores submitted queue text and receipts. To recover a text submission after a lost response, the browser saves its request ID, a fingerprint and a timestamp in local storage for the selected Mac, authenticated source and chat. These records contain no message text, file names or file bytes.
+
+When a reconnecting writer can accept text in a specific running turn, the browser also records that turn’s ID before sending. It holds up to 50 unresolved turn-bound requests per chat and authenticated source on the selected Mac. Retyping matching text checks the original message request on that Mac. A missing or mismatched receipt leaves the request unresolved.
+
+Browser recovery records have a 24-hour retention window. The browser removes expired records on a later visit and attempts to clear the selected Mac’s records at sign-out. An open chat that has already identified an original request can keep checking it after the disk record expires. Once both the disk record and the open chat’s copy are gone, the browser can no longer recognize retyped text as the earlier attempt.
+
+An uploaded attachment can already be present on the Mac even before its message is sent. The model provider used by Codex receives the content you submit according to that provider's own policy.
 
 Private directories/files are created with restricted permissions where the implementation supports them (typically `0700`/`0600`). Pocket does not add encryption at rest for its SQLite, attachments, screenshots or browser cache. The logged-in OS account and device/browser security remain part of the boundary.
 

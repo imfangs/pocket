@@ -1,5 +1,5 @@
 import type { SubmittedQuery, SubmittedQueryReceipt, SubmittedQueryStore } from "./submittedQueries";
-import { verifyNativeUploadReceipt } from "./submissionReceipt.ts";
+import { verifyNativeUploadReceipt, verifyPinnedReceipt } from "./submissionReceipt.ts";
 import { isMissingOriginalReceipt, ReceiptMismatchError } from "./receiptCheck.ts";
 
 export const unknownReceiptReadIntervalMs = 10000;
@@ -53,6 +53,10 @@ export async function readOriginalSubmissionReceipt(threadId: string, requestId:
   options.signal.throwIfAborted();
   if (receipt?.requestId !== requestId) throw new ReceiptMismatchError("回执与这条消息不匹配，请重新核对。");
   const current = submissions.getThread(threadId).find(entry => entry.requestId === requestId);
+  if (current?.expectedTurnId) {
+    if (isMissingOriginalReceipt(receipt, requestId)) return options.automatic ? null : receipt;
+    verifyPinnedReceipt(current, receipt);
+  }
   if (current?.nativeStatus && !receipt.nativeStatus) {
     if (isMissingOriginalReceipt(receipt, requestId)) return options.automatic ? null : receipt;
     throw new ReceiptMismatchError("附件回执不匹配，请核对上传状态。");
