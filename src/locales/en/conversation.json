@@ -15,6 +15,7 @@
   "已核对，已有入队回执，原会话是否收到仍待确认。": "Checked. The message was queued. Delivery to the original chat is still unconfirmed.",
   "已核对，仍无法确认原会话是否收到这条消息。": "Checked. Delivery to the original chat is still unconfirmed.",
   "这次未能核对回执，可以重试。": "Couldn’t verify the receipt. Try again.",
+  "回执与原消息不匹配，请稍后再核对。": "The receipt doesn’t match the original message. Check again later.",
   "图片合计超过此 Mac 的发送上限，可取消后分开发送。": "The images exceed this Mac’s delivery limit. Cancel and send them in smaller groups.",
   "已找到原附件提交，等待更新。": "Found the original file submission. Waiting for an update.",
   "附件和消息一起送入原会话。忙时排队，本轮完成后自动续发。": "Files and text go to the original chat together. If it is busy, they run automatically after the current turn completes.",

@@ -182,7 +182,8 @@ for (const engine of engines) {
     await page.locator('[data-inspector-close]').click();await page.locator('.inspector').waitFor({state:'detached'});
     await page.locator(`[data-swipe-row-id="${ids.regular}"] .task-select`).click();await row.waitFor();
     outcome='rejected';corrupt=true;await row.getByRole('button',{name:'核对状态'}).click();
-    await row.getByText('附件回执不匹配，请核对上传状态。').waitFor();assert.equal(await row.getByRole('button',{name:'重新编辑'}).count(),0);
+    await row.getByRole('status').filter({hasText:'回执与原消息不匹配，请稍后再核对。'}).waitFor();
+    assert.equal(await row.getByRole('button',{name:'重新编辑'}).count(),0);
     corrupt=false;await row.getByRole('button',{name:'核对状态'}).click();const edit=row.getByRole('button',{name:'重新编辑'});await edit.waitFor();
     const before=requests;await edit.click();await ready(page,2);assert.ok(requests>before);assert.equal(await input(page).inputValue(),caption);
     const lateList=page.waitForResponse(resp=>new URL(resp.url()).pathname.endsWith('/codex-queue'));listGate.release();await lateList;
@@ -274,7 +275,7 @@ for (const engine of engines) {
     await page.reload();await ready(page,2);await input(page).fill(text);
     // Recovered unbound drafts reflect upload completion order. The original receipt still has to match the submitted order.
     assert.deepEqual(await page.locator('.attachment-draft').evaluateAll(nodes=>nodes.map(n=>n.dataset.attachmentId)),[...selected].reverse());
-    await primary(page).click();await page.getByText('暂未查到新的回执，可以稍后再核对。',{exact:true}).waitFor();
+    await primary(page).click();await page.getByText('回执与原消息不匹配，请稍后再核对。',{exact:true}).waitFor();
     assert.equal(posts.length,1);assert.equal(h.count('messages'),0);assert.equal(await input(page).inputValue(),text);await ready(page,2);
     matched=true;await primary(page).click();await page.getByText('原会话已接收',{exact:true}).waitFor();await ready(page,0);
     assert.equal(await input(page).inputValue(),'');assert.ok(reads.every(id=>id===submitted.requestId));assert.equal(posts.length,1);assert.equal(h.count('messages'),0);

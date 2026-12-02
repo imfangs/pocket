@@ -26,7 +26,9 @@ A working but unverified CLI version produces a warning; version-list membership
 
 Bridge helper snapshots carry provenance and SHA-256 hashes under `vendor/codex-bridge/`. After a Codex upgrade, check the actual protocol and relevant installed-desktop suites in addition to fixtures. A green synthetic CI run cannot certify a new desktop build.
 
-Reading and live control have separate capability requirements. A desktop installation that no longer exposes the compatible original-owner/follower IPC can still supply saved history, while live runtime observations, sending, stopping and other owner controls remain unavailable. A socket file's existence does not establish a listening control service. Successful CLI discovery, metadata operations, isolated installed-CLI tests, authentication or catalog reads do not establish live control of the original desktop conversation.
+Pocket checks saved history, the Codex message queue and the connection to the original executor separately. On a Mac with a compatible queue, ordinary Send can deliver to the original conversation even when its live status is unavailable. A busy conversation normally takes the next message after its current turn finishes. Interrupting that turn, steering it immediately or answering a live approval requires access to its executor.
+
+If a turn needs immediate attention and Pocket shows only queued delivery, you can return to the original Mac. If you have paired that Mac with ChatGPT on your iPhone, you can also open Codex in ChatGPT and choose the same computer and conversation. Pairing and available controls follow the official client's setup. [Codex mobile access](https://learn.chatgpt.com/docs/remote-connections#set-up-mobile-access)
 
 Pocket reports an unavailable desktop connection and preserves the original requests. It does not replace the executor, redirect an existing conversation to another socket, or silently substitute a control interface with different prompt, permission or receipt semantics. Compatibility is determined by the actual capability and identity checks rather than desktop version-list membership.
 

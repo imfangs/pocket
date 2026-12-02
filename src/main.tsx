@@ -21,6 +21,9 @@ createRoot(document.getElementById("root")!).render(
     </PocketTheme>
   </React.StrictMode>,
 );
+// A successful app start ends this outage. The fallback keeps its cooldown
+// across failed navigations, and can recover immediately on the next outage.
+try { sessionStorage.removeItem("pocket.offline.lastReload"); } catch { /* Storage may be unavailable. */ }
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.addEventListener("message", event => {
     if (!["pocket-open-task", "pocket-open-machine-task"].includes(event.data?.type) || !/^[a-f0-9-]{36}$/i.test(event.data.threadId)) return;

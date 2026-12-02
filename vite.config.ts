@@ -1,4 +1,4 @@
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import { fileURLToPath } from "node:url";
 import { readFileSync, readdirSync } from "node:fs";
@@ -15,6 +15,27 @@ function bootShellStyles() {
     transformIndexHtml() {
       return [{ tag: "style", attrs: { "data-pocket-boot": "" },
         children: readFileSync(new URL("./public/startup.css", import.meta.url), "utf8"), injectTo: "head" as const }];
+    },
+  };
+}
+function offlineShell(): Plugin {
+  const entry = "/src/offlineRecovery.ts";
+  let reference: string;
+  return {
+    name: "pocket-offline-recovery",
+    apply: "build",
+    buildStart() {
+      reference = this.emitFile({ type: "chunk", id: fileURLToPath(new URL("." + entry, import.meta.url)), name: "offlineRecovery" });
+    },
+    generateBundle() {
+      const asset = this.getFileName(reference);
+      // An old worker must not overwrite an active shell's recovery script.
+      const generation = asset.slice(asset.lastIndexOf("/") + 1, -3);
+      for (const fileName of ["offline.html", "sw.js"]) {
+        const source = readFileSync(new URL("./public/" + fileName, import.meta.url), "utf8");
+        this.emitFile({ type: "asset", fileName, source: source.replace(entry, "/" + asset)
+          .replace(/navigator-public-shell-v\d+/, version => version + "-" + generation) });
+      }
     },
   };
 }
@@ -36,7 +57,7 @@ export default defineConfig({
     find: /^\.\.\/config\/usage-analytics\.example\.json$/,
     replacement: resolveUsageAnalyticsPath(root),
   }] },
-  plugins: [react(), bootShellStyles(), versionManifest(version), {
+  plugins: [react(), bootShellStyles(), offlineShell(), versionManifest(version), {
     name: "application-third-party-notices",
     apply: "build",
     generateBundle() {

@@ -62,5 +62,9 @@
 .codex-queue-receipts { display: grid; gap: 8px; margin: 10px 0; }
 .codex-queue-receipt { padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-control); }
 .codex-queue-receipt p { margin: 0 0 4px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 5.5em; overflow: auto; }
-.codex-queue-receipt > div { display: flex; align-items: center; gap: 8px; justify-content: space-between; color: var(--muted); font-size: 13px; }
+.codex-queue-receipt > div { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; justify-content: space-between; color: var(--muted); font-size: 13px; }
+.codex-queue-receipt > div > button:last-child { margin-inline-start: auto; }
+@media (max-width: 400px) {
+  .codex-queue-receipt > div > [role="status"]:first-child:has(~ [role="status"]) { flex-basis: 100%; }
+}
 .codex-queue-receipt button { flex: none; min-height: 44px; padding-inline: 8px; color: var(--accent); }

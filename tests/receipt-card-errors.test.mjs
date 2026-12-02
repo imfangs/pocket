@@ -7,6 +7,7 @@ import ts from 'typescript';
 import * as queries from '../src/submittedQueries.ts';
 import * as feedback from '../src/submissionFeedback.ts';
 import * as requestErrors from '../src/requestError.ts';
+import * as receiptCheck from '../src/receiptCheck.ts';
 import * as withdrawalReceipt from '../src/withdrawalReceipt.ts';
 import { captureDraft } from '../src/draftTransaction.ts';
 import { sourceTranslation } from '../src/displayTranslation.ts';
@@ -31,6 +32,7 @@ function mount(file, initial, request = async () => {}, clipboard = async () => 
   };
   const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
   const imports = {
+    './receiptCheck': receiptCheck,
     react: { useState, useRef, useEffect: effect, useLayoutEffect: effect, useId: () => useState('test-text')[0] },
     'react-dom': { createPortal: (children, container, key) => ({ type: 'portal', props: { children, container }, key }) },
     'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'fragment' },

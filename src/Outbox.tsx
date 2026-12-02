@@ -1,4 +1,5 @@
-import { OriginalReceiptAfterWithdrawal, QueueWithdrawalAction, withdrawalLabel, type WithdrawalFor } from "./QueueWithdrawalAction";
+import { OriginalReceiptAfterWithdrawal, QueueWithdrawalAction, ReceiptCheckFeedback, withdrawalLabel, type WithdrawalFor } from "./QueueWithdrawalAction";
+import { isMissingOriginalReceipt, ReceiptMismatchError, withManualNativeCheck, type ManualReceiptCheck, type ReceiptCheckReporter } from "./receiptCheck";
 import { t, useLocale } from "./i18n";
 import AutoTextarea from "./AutoTextarea";
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
@@ -24,8 +25,10 @@ type Action = "edit" | "save" | "cancel" | "send" | "check" | "resume";
 type OutboxError = { status: QueuedMessage["status"]; revision: number; failure: unknown };
 const matchesError = (error: OutboxError, item: QueuedMessage) => error.status === item.status && error.revision === item.revision;
 const outboxKey = (item: QueuedMessage) => item.id;
-export default function Outbox({ withdrawalFor, threadId, items, paused, disabled, allowSend, connectionPending, refresh, drafts, submissions, uploadActions, onActivity, onAccepted, onAttachmentRecovery, suppressNetworkErrors = false, exitIds = NO_HANDOFF_IDS, explicitExitIds = NO_HANDOFF_IDS, inlineTargets, focusRoot }: {
+export default function Outbox({ withdrawalFor, manualChecks, reportManualCheck, threadId, items, paused, disabled, allowSend, connectionPending, refresh, drafts, submissions, uploadActions, onActivity, onAccepted, onAttachmentRecovery, suppressNetworkErrors = false, exitIds = NO_HANDOFF_IDS, explicitExitIds = NO_HANDOFF_IDS, inlineTargets, focusRoot }: {
   withdrawalFor?: WithdrawalFor;
+  manualChecks?: ReadonlyMap<string, ManualReceiptCheck>;
+  reportManualCheck?: ReceiptCheckReporter;
   threadId: string;
   items: QueuedMessage[];
   paused?: { stopId: string } | null;
@@ -157,9 +160,18 @@ export default function Outbox({ withdrawalFor, threadId, items, paused, disable
           if (currentView()) await refresh();
           return;
         }
-        const result = await api<SubmittedQueryReceipt>(`/api/tasks/${threadId}/messages/${item.id}${item.nativeDelivery ? "?depth=deep" : ""}`);
-        if (result.requestId !== item.id) throw new Error("回执与这条待发消息不匹配，请核对状态。");
-        verifyNativeUploadReceipt(threadId, item.nativeDelivery, item.attachmentUploads, result);
+        const readOriginal = async () => {
+          const result = await api<SubmittedQueryReceipt>(`/api/tasks/${threadId}/messages/${item.id}${item.nativeDelivery ? "?depth=deep" : ""}`);
+          if (result.requestId !== item.id) throw new ReceiptMismatchError("回执与这条待发消息不匹配，请核对状态。");
+          if (item.nativeStatus && !result.nativeStatus && !isMissingOriginalReceipt(result, item.id))
+            throw new ReceiptMismatchError("附件回执不匹配，请核对上传状态。");
+          verifyNativeUploadReceipt(threadId, item.nativeDelivery, item.attachmentUploads, result, item.attachments);
+          return result;
+        };
+        const result = item.nativeStatus && reportManualCheck
+          ? await withManualNativeCheck(item.id, readOriginal, reportManualCheck)
+          : await readOriginal();
+        if (!result || item.nativeStatus && isMissingOriginalReceipt(result, item.id)) return;
         submissions?.receipt(threadId, result);
         if (currentView() && result.status === "accepted") {
           setAcceptedItems(previous => new Set(previous).add(item.id));
@@ -315,6 +327,7 @@ export default function Outbox({ withdrawalFor, threadId, items, paused, disable
             </> : !withdraw?.receipt && <button disabled={!!busy || disabled} onClick={() => void act(item, "check")}>{t("核对状态")}</button>}
           </div>
           {inlineTargets && item.id === firstInline && paused && <button className="resume-queue" disabled={disabled || !!busy || !allowSend} onClick={() => void resumeQueue()}>{t("恢复排队")}</button>}
+          {item.nativeStatus && <ReceiptCheckFeedback result={manualChecks?.get(item.id)} status={item.nativeStatus} withdrawal={withdraw?.receipt} />}
           {showError && <p className="receipt-action-error" role="alert">{t(readableRequestError(error.failure))}</p>}
           {inlineTargets && item.id === firstInline && queueErrorVisible && <p className="receipt-action-error" role="alert">{t(readableRequestError(queueError!.failure))}</p>}
         </div>;

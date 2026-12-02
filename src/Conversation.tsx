@@ -13,6 +13,7 @@ import { api } from "./api";
 import { sameQueueFiles, useCodexQueue } from "./codexQueue";
 import { forgetUploadReservation, queueFingerprint, reservationFingerprints, sameQueueDraft } from "./queueRequestIdentity";
 import { CodexQueueReceipts } from "./CodexQueueReceipts";
+import { withManualNativeCheck } from "./receiptCheck";
 import type { WithdrawalFor } from "./QueueWithdrawalAction";
 import { unresolvedWithdrawal } from "./nativeQueueWithdrawal";
 import { captureDraft } from "./draftTransaction";
@@ -596,10 +597,16 @@ export default function Conversation({
       if (!controller.signal.aborted && receipt?.status === "accepted") {
         confirmAccepted({ requestId, status: "accepted" }); onActivity?.();
       }
+      return controller.signal.aborted ? null : receipt;
     } finally { if (checkingSubmissions.current.get(requestId) === controller) checkingSubmissions.current.delete(requestId); }
   }, [thread.id, submissions, confirmAccepted, onActivity]);
   const checkSubmitted = async (item: SubmittedQuery) => {
-    if (!["accepted", "not_queued"].includes(item.status)) await checkSubmissionReceipt(item.requestId);
+    if (!["accepted", "not_queued"].includes(item.status)) {
+      if (item.nativeStatus) {
+        const receipt = await withManualNativeCheck(item.requestId, () => checkSubmissionReceipt(item.requestId), codexQueue.reportManualCheck);
+        if (!receipt || receipt.status === "not_found") return;
+      } else await checkSubmissionReceipt(item.requestId);
+    }
     await load();
   };
   const restoreSubmitted = async (item: SubmittedQuery) => {
@@ -1140,7 +1147,7 @@ export default function Conversation({
         {failurePlacement.tail.map(failure => <TurnFailureMessage key={`failure:${failure.turnId}`} failure={failure} changeLayout={progress.changeLayout} />)}
         {!!unplacedQuestions.length && <QuestionPrompts threadId={thread.id} questions={unplacedQuestions}
           disabled={loading || !!historyError || !targetAvailable || !history?.canSend} drafts={drafts} refresh={load} presentationStore={questionStore} />}
-        <SubmittedQueryCards withdrawalFor={withdrawalFor} items={visibleSubmissions} inlineTargets={earlier.active ? emptyQueryTargets : queryTargets} connecting={connecting || history?.source !== "desktop"} paused={!!history?.queuePaused}
+        <SubmittedQueryCards withdrawalFor={withdrawalFor} manualChecks={codexQueue.manualChecks} items={visibleSubmissions} inlineTargets={earlier.active ? emptyQueryTargets : queryTargets} connecting={connecting || history?.source !== "desktop"} paused={!!history?.queuePaused}
           disabled={!online || managementBlocked} suppressNetworkErrors={!!historyError || connectionFailed || !online} check={checkSubmitted} dismiss={requestId => uploadSubmissions.dismiss(thread.id, requestId)} restore={restoreSubmitted} uploadActions={uploadActions} />
         <CodexQueueReceipts {...codexQueue} withdrawalFor={withdrawalFor} items={[...codexQueue.items, ...[...codexQueue.withdrawals.values()].filter(op => unresolvedWithdrawal(op) && !codexQueue.items.some(row => row.requestId === op.originalRequestId))
           .map(op => ({requestId:op.originalRequestId,status:"unknown" as const,text:""}))].filter(row =>
@@ -1177,7 +1184,7 @@ export default function Conversation({
         </div>}
       </div>
       <RequestActions threadId={thread.id} requests={history?.pendingRequests ?? []} disabled={loading || !!historyError || thread.archived || thread.missing || managementBlocked} refresh={load} drafts={drafts} />
-      <Outbox withdrawalFor={withdrawalFor} threadId={thread.id} suppressNetworkErrors={!!historyError || connectionFailed || !online} items={shownOutbox} inlineTargets={earlier.active ? emptyQueryTargets : queryTargets} focusRoot={messages} paused={history?.queuePaused} disabled={!online || managementBlocked} allowSend={canAttemptSend} connectionPending={history?.source !== "desktop"} refresh={load} drafts={drafts} submissions={submissions} uploadActions={uploadActions} onActivity={onActivity}
+      <Outbox withdrawalFor={withdrawalFor} manualChecks={codexQueue.manualChecks} reportManualCheck={codexQueue.reportManualCheck} threadId={thread.id} suppressNetworkErrors={!!historyError || connectionFailed || !online} items={shownOutbox} inlineTargets={earlier.active ? emptyQueryTargets : queryTargets} focusRoot={messages} paused={history?.queuePaused} disabled={!online || managementBlocked} allowSend={canAttemptSend} connectionPending={history?.source !== "desktop"} refresh={load} drafts={drafts} submissions={submissions} uploadActions={uploadActions} onActivity={onActivity}
         onAccepted={receipt => confirmAccepted(receipt, "queue")} onAttachmentRecovery={(recovered, error) => {
           setAttachmentRecoveryError(error ? readableRequestError(error, "附件暂未同步，请重试。") : ""); setAttachmentRecoveryNeeded(!!error);
           setNotice(error ? "待发消息已删除，附件可重新载入草稿。" : recovered ? "待发消息已删除，附件已放回草稿。" : "待发消息已删除。");

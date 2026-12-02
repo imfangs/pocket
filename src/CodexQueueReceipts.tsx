@@ -1,18 +1,11 @@
-import { OriginalReceiptAfterWithdrawal, nativeQueueLabels, QueueWithdrawalAction, showsOriginalReceipt, withdrawalLabel, type WithdrawalFor } from "./QueueWithdrawalAction";
+import { OriginalReceiptAfterWithdrawal, nativeQueueLabels, QueueWithdrawalAction, ReceiptCheckFeedback, withdrawalLabel, type WithdrawalFor } from "./QueueWithdrawalAction";
 import { useEffect, useState } from "react";
 import { t } from "./i18n";
 import type { Message } from "./conversationFeed";
-import { sameQueueFiles, type CodexQueueReceipt, type ManualReceiptCheck } from "./codexQueue";
+import { sameQueueFiles, type CodexQueueReceipt } from "./codexQueue";
+import type { ManualReceiptCheck } from "./receiptCheck";
 
 const feedbackMs = 10000;
-const checkFeedback: Record<ManualReceiptCheck, string> = {
-  checking: "正在核对原消息…",
-  pending: "已核对，入队请求仍在处理中。",
-  native_queued: "已核对，已有入队回执，原会话是否收到仍待确认。",
-  unknown: "已核对，仍无法确认原会话是否收到这条消息。",
-  missing: "暂未查到新的回执，可以稍后再核对。",
-  failed: "这次未能核对回执，可以重试。",
-};
 export function CodexQueueReceipts({ withdrawalFor, items, messages, attachmentNames, busy, manualChecks, settledAt, needsReview, finishReview, online, canOpenOnMac, check }: {
   withdrawalFor?: WithdrawalFor; needsReview: ReadonlySet<string>; finishReview: (id: string) => void;
   items: readonly CodexQueueReceipt[]; messages: readonly Message[]; busy: ReadonlySet<string>;
@@ -42,7 +35,6 @@ export function CodexQueueReceipts({ withdrawalFor, items, messages, attachmentN
   return <section className="codex-queue-receipts" aria-label={t("Codex 队列回执")}>
     {visible.map(item => {
       const withdraw = withdrawalFor?.(item.requestId);
-      const feedback = showsOriginalReceipt(withdraw?.receipt) ? manualChecks.get(item.requestId) : undefined;
       return <div key={item.requestId} className="codex-queue-receipt" data-codex-request={item.requestId}>
       {item.text && !messages.some(message => message.role === "user" && message.clientMessageId === item.requestId) && <p dir="auto">{item.text}</p>}
       {!!item.attachmentIds?.length && <small dir="auto">{attachmentNames.has(item.requestId)
@@ -60,7 +52,7 @@ export function CodexQueueReceipts({ withdrawalFor, items, messages, attachmentN
       {!withdraw?.receipt && item.status === "native_queued" && item.openStatus && ["unknown", "skipped", "not_attempted"].includes(item.openStatus) &&
         <small>{canOpenOnMac ? t("点会话标题，在「会话信息」中选「在 Mac 打开」。无需重发。")
           : t("尚未确认打开。可在所选 Mac 打开原会话取件，无需重发。")}</small>}
-      <small role="status" aria-atomic="true">{feedback && t(checkFeedback[feedback])}</small>
+      <ReceiptCheckFeedback result={manualChecks.get(item.requestId)} status={item.status} withdrawal={withdraw?.receipt} />
     </div>; })}
     {rejected.length > 0 && <details className="codex-queue-receipt"><summary>{t("未入队的消息（{{count}}）", { count: rejected.length })}</summary>
       {rejected.map(item => <p dir="auto" key={item.requestId}>{item.text}</p>)}

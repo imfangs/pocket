@@ -7,12 +7,12 @@ import { recoveredQueueEcho } from "./queueReceiptEcho.ts";
 import type { History, SavedTranscript } from "./conversationFeed";
 import { MAX_ATTACHMENTS } from "../shared/attachment-limits.mjs";
 import type { PublicAttachment } from "./attachmentTypes";
+import { manualReceiptFailure, ReceiptMismatchError, type ManualReceiptCheck, type ReceiptCheckReporter } from "./receiptCheck.ts";
 
 const statuses = ["pending", "native_queued", "unknown", "accepted", "rejected"] as const;
 export type CodexQueueReceipt = { requestId: string; text: string; status: typeof statuses[number]; turnId?: string; attachmentIds?: readonly string[];
   withdrawRevision?: number; withdrawal?: Withdrawal;
   openStatus?: "not_attempted" | "skipped" | "unknown" | "requested" };
-export type ManualReceiptCheck = "checking" | "pending" | "unknown" | "native_queued" | "missing" | "failed";
 const uuid = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
 const unsettled = (row: CodexQueueReceipt) => row.status === "unknown" || row.status === "pending";
 const terminal = (row: CodexQueueReceipt) => row.status === "accepted" || row.status === "rejected";
@@ -50,10 +50,14 @@ function createQueueView(threadId: string, scope: string, trustedReadingScope?: 
     attachmentNames: new Map(names), discovery, preparing, items: [...rows.values()], busy: new Set(busy), manualChecks: new Map(manualChecks), settledAt: new Map(settledAt) });
   let state = snapshot();
   const emit = () => { state = snapshot(); listeners.forEach(fn => fn()); };
+  const reportManualCheck: ReceiptCheckReporter = (id, result) => {
+    if (manualChecks.get(id) === result) return;
+    if (result) manualChecks.set(id, result);
+    else manualChecks.delete(id);
+    emit();
+  };
   const put = (row: CodexQueueReceipt) => {
-    const lastCheck = manualChecks.get(row.requestId);
-    if (rows.get(row.requestId)?.status !== row.status || row.withdrawal?.status === "withdrawn" ||
-        lastCheck === "missing" || lastCheck === "failed") manualChecks.delete(row.requestId);
+    if (rows.get(row.requestId)?.status !== row.status || row.withdrawal?.status === "withdrawn") manualChecks.delete(row.requestId);
     if (row.withdrawal) withdrawals.adopt(row.withdrawal,"original");
     knownContent.add(row.requestId);
     rows.set(row.requestId, row);
@@ -131,13 +135,18 @@ function createQueueView(threadId: string, scope: string, trustedReadingScope?: 
     try {
       const row = await api<CodexQueueReceipt>(`${path}/${id}${deep ? "?depth=deep" : ""}`, "GET", undefined, { signal });
       if (signal.aborted) return;
-      if (!validReceipt(row) || !matches(row, expected) || !await adopt(row,signal)) throw Error();
+      if (!validReceipt(row) || !matches(row, expected)) throw new ReceiptMismatchError("回执与原消息不匹配，请稍后再核对。");
+      const prior = rows.get(id);
+      if (!await adopt(row,signal)) {
+        if (signal.aborted || rows.get(id) !== prior) return;
+        throw new ReceiptMismatchError("回执与原消息不匹配，请稍后再核对。");
+      }
       setWithdrawalRevision(row);
       if (deep && row.withdrawal?.status !== "withdrawn" &&
           (row.status === "unknown" || row.status === "pending" || row.status === "native_queued"))
         manualChecks.set(id, row.status);
     } catch (error) {
-      if (deep && !signal.aborted) manualChecks.set(id, (error as { status?: number })?.status === 404 ? "missing" : "failed");
+      if (deep && !signal.aborted) manualChecks.set(id, manualReceiptFailure(error));
     } finally {
       if (deep && manualChecks.get(id) === "checking") manualChecks.delete(id);
       receiptReads.delete(id); busy.delete(id); emit();
@@ -169,7 +178,7 @@ function createQueueView(threadId: string, scope: string, trustedReadingScope?: 
     return !!result;
   };
   return {
-    get: () => state, check, finishReview,
+    get: () => state, check, finishReview, reportManualCheck,
     hasOutstanding() { syncJournal(); return hashes.size > 0 || [...rows.values()].some(unsettled); },
     watchJournal: () => { const unsubscribe = journal.subscribe(syncJournal); syncJournal(); return unsubscribe; },
     async observeEcho(source: History | SavedTranscript, signal: AbortSignal) {
@@ -352,7 +361,7 @@ export function useCodexQueue(threadId: string, scope: string, eligible: boolean
     document.addEventListener("visibilitychange",visibility);
     return () => { active = false; clearTimeout(timer); read?.abort(); document.removeEventListener("visibilitychange",visibility); };
   }, [view, online, recover, recoveryBudget]);
-  return { ...state, available: eligible && online && state.available, refresh: () => retryProbe.current(), hasOutstanding: view.hasOutstanding, matchUnknown: view.matchUnknown,
+  return { ...state, reportManualCheck: view.reportManualCheck, available: eligible && online && state.available, refresh: () => retryProbe.current(), hasOutstanding: view.hasOutstanding, matchUnknown: view.matchUnknown,
     claimVerifiedDraft:view.claimVerifiedDraft, finishReview:view.finishReview, observeEcho:view.observeEcho,
     observeWithdrawal:view.observeWithdrawal,
     withdraw: (id: string, revision: number) => { if (eligible && online && lifetime.current) void view.withdraw(id,revision,lifetime.current.signal); },

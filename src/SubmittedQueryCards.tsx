@@ -1,4 +1,5 @@
-import { OriginalReceiptAfterWithdrawal, QueueWithdrawalAction, withdrawalLabel, type WithdrawalFor } from "./QueueWithdrawalAction";
+import { OriginalReceiptAfterWithdrawal, QueueWithdrawalAction, ReceiptCheckFeedback, withdrawalLabel, type WithdrawalFor } from "./QueueWithdrawalAction";
+import type { ManualReceiptCheck } from "./receiptCheck";
 import { AppIcon } from "./ui/AppIcon";
 import { t, useLocale } from "./i18n";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
@@ -37,8 +38,9 @@ function SubmittedQueryText({ text }: { text: string }) {
   </div>;
 }
 
-export default function SubmittedQueryCards({ withdrawalFor, items, connecting, paused, disabled, check, dismiss, restore, uploadActions, suppressNetworkErrors = false, exitIds = NO_HANDOFF_IDS, explicitExitIds = NO_HANDOFF_IDS, inlineTargets }: {
+export default function SubmittedQueryCards({ withdrawalFor, manualChecks, items, connecting, paused, disabled, check, dismiss, restore, uploadActions, suppressNetworkErrors = false, exitIds = NO_HANDOFF_IDS, explicitExitIds = NO_HANDOFF_IDS, inlineTargets }: {
   withdrawalFor?: WithdrawalFor;
+  manualChecks?: ReadonlyMap<string, ManualReceiptCheck>;
   items: readonly SubmittedQuery[];
   connecting: boolean;
   paused: boolean;
@@ -180,6 +182,7 @@ export default function SubmittedQueryCards({ withdrawalFor, items, connecting, 
           {item.status === "unknown" && <span className="sr-only">{t("核对不会重复发送。")}</span>}
         </div>
         {!inlineTargets && item.text.trim() && <SubmittedQueryText text={item.text} />}
+        {item.nativeStatus && <ReceiptCheckFeedback result={manualChecks?.get(item.requestId)} status={item.nativeStatus} withdrawal={withdraw?.receipt} />}
         {!inlineTargets && <AttachmentList attachments={item.attachments} />}
         {uploadPending && <SubmittedUploadDetails items={item.attachmentUploads} />}
         {!withdraw?.receipt && uploadPending && uploadActions && <div className="submitted-query-actions">

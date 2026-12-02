@@ -70,26 +70,29 @@ for(const engine of engines){
  test(`${engine}: a second-machine deep link follows the selected row across leaving, returning and authentication`, { timeout: 30000 }, async () => {
    const h = await createHarness(engine, { width: 1280 });
    try {
-     const machine = 'wandou', page = await h.open(ids.regular, machine);
+     const machine = 'wandou';
+     let authenticated = true;
+     const auth = route => route.fulfill({ status: 200, contentType: 'application/json',
+       headers: { 'X-Pocket-Machine': machine }, body: JSON.stringify({ authenticated }) });
+     await h.route('**/api/machines/wandou/auth/status', auth);
+     await h.route('**/api/machines/wandou/auth/logout', route => { authenticated = false; return auth(route); });
+     await h.route('**/api/machines/wandou/auth/login', route => { authenticated = true; return auth(route); });
+     const away = 'https://away.test/';
+     await h.route(away, route => route.fulfill({ contentType: 'text/html', body: '<title>Other page</title>' }));
+     const page = await h.open(ids.regular, machine);
      const expected = `?machine=${machine}&task=${ids.empty}`;
      await page.locator(`.task-select[data-thread-id="${ids.empty}"]`).click();
      await current(page, h.metadata(ids.empty, machine).title);
      assert.equal(new URL(page.url()).search, expected);
-     await page.goto('about:blank');
-     await page.goBack();
-     await page.reload();
+     await page.goto(away, { waitUntil: 'domcontentloaded' });
+     await page.goBack({ waitUntil: 'domcontentloaded' });
      await current(page, h.metadata(ids.empty, machine).title);
-
-     let authenticated = true;
-     const auth = route => route.fulfill({ status: 200, contentType: 'application/json',
-       headers: { 'X-Pocket-Machine': machine }, body: JSON.stringify({ authenticated }) });
-     await page.route('**/api/machines/wandou/auth/status', auth);
-     await page.route('**/api/machines/wandou/auth/logout', route => { authenticated = false; return auth(route); });
-     await page.route('**/api/machines/wandou/auth/login', route => { authenticated = true; return auth(route); });
+     await page.reload({ waitUntil: 'domcontentloaded' });
+     await current(page, h.metadata(ids.empty, machine).title);
      await page.getByRole('button', { name: '设置', exact: true }).click();
      await page.locator('.settings-logout-button').click();
      await page.locator('.access-screen #passphrase').waitFor();
-     await page.reload();
+     await page.reload({ waitUntil: 'domcontentloaded' });
      await page.locator('.access-screen #passphrase').waitFor();
      assert.equal(await page.locator('.inspector').count(), 0);
      assert.equal(new URL(page.url()).search, expected);

@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createSubmissionReadPolicy, readOriginalSubmissionReceipt, unknownReceiptReadIntervalMs } from '../src/submissionReadPolicy.ts';
 import { createSubmittedQueryStore, withSubmittedQueryPost } from '../src/submittedQueries.ts';
+import { ReceiptMismatchError, withManualNativeCheck } from '../src/receiptCheck.ts';
+import { verifyNativeUploadReceipt } from '../src/submissionReceipt.ts';
 
 const threadId = 'thread', requestId = 'original-request';
 function fixture(status = 'unknown') {
@@ -59,6 +61,54 @@ test('a visible native reservation gets two automatic original-ID checks per ope
   policy.reset();
   for (const status of ['accepted','rejected']) assert.equal(policy.claimNative(threadId, requestId, status), false);
   assert.ok(policy.claimNative(threadId, requestId, 'native_queued'));
+});
+
+test('a missing native dispatch is reported only to a manual check and preserves the original reservation', async () => {
+  const store = createSubmittedQueryStore();
+  store.seed({ threadId, requestId, text: 'Keep the original caption', status: 'unknown',
+    nativeDelivery: 'queue-and-open', nativeStatus: 'unknown' });
+  const original = current(store), absence = { requestId, status:'not_found' };
+  for (const automatic of [true, false]) {
+    const result = await readOriginalSubmissionReceipt(threadId, requestId, store, async () => absence, { ...options(), automatic });
+    assert.equal(result, automatic ? null : absence);
+    assert.equal(current(store), original);
+  }
+  for (const response of [{...absence, requestId:'another'}, {...absence, turnId:'some-turn'}, {requestId, status:'unknown'}]) {
+    await assert.rejects(readOriginalSubmissionReceipt(threadId, requestId, store, async () => response, options()), ReceiptMismatchError);
+    assert.equal(current(store), original);
+  }
+});
+
+test('manual original-ID checks distinguish absence, unconfirmed delivery, mismatches and service failure', async () => {
+  const statuses = ['unknown','pending','native_queued','accepted','rejected'];
+  const cases = statuses.map(status => [
+    {requestId, status:status === 'native_queued' ? 'queued' : status, nativeStatus:status},
+    status === 'accepted' || status === 'rejected' ? undefined : status,
+  ]);
+  cases.push([{requestId, status:'not_found'},'missing'], [{requestId:'another',status:'not_found'},'mismatch'],
+    [Object.assign(new Error(), {status:404}),'missing'], [Object.assign(new Error(), {status:503}),'failed'],
+    [new ReceiptMismatchError('Wrong manifest'),'mismatch']);
+  for (const [response, outcome] of cases) {
+    const reported = [];
+    const result = await withManualNativeCheck(requestId, async () => {
+      if (response instanceof Error) throw response;
+      return response;
+    }, (id, state) => reported.push([id,state]));
+    assert.deepEqual(reported, [[requestId,'checking'], [requestId,outcome]]);
+    assert.equal(result, response instanceof Error || outcome === 'mismatch' ? undefined : response);
+  }
+});
+
+test('verified native file identity rejects a changed stored digest, original digest or attachment URL', () => {
+  const thread = '11000000-0000-4000-8000-000000000010', id = '11000000-0000-4000-8000-000000000011';
+  const file = {id,name:'image.png',mime:'image/png',size:12};
+  const stored = {...file,kind:'image',url:`/api/tasks/${thread}/attachments/${id}`,sha256:'a'.repeat(64),sourceSha256:'b'.repeat(64)};
+  const receipt = patch => ({status:'unknown',nativeStatus:'unknown',nativeDelivery:'queue-and-open',
+    uploadProgress:{status:'ready',uploaded:1,total:1},attachmentUploads:[{...file,status:'uploaded',attachment:{...stored,...patch}}]});
+  for (const patch of [{sha256:'c'.repeat(64)}, {sourceSha256:'c'.repeat(64)}, {url:'/unrelated'}]) {
+    assert.throws(() => verifyNativeUploadReceipt(thread,'queue-and-open',[file],receipt(patch),[stored]), ReceiptMismatchError);
+  }
+  assert.deepEqual(verifyNativeUploadReceipt(thread,'queue-and-open',[file],receipt({}),[stored]), [stored]);
 });
 
 test('repeated missing automatic receipts preserve unknown and have a ten-second per-request cooldown', async () => {

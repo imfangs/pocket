@@ -1,5 +1,6 @@
 import type { SubmittedQuery, SubmittedQueryReceipt, SubmittedQueryStore } from "./submittedQueries";
 import { verifyNativeUploadReceipt } from "./submissionReceipt.ts";
+import { isMissingOriginalReceipt, ReceiptMismatchError } from "./receiptCheck.ts";
 
 export const unknownReceiptReadIntervalMs = 10000;
 const terminal = new Set(["accepted", "rejected", "not_found", "cancelled", "not_queued"]);
@@ -50,10 +51,13 @@ export async function readOriginalSubmissionReceipt(threadId: string, requestId:
   const search = original?.nativeDelivery && !options.automatic ? "?depth=deep" : "";
   const receipt = await request(`/api/tasks/${threadId}/messages/${requestId}${search}`, "GET", undefined, { signal: options.signal });
   options.signal.throwIfAborted();
-  if (receipt.requestId !== requestId) throw new Error("回执与这条消息不匹配，请重新核对。");
+  if (receipt?.requestId !== requestId) throw new ReceiptMismatchError("回执与这条消息不匹配，请重新核对。");
   const current = submissions.getThread(threadId).find(entry => entry.requestId === requestId);
-  if (current?.nativeStatus && !receipt.nativeStatus) throw new Error("附件回执不匹配，请核对上传状态。");
-  const files = verifyNativeUploadReceipt(threadId, current?.nativeDelivery, current?.attachmentUploads, receipt);
+  if (current?.nativeStatus && !receipt.nativeStatus) {
+    if (isMissingOriginalReceipt(receipt, requestId)) return options.automatic ? null : receipt;
+    throw new ReceiptMismatchError("附件回执不匹配，请核对上传状态。");
+  }
+  const files = verifyNativeUploadReceipt(threadId, current?.nativeDelivery, current?.attachmentUploads, receipt, current?.attachments);
   if (options.automatic) {
     if (!current || current.dismissed || current.echoed || current.status === "cancelled") return null;
     if (receipt.status === "not_found" && (wasUnknown || current.status === "unknown")) return null;

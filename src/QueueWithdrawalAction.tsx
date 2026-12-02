@@ -1,5 +1,6 @@
 import { t } from "./i18n";
 import { conflictingWithdrawal, unresolvedWithdrawal, type DisplayWithdrawal } from "./withdrawalReceipt";
+import type { ManualReceiptCheck } from "./receiptCheck";
 
 export const nativeQueueLabels = {
   pending: "正在提交到 Codex 队列", native_queued: "已加入 Codex 队列，等待桌面接收",
@@ -11,6 +12,22 @@ export const nativeQueueLabels = {
 export function showsOriginalReceipt(receipt?: DisplayWithdrawal) {
   return !receipt || !receipt.unresolvedLocalAttemptId && !receipt.nativeDeleteConfirmed && receipt.code !== "already_consumed" &&
     (receipt.status === "not_dispatched" || receipt.status === "not_removed");
+}
+const checkFeedback: Record<ManualReceiptCheck, string> = {
+  checking: "正在核对原消息…",
+  pending: "已核对，入队请求仍在处理中。",
+  native_queued: "已核对，已有入队回执，原会话是否收到仍待确认。",
+  unknown: "已核对，仍无法确认原会话是否收到这条消息。",
+  missing: "暂未查到新的回执，可以稍后再核对。",
+  mismatch: "回执与原消息不匹配，请稍后再核对。",
+  failed: "这次未能核对回执，可以重试。",
+};
+export function ReceiptCheckFeedback({ result, status, withdrawal }: {
+  result?: ManualReceiptCheck; status?: keyof typeof nativeQueueLabels; withdrawal?: DisplayWithdrawal;
+}) {
+  const show = result && showsOriginalReceipt(withdrawal) && status !== "accepted" && status !== "rejected" &&
+    (result !== "pending" && result !== "unknown" && result !== "native_queued" || result === status);
+  return <small role="status" aria-atomic="true">{show && t(checkFeedback[result])}</small>;
 }
 export function OriginalReceiptAfterWithdrawal({ receipt, status, disabled, check }: {
   receipt?: DisplayWithdrawal; status?: keyof typeof nativeQueueLabels; disabled: boolean; check: () => void;

@@ -14,8 +14,8 @@
     return "en";
   };
   const text = {
-    "zh-CN": { opening: "正在打开 Pocket", reopen: "重新打开", offlineTitle: "暂时无法连接", offlineHelp: "网络或 Mac 暂时不可达。恢复连接后再试一次。", reconnect: "重新连接", pageTitle: "Pocket · 等待连接" },
-    en: { opening: "Opening Pocket", reopen: "Reopen", offlineTitle: "Unable to connect", offlineHelp: "The network or your Mac is unavailable. Try again when the connection returns.", reconnect: "Reconnect", pageTitle: "Pocket · Waiting to connect" },
+    "zh-CN": { opening: "正在打开 Pocket", reopen: "重新打开", offlineTitle: "暂时无法连接", offlineHelp: "连接恢复后会自动重新打开当前页。", reconnect: "重新连接", pageTitle: "Pocket · 等待连接" },
+    en: { opening: "Opening Pocket", reopen: "Reopen", offlineTitle: "Unable to connect", offlineHelp: "This page will reopen automatically when the connection returns.", reconnect: "Reconnect", pageTitle: "Pocket · Waiting to connect" },
   };
   const apply = (selected) => {
     const language = selected === "zh-CN" || selected === "en" ? selected : resolve();

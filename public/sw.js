@@ -8,13 +8,15 @@ const clientConfigReady = loadedClientConfig?.schemaVersion === 1 && Array.isArr
   loadedClientConfig.machines.every(machine=>typeof machine?.id === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(machine.id)) &&
   new Set(loadedClientConfig.machines.map(machine=>machine.id)).size === loadedClientConfig.machines.length &&
   loadedClientConfig.machines.some(machine=>machine.id===loadedClientConfig.defaultMachine);
-const CACHE = "navigator-public-shell-v13";
+const CACHE = "navigator-public-shell-v14";
+const RECOVERY_SCRIPT = "/src/offlineRecovery.ts";
 const PUBLIC_FILES = [
   "/startup.css",
   "/theme.js",
   "/language.js",
   "/client-config.js",
   "/offline.html",
+  RECOVERY_SCRIPT,
   "/manifest.webmanifest",
   "/icons/pocket-v1.svg",
   "/icons/pocket-v1-16.png",
@@ -38,8 +40,12 @@ self.addEventListener("install", (event) => {
         const html = offline ? await offline.text() : "";
         // During a CDN rollout the script and offline page may arrive at
         // different times. Keep the active shell until this pair agrees.
-        if (!html.includes(`name="pocket-offline-shell" content="${CACHE}"`))
+        if (!html.includes(`name="pocket-offline-shell" content="${CACHE}"`) ||
+            !html.includes(`src="${RECOVERY_SCRIPT}"`))
           throw new Error("Offline shell version is not ready");
+        const recovery = await cache.match(RECOVERY_SCRIPT);
+        if (!/^(?:text|application)\/javascript(?:;|$)/i.test(recovery?.headers.get("Content-Type") || ""))
+          throw new Error("Offline recovery script is not ready");
       })
       .then(() => self.skipWaiting()),
   );
