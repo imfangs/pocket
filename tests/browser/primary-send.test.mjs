@@ -112,8 +112,12 @@ for (const engine of engines) {
     await input.fill(text);await primary(page).getByText('发送',{exact:true}).click();
     await page.getByText('Codex 队列回执待核对',{exact:true}).waitFor();
     assert.equal(nativePosts.length,1);const id=nativePosts[0].requestId;
-    const saved=await page.evaluate(()=>Object.entries(sessionStorage).filter(([key])=>key.startsWith('pocket.codex-queue.pending.')));
-    assert.equal(saved.length,1);assert.match(JSON.parse(saved[0][1])[id],/^[a-f0-9]{64}$/);assert.ok(!saved[0][1].includes(text));
+    const saved = await page.evaluate(requestId => [localStorage, sessionStorage].flatMap(storage =>
+      Object.entries(storage).filter(([key]) => key.startsWith('pocket.codex-queue.receipt.v1:') && key.endsWith(':' + requestId))
+    ), id);
+    assert.equal(saved.length, 1);
+    assert.match(saved[0][1], /^[1-9]\d*:[a-f0-9]{64}$/);
+    assert.ok(!saved[0].join('').includes(text));
     // A new view has only the request fingerprint. Its original owner is live before the queue list arrives.
     await input.fill('');phase='live';h.patchHistory(ids.regular,{});await page.reload();
     await input.fill(text);const before=receiptReads.length;

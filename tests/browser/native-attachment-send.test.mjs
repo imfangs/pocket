@@ -58,7 +58,7 @@ for (const engine of engines) {
       return route.fulfill({json:{...confirmed,attachmentIds:[...body.attachments].reverse()}});
     });
     const page=await h.open();const picked=await addFiles(page,[plain,photo]);await ready(page,2);
-    await page.getByText('附件和消息将一起发到所选 Mac 的原会话，忙时排队。').waitFor();
+    await page.getByText('附件和消息一起送入原会话。忙时排队，本轮完成后自动续发。').waitFor();
     await input(page).press('Enter');await page.getByText('Codex 队列回执待核对',{exact:true}).waitFor();
     assert.equal(posts.length,1);assert.equal(posts[0].text,'');assert.equal(posts[0].intent,'queue-and-open');assert.deepEqual(posts[0].attachments,picked);
     assert.equal(await page.locator('.attachment-draft').count(),2);const id=posts[0].requestId;

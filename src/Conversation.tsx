@@ -90,7 +90,7 @@ export default function Conversation({
   drafts,
   historyCache,
   readingCache,
-  readingScope,
+  readingScope, trustedReceiptScope,
   readTranscript,
   holdPrefetch,
   submissions: providedSubmissions,
@@ -107,6 +107,7 @@ export default function Conversation({
   historyCache: HistoryCache;
   readingCache?: ReadingCache | null;
   readingScope?: string;
+  trustedReceiptScope?: string;
   readTranscript?: TranscriptRead;
   holdPrefetch?: HoldTranscriptPrefetch;
   submissions?: SubmittedQueryStore;
@@ -156,6 +157,7 @@ export default function Conversation({
     [historyError, setHistoryError] = useState(""),
     [activityObserved, setActivityObserved] = useState(false),
     [notice, setNotice] = useState(""),
+    [repeatReview, setRepeatReview] = useState<{ id: string; text: string } | null>(null),
     [awayFromLatest, setAwayFromLatest] = useState(() => historyCache.get(thread.id)?.nearBottom === false),
     [hasNewContent, setHasNewContent] = useState(false);
   const [feedbackTracker] = useState(createSubmissionFeedbackTracker);
@@ -409,7 +411,20 @@ export default function Conversation({
   }, []);
   const targetAvailable = !thread.archived && !thread.missing && !managementBlocked;
   const eligibleQueueTarget = targetAvailable && !thread.sourceExcluded && !thread.separator;
-  const codexQueue = useCodexQueue(thread.id, runScope, eligibleQueueTarget || history?.codexQueueSupported === true, online);
+  const codexQueue = useCodexQueue(thread.id, runScope, eligibleQueueTarget || history?.codexQueueSupported === true, online, trustedReceiptScope);
+  useEffect(() => {
+    if (!codexQueue.needsReview.size) return;
+    const controller = new AbortController();
+    const observe = () => {
+      if (document.visibilityState !== "visible") return;
+      const sources = [networkObserved.current.history && history, networkObserved.current.transcript && transcript];
+      for (const source of sources) if (source) void codexQueue.observeEcho(source, controller.signal);
+    };
+    observe(); document.addEventListener("visibilitychange", observe);
+    return () => { controller.abort(); document.removeEventListener("visibilitychange", observe); };
+  }, [history, transcript, codexQueue.needsReview, codexQueue.observeEcho]);
+  const feedbackNotice = repeatReview && codexQueue.needsReview.has(repeatReview.id) && draft.text.trim() === repeatReview.text
+    ? "要再次发送相同内容，请先完成原消息的核对。" : notice;
   const withdrawalFor: WithdrawalFor = id => {
     const row = codexQueue.items.find(item => item.requestId === id);
     const receipt = codexQueue.withdrawals.get(id);
@@ -482,7 +497,7 @@ export default function Conversation({
   const pocketOnly = useDeliveryQueue && !nativePrimary && !discoveringDelivery;
   const uncertainSameText = newMessage && codexQueue.items.some(row => (!!row.text || !!row.attachmentIds?.length) &&
     row.text === draft.text.trim() && sameQueueFiles(row.attachmentIds, selectedIds) &&
-    (codexQueue.busy.has(row.requestId) || row.status === "pending" || row.status === "unknown"));
+    (codexQueue.busy.has(row.requestId) || codexQueue.needsReview.has(row.requestId) || row.status === "pending" || row.status === "unknown"));
   const working = conversationIsWorking(history, { observed: activityObserved,
     online, available: targetAvailable && !compatibilityCode && !showingDiskPreview && !earlier.active,
     connectionPending: connecting || connectionFailed, readFailed: !!historyError,
@@ -788,7 +803,7 @@ export default function Conversation({
       uploads.consumeDraftFiles(thread.id, selectedIds);
     };
     const reservations = !draft.requestId && selectedIds.length ? reservationFingerprints(runScope) : null;
-    if (!draft.requestId && (reservations?.size || codexQueue.items.some(row => row.status === "unknown" || row.status === "pending"))) {
+    if (!draft.requestId && (reservations?.size || codexQueue.hasOutstanding())) {
       checkingNativeDraft.current = true;
       try {
         if (reservations?.size) {
@@ -818,6 +833,9 @@ export default function Conversation({
         const existing = await codexQueue.matchUnknown(draft.text.trim(), selectedIds);
         if (!owns()) return;
         if (existing) {
+          if (existing.status === "accepted" || existing.status === "native_queued") {
+            setRepeatReview({ id: existing.requestId, text: draft.text.trim() }); return;
+          }
           if (selectedIds.length) codexQueue.claimVerifiedDraft(existing.requestId, consumeNativeDraft);
           await codexQueue.check(existing); return;
         }
@@ -1149,9 +1167,9 @@ export default function Conversation({
         {connectionHint && (!recoveryVisible || thread.archived || managementBlocked || compatibilityCode) && <div className="conversation-connection">
         {connectionHint && <p role="status">{t(connectionHint)}</p>}
         </div>}
-        {(error || notice) && <div className="conversation-feedback">
+        {(error || feedbackNotice) && <div className="conversation-feedback">
           {error ? <p className="conversation-action-error" role="alert">{t(readableRequestError(error))}</p>
-            : <p className={`message-notice${/^已加入(?: Mac )?待发/.test(notice) ? " queue-receipt-notice" : ""}`} role="status">{t(notice)}</p>}
+            : <p className={`message-notice${/^已加入(?: Mac )?待发/.test(feedbackNotice) ? " queue-receipt-notice" : ""}`} role="status">{t(feedbackNotice)}</p>}
         </div>}
       </div>
       <RequestActions threadId={thread.id} requests={history?.pendingRequests ?? []} disabled={loading || !!historyError || thread.archived || thread.missing || managementBlocked} refresh={load} drafts={drafts} />
@@ -1242,8 +1260,8 @@ export default function Conversation({
         {nativePrimary && <small className="composer-delivery-hint" data-composer-reading-control="">
           {imageBytesExceeded ? t("图片总量超过此 Mac 的 {{limit}} 上限，请移除部分图片。", {limit: attachmentSize(codexQueue.maxNativeImageBytes)}) :
             attachments.length ? waitingForUploads ? t("附件上传完成后即可发送到 Codex。") :
-              t("附件和消息将一起发到所选 Mac 的原会话，忙时排队。") :
-            codexQueue.canSendAndOpen ? t("可能在所选 Mac 打开此会话，忙时排队。") : t("通过 Codex 队列发送，等待原会话取件。")}
+              t("附件和消息一起送入原会话。忙时排队，本轮完成后自动续发。") :
+            codexQueue.canSendAndOpen ? t("可能在所选 Mac 打开此会话。忙时排队，本轮完成后自动进入下一轮。") : t("通过 Codex 队列发送。原会话忙时，本轮完成后自动续发。")}
         </small>}
         <div className="composer-actions">
           <AttachmentPicker disabled={!targetAvailable || !!draft.requestId || attachments.length >= MAX_ATTACHMENTS} onFiles={addFiles} onPickingChange={composer.setPicking} preserveFocus />

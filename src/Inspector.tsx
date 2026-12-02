@@ -36,6 +36,7 @@ interface Props {
   historyCache: HistoryCache;
   readingCache?: ReadingCache | null;
   readingScope?: string;
+  trustedReceiptScope?: string;
   readTranscript?: TranscriptRead;
   holdPrefetch?: HoldTranscriptPrefetch;
   thread: Thread;
@@ -108,7 +109,7 @@ export default function Inspector(p: Props) {
         {!infoOpen && operationStatus}
         <Conversation key={p.thread.id} thread={p.thread} drafts={p.queryDrafts} submissions={p.submissions}
           historyCache={p.historyCache} onActivity={p.onActivity} managementBlocked={managementBlocked}
-          readingCache={p.readingCache} readingScope={p.readingScope} readTranscript={p.readTranscript} holdPrefetch={p.holdPrefetch}
+          readingCache={p.readingCache} readingScope={p.readingScope} trustedReceiptScope={p.trustedReceiptScope} readTranscript={p.readTranscript} holdPrefetch={p.holdPrefetch}
           onNativeListObservation={p.onNativeListObservation}
           onMacOpenCapability={reportMacOpen}
           managementHint={managementBlocked && p.operation ? operationText(p.operation) : undefined}

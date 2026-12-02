@@ -9,8 +9,8 @@ const labels = {
   unknown: "Codex 队列回执待核对", accepted: "原会话已接收", rejected: "未加入 Codex 队列",
 } as const;
 const feedbackMs = 10000;
-export function CodexQueueReceipts({ withdrawalFor, items, messages, attachmentNames, busy, failedChecks, settledAt, online, canOpenOnMac, check }: {
-  withdrawalFor?: WithdrawalFor;
+export function CodexQueueReceipts({ withdrawalFor, items, messages, attachmentNames, busy, failedChecks, settledAt, needsReview, finishReview, online, canOpenOnMac, check }: {
+  withdrawalFor?: WithdrawalFor; needsReview: ReadonlySet<string>; finishReview: (id: string) => void;
   items: readonly CodexQueueReceipt[]; messages: readonly Message[]; busy: ReadonlySet<string>;
   attachmentNames: ReadonlyMap<string, readonly string[]>;
   failedChecks: ReadonlySet<string>; settledAt: ReadonlyMap<string, number>; online: boolean; canOpenOnMac: boolean;
@@ -27,6 +27,7 @@ export function CodexQueueReceipts({ withdrawalFor, items, messages, attachmentN
   // Successful receipts from a previous visit stay on the Mac; don't append a second chat history.
   const visible = items.filter(item => {
     if (withdrawalFor?.(item.requestId)?.receipt) return true;
+    if (needsReview.has(item.requestId)) return true;
     if (item.status !== "accepted") return item.status !== "rejected" || recent(item);
     return recent(item) && !messages.some(message => message.role === "user" && !message.truncated &&
       message.clientMessageId === item.requestId && message.text.trim() === item.text && item.turnId && message.turnId === item.turnId &&
@@ -44,6 +45,8 @@ export function CodexQueueReceipts({ withdrawalFor, items, messages, attachmentN
         : t("发送到 Codex 的附件 · {{count}} 个", {count:item.attachmentIds.length})}</small>}
       <div><span role="status">{withdrawalLabel(withdraw?.receipt) ?? t(labels[item.status])}</span>
         <QueueWithdrawalAction action={withdraw} />
+        {needsReview.has(item.requestId) && (item.status === "accepted" || item.status === "native_queued") &&
+          <button type="button" onClick={() => finishReview(item.requestId)}>{t("完成核对")}</button>}
         {!withdraw?.receipt && item.status !== "accepted" && item.status !== "rejected" && <button type="button" disabled={!online || busy.has(item.requestId)}
           onClick={() => { void check(item); }}>{t("核对状态")}</button>}
       </div>

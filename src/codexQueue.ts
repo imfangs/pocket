@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { api } from "./api";
 import { createWithdrawals, unresolvedWithdrawal, validWithdrawal, type Withdrawal } from "./nativeQueueWithdrawal";
-import { hashParts, persistQueueFingerprint, queueFingerprint as fingerprint, sameQueueDraft, unconfirmedQueueRequests } from "./queueRequestIdentity.ts";
+import { hashParts, queueFingerprint as fingerprint, sameQueueDraft } from "./queueRequestIdentity.ts";
+import { createQueueReceiptJournal } from "./queueReceiptJournal.ts";
+import { recoveredQueueEcho } from "./queueReceiptEcho.ts";
+import type { History, SavedTranscript } from "./conversationFeed";
 import { MAX_ATTACHMENTS } from "../shared/attachment-limits.mjs";
 import type { PublicAttachment } from "./attachmentTypes";
 
@@ -26,9 +29,11 @@ function validReceipt(value: unknown): value is CodexQueueReceipt {
     (row.status !== "accepted" || typeof row.turnId === "string" && uuid.test(row.turnId));
 }
 
-function createQueueView(threadId: string, scope: string) {
-  const path = `/api/tasks/${threadId}/codex-queue`, key = `pocket.codex-queue.pending.v1.${scope}`;
-  const hashes = unconfirmedQueueRequests(key);
+function createQueueView(threadId: string, scope: string, trustedReadingScope?: string) {
+  const path = `/api/tasks/${threadId}/codex-queue`;
+  const journal = createQueueReceiptJournal(scope, trustedReadingScope);
+  const hashes = journal.read();
+  const needsReview = new Set([...hashes].filter(([, hash]) => !hash.includes(".")).map(([id]) => id));
   const rows = new Map<string, CodexQueueReceipt>([...hashes.keys()].map(requestId => [requestId, { requestId, text: "", status: "unknown" }]));
   const drafts = new Map<string, () => void>();
   const knownContent = new Set<string>(), names = new Map<string, readonly string[]>();
@@ -40,7 +45,7 @@ function createQueueView(threadId: string, scope: string) {
   const withdrawals = createWithdrawals(threadId,scope,() => emit());
   let canWithdrawOwnQueued = false;
   const withdrawable = new Map<string, number>();
-  const snapshot = () => ({ available, canWithdrawOwnQueued, withdrawable:new Map(withdrawable), withdrawals:new Map(withdrawals.records), withdrawing:new Set(withdrawals.busy), canSendAndOpen, canSendAttachments, canReserveNativeAttachments, maxNativeImageBytes,
+  const snapshot = () => ({ needsReview: new Set(needsReview), available, canWithdrawOwnQueued, withdrawable:new Map(withdrawable), withdrawals:new Map(withdrawals.records), withdrawing:new Set(withdrawals.busy), canSendAndOpen, canSendAttachments, canReserveNativeAttachments, maxNativeImageBytes,
     attachmentNames: new Map(names), discovery, preparing, items: [...rows.values()], busy: new Set(busy), failedChecks: new Set(failedChecks), settledAt: new Map(settledAt) });
   let state = snapshot();
   const emit = () => { state = snapshot(); listeners.forEach(fn => fn()); };
@@ -58,8 +63,30 @@ function createQueueView(threadId: string, scope: string) {
     } else withdrawable.delete(row.requestId);
   };
   const remember = (id: string, hash?: string) => {
-    if (hash) hashes.set(id, hash); else hashes.delete(id);
-    persistQueueFingerprint(key, id, hash);
+    if (hash) { hashes.set(id, hash); journal.remember(id, hash); }
+    else { hashes.delete(id); needsReview.delete(id); journal.forget(id); }
+  };
+  const syncJournal = () => {
+    const current = journal.read();
+    let changed = false;
+    for (const [id, hash] of current) {
+      if (hashes.has(id) || hash.includes(".")) continue;
+      hashes.set(id, hash); needsReview.add(id);
+      if (!rows.has(id)) rows.set(id, { requestId: id, text: "", status: "unknown" });
+      changed = true;
+    }
+    for (const id of needsReview) {
+      if (current.has(id)) continue;
+      hashes.delete(id); needsReview.delete(id); changed = true;
+      if (rows.get(id)?.status === "unknown" && !knownContent.has(id)) rows.delete(id);
+      settledAt.delete(id);
+    }
+    if (changed) emit();
+  };
+  const finishReview = (id: string) => {
+    const row = rows.get(id);
+    if (!needsReview.has(id) || !row || !["accepted", "native_queued"].includes(row.status)) return;
+    remember(id); settledAt.delete(id); emit();
   };
   const matches = (row: CodexQueueReceipt, expected?: CodexQueueReceipt) => !expected ||
     (row.requestId === expected.requestId && (!knownContent.has(expected.requestId) ||
@@ -84,7 +111,11 @@ function createQueueView(threadId: string, scope: string) {
     failedChecks.delete(row.requestId);
     if (!unsettled(row)) {
       if (row.status !== "rejected") drafts.get(row.requestId)?.();
-      drafts.delete(row.requestId); remember(row.requestId);
+      drafts.delete(row.requestId);
+      // A receipt list can reach another tab before its storage event. Only
+      // a view that owns this fingerprint may release the shared identity.
+      if (hash && (!needsReview.has(row.requestId) || row.status === "rejected" || row.withdrawal?.status === "withdrawn"))
+        remember(row.requestId);
     }
     return true;
   };
@@ -110,7 +141,17 @@ function createQueueView(threadId: string, scope: string) {
     return !!result;
   };
   return {
-    get: () => state, check,
+    get: () => state, check, finishReview,
+    hasOutstanding() { syncJournal(); return hashes.size > 0 || [...rows.values()].some(unsettled); },
+    watchJournal: () => { const unsubscribe = journal.subscribe(syncJournal); syncJournal(); return unsubscribe; },
+    async observeEcho(source: History | SavedTranscript, signal: AbortSignal) {
+      for (const id of needsReview) {
+        const row = rows.get(id), hash = hashes.get(id);
+        if (row?.status !== "accepted" || !row.turnId || !hash) continue;
+        if (await recoveredQueueEcho(scope, id, row.turnId, hash, source) && !signal.aborted &&
+            document.visibilityState === "visible" && rows.get(id) === row) finishReview(id);
+      }
+    },
     async withdraw(id: string, expectedRevision: number, signal: AbortSignal) {
       const item = rows.get(id), revision = withdrawable.get(id);
       if (!canWithdrawOwnQueued || item?.status !== "native_queued" || item.withdrawRevision !== expectedRevision || !Number.isSafeInteger(revision) || revision! < 0 || revision !== expectedRevision) return;
@@ -163,10 +204,11 @@ function createQueueView(threadId: string, scope: string) {
       }
     },
     async matchUnknown(text: string, ids: readonly string[]) {
-      const known = [...rows.values()].find(row => unsettled(row) && knownContent.has(row.requestId) && row.text === text && sameQueueFiles(row.attachmentIds, ids));
+      syncJournal();
+      const known = [...rows.values()].find(row => (unsettled(row) || needsReview.has(row.requestId)) && knownContent.has(row.requestId) && row.text === text && sameQueueFiles(row.attachmentIds, ids));
       if (known || !hashes.size) return known;
       const digest = await fingerprint(scope, text, ids);
-      return [...rows.values()].find(row => unsettled(row) && sameQueueDraft(hashes.get(row.requestId), digest));
+      return [...rows.values()].find(row => (unsettled(row) || needsReview.has(row.requestId)) && sameQueueDraft(hashes.get(row.requestId), digest));
     },
     async add(raw: string, files: readonly PublicAttachment[], ownsDraft: () => boolean, consumeDraft: () => void, signal: AbortSignal) {
       const text = raw.trim();
@@ -177,7 +219,8 @@ function createQueueView(threadId: string, scope: string) {
       try {
         const hash = await fingerprint(scope, text, ids);
         if (signal.aborted || !available || !ownsDraft() || ids.length && !canSendAttachments) return;
-        const prior = [...rows.values()].find(row => unsettled(row) && (sameQueueDraft(hashes.get(row.requestId), hash) ||
+        syncJournal();
+        const prior = [...rows.values()].find(row => (unsettled(row) || needsReview.has(row.requestId)) && (sameQueueDraft(hashes.get(row.requestId), hash) ||
           knownContent.has(row.requestId) && row.text === text && sameQueueFiles(row.attachmentIds, ids)));
         if (prior) { await check(prior, signal); return; }
         requestId = crypto.randomUUID();
@@ -187,11 +230,15 @@ function createQueueView(threadId: string, scope: string) {
         const result = canSendAndOpen
           ? await api<CodexQueueReceipt>(`/api/tasks/${threadId}/send`, "POST", { intent: "queue-and-open", requestId, text, ...(ids.length ? {attachments:ids} : {}) })
           : await api<CodexQueueReceipt>(path, "POST", { requestId, text });
-        if (!validReceipt(result) || !matches(result, pending) || !await adopt(result)) throw Error();
+        if (!ids.length && signal.aborted) return; // A reopened view owns recovery for an unseen response.
+        if (!validReceipt(result) || !matches(result, pending)) throw Error();
+        if (!ids.length && (unsettled(result) || document.visibilityState !== "visible")) needsReview.add(requestId);
+        if (!await adopt(result)) throw Error();
       } catch (error) {
-        if (requestId) {
+        if (requestId && rows.get(requestId)?.status === "pending" && (ids.length || !signal.aborted)) {
           // The admission endpoint reserves before touching Codex. HTTP 400/403/404/409 reports an unadmitted request.
           const rejected = [400, 403, 404, 409, 413].includes((error as { status?: number })?.status ?? 0);
+          if (!rejected && !ids.length) needsReview.add(requestId);
           put({ requestId, text, status: rejected ? "rejected" : "unknown", ...(ids.length ? {attachmentIds:ids} : {}) });
           if (rejected) { settledAt.set(requestId, Date.now()); remember(requestId); drafts.delete(requestId); }
         }
@@ -200,8 +247,9 @@ function createQueueView(threadId: string, scope: string) {
   };
 }
 
-export function useCodexQueue(threadId: string, scope: string, eligible: boolean, online: boolean) {
-  const view = useMemo(() => createQueueView(threadId, scope), [threadId, scope]);
+export function useCodexQueue(threadId: string, scope: string, eligible: boolean, online: boolean, trustedReadingScope?: string) {
+  const view = useMemo(() => createQueueView(threadId, scope, trustedReadingScope), [threadId, scope, trustedReadingScope]);
+  useEffect(() => view.watchJournal(), [view]);
   const lifetime = useRef<AbortController | null>(null);
   useEffect(() => {
     const controller = new AbortController(); lifetime.current = controller;
@@ -276,8 +324,8 @@ export function useCodexQueue(threadId: string, scope: string, eligible: boolean
     document.addEventListener("visibilitychange",visibility);
     return () => { active = false; clearTimeout(timer); read?.abort(); document.removeEventListener("visibilitychange",visibility); };
   }, [view, online, recover, recoveryBudget]);
-  return { ...state, available: eligible && online && state.available, refresh: () => retryProbe.current(), matchUnknown: view.matchUnknown,
-    claimVerifiedDraft:view.claimVerifiedDraft,
+  return { ...state, available: eligible && online && state.available, refresh: () => retryProbe.current(), hasOutstanding: view.hasOutstanding, matchUnknown: view.matchUnknown,
+    claimVerifiedDraft:view.claimVerifiedDraft, finishReview:view.finishReview, observeEcho:view.observeEcho,
     observeWithdrawal:view.observeWithdrawal,
     withdraw: (id: string, revision: number) => { if (eligible && online && lifetime.current) void view.withdraw(id,revision,lifetime.current.signal); },
     checkWithdrawal: (id: string) => { if (online && lifetime.current) void view.checkWithdrawal(id,lifetime.current.signal); },

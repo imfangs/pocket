@@ -17,6 +17,6 @@ export default function SendingSettings() {
           aria-describedby={`${id}-help`} onCheckedChange={saveAutoDirectPreference} />
       </span>
     </div>
-    <p id={`${id}-help`} className="field-help">{t("支持时立即发送，否则排队。仅对新提交的消息生效。")}</p>
+    <p id={`${id}-help`} className="field-help">{t("能直连运行中的原会话时，新消息插入当前轮。关闭后忙时排队，仍可在 Pocket 待发里点「直接发送」。")}</p>
   </section>;
 }

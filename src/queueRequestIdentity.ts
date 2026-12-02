@@ -1,19 +1,22 @@
 const uuid = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
 
-export function unconfirmedQueueRequests(key: string): Map<string, string> {
+export function unconfirmedQueueRequests(key: string, storage?: Storage | null): Map<string, string> {
   try {
-    const values: unknown = JSON.parse(sessionStorage.getItem(key) ?? "{}");
+    const values: unknown = JSON.parse((storage === undefined ? sessionStorage : storage)?.getItem(key) ?? "{}");
     if (values && typeof values === "object") return new Map(Object.entries(values).filter(([id, hash]) =>
       uuid.test(id) && typeof hash === "string" && /^(?:[a-f\d]{64}\.)?[a-f\d]{64}$/.test(hash)));
   } catch { /* Optional tab storage; in-memory owners retain the actual request. */ }
   return new Map();
 }
-export function persistQueueFingerprint(key: string, id: string, hash?: string) {
+export function persistQueueFingerprint(key: string, id: string, hash?: string, storage?: Storage | null) {
   try {
-    const saved = unconfirmedQueueRequests(key);
+    const target = storage === undefined ? sessionStorage : storage;
+    if (!target) return false;
+    const saved = unconfirmedQueueRequests(key, target);
     if (hash) saved.set(id, hash); else saved.delete(id);
-    if (saved.size) sessionStorage.setItem(key, JSON.stringify(Object.fromEntries(saved))); else sessionStorage.removeItem(key);
-  } catch { /* No prompt or file bytes are stored in the browser journal. */ }
+    if (saved.size) target.setItem(key, JSON.stringify(Object.fromEntries(saved))); else target.removeItem(key);
+    return true;
+  } catch { return false; }
 }
 export async function hashParts(parts: readonly unknown[]) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(parts)));

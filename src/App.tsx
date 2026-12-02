@@ -937,7 +937,7 @@ export default function App({
               submissions={submissions}
               historyCache={conversationHistory.current}
               onNativeListObservation={taskStatuses.observeNativeHistory}
-              readingCache={readingCache} readingScope={pocketReadScope} readTranscript={readTranscript} holdPrefetch={holdBackground}
+              readingCache={readingCache} readingScope={pocketReadScope} trustedReceiptScope={catalogFresh.current && !catalogFromDisk && !catalog.sourceError ? pocketReadScope : undefined} readTranscript={readTranscript} holdPrefetch={holdBackground}
               onRenamed={thread => {
                 catalogReader.invalidate();
                 setCatalog(c => ({ ...c, threads: c.threads.map(old => old.id === thread.id

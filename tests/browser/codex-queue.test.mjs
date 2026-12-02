@@ -54,6 +54,7 @@ for (const engine of engines) {
     await input.fill('Fresh text while disabled'); assert.equal(await queueAction(page).count(), 0);
     status = 'accepted'; await card.getByRole('button', { name: '核对状态' }).click();
     await card.getByText('原会话已接收').waitFor();
+    await card.getByRole('button',{name:'完成核对'}).click();
     await input.fill(''); await page.reload();
     await page.getByText('已有的合成回复', { exact: true }).waitFor();
     assert.equal(await card.count(), 0, 'Reopening does not render old accepted receipts as extra conversation history');
@@ -92,6 +93,8 @@ for (const engine of engines) {
     assert.equal(posts.length, 1); assert.ok(checks.every(id => id === posts[0]));
     deliver = true;
     await card.getByText('原会话已接收').waitFor({ timeout: 25000 }); // Bounded read-only automatic reconciliation.
+    await card.getByRole('button',{name:'完成核对'}).click();
+    await input.click(); assert.equal(await input.inputValue(),text);
     await queueAction(page).click(); await page.getByText('已加入 Codex 队列，等待桌面接收').waitFor();
     assert.equal(posts.length, 2); assert.notEqual(posts[1], posts[0]);
     assert.equal(await input.inputValue(), '');

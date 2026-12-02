@@ -23,7 +23,7 @@
   "选择电脑": "Choose a computer",
   "发送设置": "Sending",
   "自动直接发送": "Send immediately",
-  "支持时立即发送，否则排队。仅对新提交的消息生效。": "Send immediately when available; otherwise queue. Applies only to new messages.",
+  "能直连运行中的原会话时，新消息插入当前轮。关闭后忙时排队，仍可在 Pocket 待发里点「直接发送」。": "With a live connection to a running chat, new messages join the current turn. Turn this off to queue them. You can still choose Send now in Pocket’s outbox.",
   "阅读缓存": "Reading cache",
   "最多缓存会话": "Cache limit",
   "个": "conversations",

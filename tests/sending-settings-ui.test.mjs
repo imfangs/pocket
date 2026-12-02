@@ -22,7 +22,7 @@ test('settings show an accessible default-on native switch with the new-submissi
   const html = renderToStaticMarkup(createElement(SendingSettings));
   assert.match(html, /<button[^>]*type="button"[^>]*role="switch"[^>]*aria-checked="true"/);
   assert.match(html, /自动直接发送/);
-  assert.match(html, /支持时立即发送，否则排队。仅对新提交的消息生效。/);
+  assert.match(html, /能直连运行中的原会话时，新消息插入当前轮。关闭后忙时排队，仍可在 Pocket 待发里点「直接发送」。/);
   const controlId = html.match(/<button[^>]*id="([^"]+)"/)[1];
   assert.ok(html.includes(`for="${controlId}"`));
   assert.ok(html.includes(`aria-describedby="${controlId}-help"`));

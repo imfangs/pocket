@@ -19,6 +19,7 @@ import ThemeSwitch from "./ThemeSwitch";
 import BootSplash from "./BootSplash";
 import { api, invalidateAuthentication } from "./api";
 import { clearReadingCache, subscribeReadingCacheInvalidation } from "./readingCache";
+import { clearQueueReceiptJournal } from "./queueReceiptJournal";
 import { clearFeedbackDrafts } from "./feedbackClient";
 import { createAccessCheck } from "./accessCheck";
 import { holdReload, useReloadGuard } from "./updateSafety";
@@ -69,6 +70,7 @@ export default function AccessGate() {
   const visibilityPointer = useRef<{ start: number | null; end: number | null; direction: "forward" | "backward" | "none" | null } | null>(null);
   const cachePurge = useRef<ReturnType<typeof clearReadingCache> | null>(null);
   const purgeCache = () => {
+    clearQueueReceiptJournal(machine);
     if (machine) invalidateAuthentication(machine);
     const pending = Promise.all([clearReadingCache(machine ?? undefined), clearFeedbackDrafts(machine ?? undefined)])
       .then(([reading, feedbackCleared]) => ({ ...reading, invalidated: reading.invalidated && feedbackCleared }));

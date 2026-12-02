@@ -1,0 +1,199 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createQueueReceiptJournal, clearQueueReceiptJournal, queueReceiptTtlMs } from "../src/queueReceiptJournal.ts";
+import { queueFingerprint } from "../src/queueRequestIdentity.ts";
+
+const tid = "a5602bc0-04d9-4359-9632-9eaa7131f02e", tid2 = "41c0c030-feed-43f4-9756-da6018abf971";
+const a = "a705f6a3-6cc5-4361-a2ff-8a56965ca5b2", b = "a5e43bf0-1e3b-45d7-89c6-d69ec6aa52f0";
+const run = `alpha:source-a:${tid}`, tabKey = "pocket.codex-queue.pending.v1." + run;
+const hashA = "a".repeat(64), hashB = "b".repeat(64), manifest = hashA + "." + hashB;
+
+class MemoryStorage {
+  data = new Map();
+  get length() { return this.data.size; }
+  getItem(key) { return this.data.get(key) ?? null; }
+  key(i) { return [...this.data.keys()][i] ?? null; }
+  setItem(key, value) { this.data.set(key, value); }
+  removeItem(key) { this.data.delete(key); }
+}
+class Tab extends EventTarget {
+  constructor(shared, session = new MemoryStorage()) {
+    super(); this.localStorage = shared; this.sessionStorage = session;
+  }
+  storageEvent(key, storageArea = this.localStorage) {
+    const event = new Event("storage"); Object.assign(event, { key, storageArea }); this.dispatchEvent(event);
+  }
+}
+const journal = tab => createQueueReceiptJournal(run, "source-a", tab);
+
+test("text fingerprints survive independent tabs and restart without content; separate keys do not clobber another request", async () => {
+  const local = new MemoryStorage(), first = new Tab(local), second = new Tab(local);
+  const one = journal(first), two = journal(second);
+  const secretText = "original fixture that must remain on its owner";
+  const digest = await queueFingerprint(run, secretText, []);
+  one.remember(a, digest);
+  two.remember(b, hashB);
+  assert.equal(local.length, 2);
+  assert.equal(first.sessionStorage.length, 0);
+  assert.equal(second.sessionStorage.length, 0);
+  assert.equal(JSON.stringify([...local.data]).includes(secretText), false);
+  const restored = journal(new Tab(local));
+  assert.deepEqual(restored.read(), new Map([[a, digest], [b, hashB]]));
+  restored.forget(a);
+  assert.deepEqual(one.read(), new Map([[b, hashB]]));
+  assert.equal(two.read().has(a), false);
+});
+
+test("shared records require a trusted matching machine, source and thread", () => {
+  const shared = new MemoryStorage(), tab = new Tab(shared);
+  journal(tab).remember(a, hashA);
+  for (const [scope, source] of [[run, undefined], [run, "wrong-source"], [`alpha:unscoped:${tid}`, "unscoped"],
+      [`alpha:unknown:${tid}`, "unknown"], ["alpha:source-a:invalid-thread", "source-a"]]) {
+    const isolated = createQueueReceiptJournal(scope, source, tab);
+    assert.equal(isolated.read().size, 0);
+    isolated.remember(b, hashB);
+    assert.equal(shared.length, 1);
+    assert.equal(tab.sessionStorage.length, 0);
+  }
+  for (const [scope, source] of [[`beta:source-a:${tid}`, "source-a"], [`alpha:source-b:${tid}`, "source-b"],
+      [`alpha:source-a:${tid2}`, "source-a"]]) assert.equal(createQueueReceiptJournal(scope, source, tab).read().size, 0);
+});
+
+test("a reused UUID cannot replace the first fingerprint or create a conflicting fallback copy", () => {
+  const shared = new MemoryStorage(), tab = new Tab(shared), view = journal(tab);
+  view.remember(a, hashA);
+  view.remember(a, hashB);
+  assert.equal(view.read().get(a), hashA);
+  assert.equal(tab.sessionStorage.length, 0);
+  view.forget(a);
+  assert.equal(view.read().size, 0);
+});
+
+test("existing per-tab journal migrates only text; attachments keep the original per-tab journal", () => {
+  const shared = new MemoryStorage(), first = new Tab(shared), other = new Tab(shared);
+  first.sessionStorage.setItem(tabKey, JSON.stringify({[a]:hashA, [b]:manifest}));
+  const view = journal(first);
+  assert.deepEqual(view.read(), new Map([[a, hashA], [b, manifest]]));
+  assert.deepEqual(JSON.parse(first.sessionStorage.getItem(tabKey)), {[b]:manifest});
+  assert.deepEqual(journal(other).read(), new Map([[a, hashA]]));
+  view.forget(b);
+  view.remember(b, manifest);
+  assert.deepEqual(JSON.parse(first.sessionStorage.getItem(tabKey)), {[b]:manifest});
+  assert.equal(shared.length, 1);
+  assert.equal(JSON.stringify([...shared.data]).includes(manifest), false);
+});
+
+test("TTL and invalid rows clean up across sources without extending a pending fingerprint on read", t => {
+  const start = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis:["Date"], now:start });
+  const shared = new MemoryStorage(), tab = new Tab(shared), view = journal(tab);
+  view.remember(a, hashA);
+  const key = shared.key(0), raw = shared.getItem(key);
+  t.mock.timers.tick(queueReceiptTtlMs - 1);
+  view.remember(a, hashA);
+  assert.equal(view.read().get(a), hashA); assert.equal(shared.getItem(key), raw);
+  t.mock.timers.tick(1);
+  assert.equal(createQueueReceiptJournal(`alpha:source-b:${tid}`, "source-b", tab).read().size, 0);
+  assert.equal(shared.getItem(key), null);
+  shared.setItem(key, "malformed data");
+  assert.equal(view.read().size, 0); assert.equal(shared.getItem(key), null);
+  view.remember("invalid", hashA); view.remember(a, "body text"); assert.equal(shared.length, 0);
+});
+
+test("matching cross-tab storage events trigger re-reads and unrelated source or session events stay quiet", () => {
+  const shared = new MemoryStorage(), tab = new Tab(shared), view = journal(tab);
+  let reads = 0;
+  const unsub = view.subscribe(() => reads++);
+  view.remember(a, hashA);
+  const key = shared.key(0);
+  tab.storageEvent(key, tab.sessionStorage); tab.storageEvent("another-key");
+  assert.equal(reads, 0);
+  tab.storageEvent(key); tab.storageEvent(null);
+  const other = createQueueReceiptJournal(`alpha:source-b:${tid}`, "source-b", tab);
+  other.remember(b, hashB); tab.storageEvent(shared.key(1)); assert.equal(reads, 2);
+  unsub(); tab.storageEvent(key); assert.equal(reads, 2);
+});
+
+test("machine logout invalidates old views and dormant legacy plaintext without clearing another machine or attachment recovery", () => {
+  const shared = new MemoryStorage(), one = new Tab(shared), sleeping = new Tab(shared);
+  const view = journal(one), old = journal(sleeping), beta = createQueueReceiptJournal(`beta:source-a:${tid}`, "source-a", one);
+  view.remember(a, hashA); beta.remember(a, hashB);
+  sleeping.sessionStorage.setItem(tabKey, JSON.stringify({[a]:hashA,[b]:manifest}));
+  clearQueueReceiptJournal(null, one);
+  assert.equal(view.read().get(a), hashA);
+  clearQueueReceiptJournal("alpha", one);
+  old.remember(a, hashA);
+  assert.equal(old.read().has(a), false);
+  const fresh = journal(sleeping);
+  assert.deepEqual(fresh.read(), new Map([[b,manifest]]));
+  fresh.remember(a, hashB); old.forget(a);
+  assert.equal(journal(one).read().get(a), hashB);
+  assert.equal(beta.read().get(a), hashB);
+});
+
+test("denied local storage falls back to bounded same-tab text recovery and remains clearable", t => {
+  t.mock.timers.enable({apis:["Date"],now:Date.UTC(2026,0,1)});
+  const tab = new Tab(null); Object.defineProperty(tab, "localStorage", { get() { throw new Error("blocked"); } });
+  const view = journal(tab);
+  view.remember(a, hashA); assert.equal(journal(tab).read().get(a), hashA);
+  t.mock.timers.tick(queueReceiptTtlMs);
+  assert.equal(view.read().size, 0);
+  view.remember(b, hashB);
+  clearQueueReceiptJournal("alpha", tab); view.remember(b, hashB);
+  assert.equal(journal(tab).read().size, 0);
+});
+
+test("an unverified cached source preserves its own runtime identity without reading or altering trusted text", () => {
+  const shared = new MemoryStorage(), tab = new Tab(shared), old = journal(tab);
+  old.remember(a, hashA);
+  tab.sessionStorage.setItem(tabKey, JSON.stringify({[a]:hashA}));
+  const cached = createQueueReceiptJournal(run, undefined, tab);
+  assert.equal(cached.read().size, 0);
+  cached.remember(b, hashB); assert.deepEqual(cached.read(), new Map([[b,hashB]]));
+  cached.forget(a); assert.deepEqual(JSON.parse(tab.sessionStorage.getItem(tabKey)), {[a]:hashA});
+  assert.equal(journal(new Tab(shared)).read().get(b), undefined);
+  assert.equal(createQueueReceiptJournal(run, undefined, tab).read().size, 0);
+  cached.forget(b); assert.equal(cached.read().size, 0);
+  cached.remember(b, hashB); clearQueueReceiptJournal("alpha", tab);
+  cached.remember(a, hashA); assert.equal(cached.read().size, 0);
+});
+
+test("a legacy unscoped server keeps current-tab recovery only, including identities from the old session format", () => {
+  const shared = new MemoryStorage(), tab = new Tab(shared), scope = `alpha:unscoped:${tid}`;
+  const key = "pocket.codex-queue.pending.v1." + scope;
+  tab.sessionStorage.setItem(key, JSON.stringify({[a]:hashA}));
+  const view = createQueueReceiptJournal(scope, undefined, tab);
+  view.remember(b, hashB);
+  assert.deepEqual(createQueueReceiptJournal(scope, undefined, tab).read(), new Map([[a,hashA],[b,hashB]]));
+  assert.equal(shared.length, 0);
+  assert.equal(createQueueReceiptJournal(scope, undefined, new Tab(shared)).read().size, 0);
+  view.forget(a); assert.equal(view.read().has(a), false);
+  clearQueueReceiptJournal("alpha", tab);
+  view.remember(a, hashA); assert.equal(view.read().size, 0);
+});
+
+test("fully blocked browser stores keep the original tab's pending request until confirmation or logout", () => {
+  const tab = new Tab(null, null);
+  const view = journal(tab);
+  view.remember(a, hashA);
+  assert.deepEqual(view.read(), new Map([[a,hashA]]));
+  assert.equal(journal(tab).read().size, 0);
+  view.forget(a); assert.equal(view.read().size, 0);
+  view.remember(a, hashA); clearQueueReceiptJournal("alpha", tab); view.remember(b, hashB);
+  assert.equal(view.read().size, 0);
+});
+
+test("logout cleanup preserves requests already written by a newly authenticated view", () => {
+  const shared = new MemoryStorage(), old = new Tab(shared), loggedIn = new Tab(shared);
+  journal(old).remember(a, hashA);
+  const set = shared.setItem.bind(shared);
+  let fresh;
+  shared.setItem = (key, value) => {
+    set(key, value);
+    if (key.startsWith("pocket.codex-queue.logout.") && !fresh) {
+      fresh = journal(loggedIn); fresh.remember(b, hashB);
+    }
+  };
+  clearQueueReceiptJournal("alpha", old);
+  assert.deepEqual(fresh.read(), new Map([[b,hashB]]));
+});
