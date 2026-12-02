@@ -8,11 +8,14 @@ export const nativeQueueLabels = {
 
 // A failed withdrawal settles that operation only. Keep the independent
 // delivery receipt readable until its original send is confirmed.
+export function showsOriginalReceipt(receipt?: DisplayWithdrawal) {
+  return !receipt || !receipt.unresolvedLocalAttemptId && !receipt.nativeDeleteConfirmed && receipt.code !== "already_consumed" &&
+    (receipt.status === "not_dispatched" || receipt.status === "not_removed");
+}
 export function OriginalReceiptAfterWithdrawal({ receipt, status, disabled, check }: {
   receipt?: DisplayWithdrawal; status?: keyof typeof nativeQueueLabels; disabled: boolean; check: () => void;
 }) {
-  if (!status || !receipt || receipt.unresolvedLocalAttemptId || receipt.nativeDeleteConfirmed || receipt.code === "already_consumed" ||
-      (receipt.status !== "not_dispatched" && receipt.status !== "not_removed")) return null;
+  if (!status || !receipt || !showsOriginalReceipt(receipt)) return null;
   return <>
     <span role="status">{t(nativeQueueLabels[status])}</span>
     {status !== "accepted" && status !== "rejected" &&

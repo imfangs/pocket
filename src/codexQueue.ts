@@ -12,6 +12,7 @@ const statuses = ["pending", "native_queued", "unknown", "accepted", "rejected"]
 export type CodexQueueReceipt = { requestId: string; text: string; status: typeof statuses[number]; turnId?: string; attachmentIds?: readonly string[];
   withdrawRevision?: number; withdrawal?: Withdrawal;
   openStatus?: "not_attempted" | "skipped" | "unknown" | "requested" };
+export type ManualReceiptCheck = "checking" | "pending" | "unknown" | "native_queued" | "missing" | "failed";
 const uuid = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
 const unsettled = (row: CodexQueueReceipt) => row.status === "unknown" || row.status === "pending";
 const terminal = (row: CodexQueueReceipt) => row.status === "accepted" || row.status === "rejected";
@@ -37,7 +38,7 @@ function createQueueView(threadId: string, scope: string, trustedReadingScope?: 
   const rows = new Map<string, CodexQueueReceipt>([...hashes.keys()].map(requestId => [requestId, { requestId, text: "", status: "unknown" }]));
   const drafts = new Map<string, () => void>();
   const knownContent = new Set<string>(), names = new Map<string, readonly string[]>();
-  const busy = new Set<string>(), failedChecks = new Set<string>(), listeners = new Set<() => void>();
+  const busy = new Set<string>(), manualChecks = new Map<string, ManualReceiptCheck>(), listeners = new Set<() => void>();
   const revisions = new Map<string, number>(), checks = new Map<string, number>();
   const settledAt = new Map<string, number>();
   let available = false, canSendAndOpen = false, discovery: Discovery = "checking", preparing = false;
@@ -46,10 +47,13 @@ function createQueueView(threadId: string, scope: string, trustedReadingScope?: 
   let canWithdrawOwnQueued = false;
   const withdrawable = new Map<string, number>();
   const snapshot = () => ({ needsReview: new Set(needsReview), available, canWithdrawOwnQueued, withdrawable:new Map(withdrawable), withdrawals:new Map(withdrawals.records), withdrawing:new Set(withdrawals.busy), canSendAndOpen, canSendAttachments, canReserveNativeAttachments, maxNativeImageBytes,
-    attachmentNames: new Map(names), discovery, preparing, items: [...rows.values()], busy: new Set(busy), failedChecks: new Set(failedChecks), settledAt: new Map(settledAt) });
+    attachmentNames: new Map(names), discovery, preparing, items: [...rows.values()], busy: new Set(busy), manualChecks: new Map(manualChecks), settledAt: new Map(settledAt) });
   let state = snapshot();
   const emit = () => { state = snapshot(); listeners.forEach(fn => fn()); };
   const put = (row: CodexQueueReceipt) => {
+    const lastCheck = manualChecks.get(row.requestId);
+    if (rows.get(row.requestId)?.status !== row.status || row.withdrawal?.status === "withdrawn" ||
+        lastCheck === "missing" || lastCheck === "failed") manualChecks.delete(row.requestId);
     if (row.withdrawal) withdrawals.adopt(row.withdrawal,"original");
     knownContent.add(row.requestId);
     rows.set(row.requestId, row);
@@ -86,7 +90,7 @@ function createQueueView(threadId: string, scope: string, trustedReadingScope?: 
   const finishReview = (id: string) => {
     const row = rows.get(id);
     if (!needsReview.has(id) || !row || !["accepted", "native_queued"].includes(row.status)) return;
-    remember(id); settledAt.delete(id); emit();
+    remember(id); settledAt.delete(id); manualChecks.delete(id); emit();
   };
   const matches = (row: CodexQueueReceipt, expected?: CodexQueueReceipt) => !expected ||
     (row.requestId === expected.requestId && (!knownContent.has(expected.requestId) ||
@@ -108,7 +112,6 @@ function createQueueView(threadId: string, scope: string, trustedReadingScope?: 
     if (signal?.aborted || rows.get(row.requestId) !== previous) return false;
     if (previous && previous.status !== row.status && (row.status === "accepted" || row.status === "rejected")) settledAt.set(row.requestId, Date.now());
     put(!row.text && (terminal(row) || row.withdrawal?.status === "withdrawn") && previous?.text ? { ...row, text: previous.text } : row);
-    failedChecks.delete(row.requestId);
     if (!unsettled(row)) {
       if (row.status !== "rejected") drafts.get(row.requestId)?.();
       drafts.delete(row.requestId);
@@ -122,14 +125,23 @@ function createQueueView(threadId: string, scope: string, trustedReadingScope?: 
   const receiptReads = new Map<string, { deep: boolean; done: Promise<void> }>();
   const readReceipt = async (expected: CodexQueueReceipt, signal: AbortSignal, deep: boolean) => {
     const id = expected.requestId;
-    busy.add(id); failedChecks.delete(id); emit();
+    // Only explicit original-message checks announce progress on this receipt.
+    if (deep) manualChecks.set(id, "checking");
+    busy.add(id); emit();
     try {
       const row = await api<CodexQueueReceipt>(`${path}/${id}${deep ? "?depth=deep" : ""}`, "GET", undefined, { signal });
       if (signal.aborted) return;
       if (!validReceipt(row) || !matches(row, expected) || !await adopt(row,signal)) throw Error();
       setWithdrawalRevision(row);
-    } catch { if (!signal.aborted) failedChecks.add(id); }
-    finally { receiptReads.delete(id); busy.delete(id); emit(); }
+      if (deep && row.withdrawal?.status !== "withdrawn" &&
+          (row.status === "unknown" || row.status === "pending" || row.status === "native_queued"))
+        manualChecks.set(id, row.status);
+    } catch (error) {
+      if (deep && !signal.aborted) manualChecks.set(id, (error as { status?: number })?.status === 404 ? "missing" : "failed");
+    } finally {
+      if (deep && manualChecks.get(id) === "checking") manualChecks.delete(id);
+      receiptReads.delete(id); busy.delete(id); emit();
+    }
   };
   const check = async (expected: CodexQueueReceipt, signal: AbortSignal, deep = false): Promise<void> => {
     const id = expected.requestId;

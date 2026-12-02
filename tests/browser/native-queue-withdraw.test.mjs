@@ -7,6 +7,61 @@ const turnId='a7100000-0000-4000-8000-000000000032';
 const offline={source:'rollout',runtime:'unavailable',canSend:false,canAttemptSend:false};
 const text='Original queued input';
 for (const engine of engines) {
+  test(`${engine}: explicitly checking a receipt announces the result only on that message`, { timeout: 30000 }, async t => {
+    const h = await createHarness(engine, { width: 390 });
+    t.after(() => h.close());
+    h.patchHistory(ids.regular, offline);
+    const second = 'a7100000-0000-4000-8000-000000000033';
+    const withdrawal = { originalRequestId: original, operationId: 'b9000000-0000-4000-8000-000000000001',
+      status: 'not_dispatched', code: 'queue_unverified', expectedRevision: 1 };
+    const first = { requestId: original, text, status: 'unknown', withdrawal };
+    const other = { requestId: second, text: 'Another original message', status: 'native_queued' };
+    const manualReads = [];
+    let release, started, fail = false, seenPassive;
+    const passiveRead = new Promise(resolve => { seenPassive = resolve; });
+    await h.route('**/codex-queue**', async route => {
+      assert.equal(route.request().method(), 'GET');
+      const url = new URL(route.request().url());
+      if (url.pathname.endsWith('/codex-queue'))
+        return route.fulfill({ json: { available: true, canWithdrawOwnQueued: true, items: [first, other] } });
+      const id = url.pathname.split('/').at(-1);
+      assert.ok([original, second].includes(id));
+      if (url.searchParams.get('depth') === 'deep') {
+        manualReads.push(id);
+        await new Promise(resolve => { release = resolve; started(); });
+        if (fail) return route.fulfill({ status: 503, json: { error: 'Temporary outage' } });
+      } else seenPassive();
+      return route.fulfill({ json: id === original ? first : other });
+    });
+    const page = await h.open();
+    const card = page.locator(`[data-codex-request="${original}"]`), otherCard = page.locator(`[data-codex-request="${second}"]`);
+    const note = row => row.locator('small[role="status"][aria-atomic="true"]');
+    const draft = page.getByRole('textbox', { name: '发送消息', exact: true });
+    await draft.fill('An independent unsent draft');
+    await card.getByText('未提交撤回', { exact: true }).waitFor();
+    await passiveRead;
+    assert.equal(await note(card).textContent(), '');
+    assert.equal(await note(otherCard).textContent(), '');
+    async function check(row, name, outcome) {
+      const requestStarted = new Promise(resolve => { started = resolve; });
+      await row.getByRole('button', { name, exact: true }).click();
+      await requestStarted;
+      await note(row).filter({ hasText: '正在核对原消息…' }).waitFor();
+      release();
+      await note(row).filter({ hasText: outcome }).waitFor();
+    }
+    await check(card, '核对原消息', '已核对，仍无法确认原会话是否收到这条消息。');
+    assert.equal(await note(otherCard).textContent(), '');
+    fail = true;
+    await check(card, '核对原消息', '这次未能核对回执，可以重试。');
+    fail = false;
+    await check(otherCard, '核对状态', '已核对，已有入队回执，原会话是否收到仍待确认。');
+    assert.deepEqual(manualReads, [original, original, second]);
+    assert.equal(await draft.inputValue(), 'An independent unsent draft');
+    assert.equal(h.calls.filter(call => call.method !== 'GET' && !call.path.endsWith('/sync')).length, 0);
+    assert.deepEqual(h.errors, []); assert.deepEqual(h.unexpected, []);
+  });
+
   test(`${engine}: a failed withdrawal leaves the original send independently checkable on its card`, { timeout: 30000 }, async t => {
     const h = await createHarness(engine, { width: 390 });
     t.after(() => h.close());
