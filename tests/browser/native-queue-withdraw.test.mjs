@@ -7,6 +7,45 @@ const turnId='a7100000-0000-4000-8000-000000000032';
 const offline={source:'rollout',runtime:'unavailable',canSend:false,canAttemptSend:false};
 const text='Original queued input';
 for (const engine of engines) {
+  test(`${engine}: a failed withdrawal leaves the original send independently checkable on its card`, { timeout: 30000 }, async t => {
+    const h = await createHarness(engine, { width: 390 });
+    t.after(() => h.close());
+    h.patchHistory(ids.regular, offline);
+    const base = `/api/tasks/${ids.regular}/codex-queue`;
+    const withdrawal = { originalRequestId: original, operationId: 'b9000000-0000-4000-8000-000000000001',
+      status: 'not_dispatched', code: 'queue_unverified', expectedRevision: 1 };
+    const originalReads = [];
+    let accepted = false;
+    await h.route('**/codex-queue**', route => {
+      const req = route.request(), url = new URL(req.url());
+      assert.equal(req.method(), 'GET');
+      if (url.pathname !== base) {
+        assert.equal(url.pathname, base + '/' + original);
+        originalReads.push(url.search);
+        accepted ||= url.searchParams.get('depth') === 'deep';
+      }
+      const row = { requestId: original, text, withdrawal, status: accepted ? 'accepted' : 'unknown', ...(accepted ? { turnId } : {}) };
+      return route.fulfill({ json: url.pathname === base ? { available: true, canWithdrawOwnQueued: true, items: [row] } : row });
+    });
+
+    const page = await h.open(), row = page.locator(`[data-codex-request="${original}"]`);
+    await row.getByText('未提交撤回', { exact: true }).waitFor();
+    await row.getByText('Codex 队列回执待核对', { exact: true }).waitFor();
+    const check = row.getByRole('button', { name: '核对原消息', exact: true });
+    const events = [];
+    page.on('request', request => {
+      if (request.method() !== 'GET') events.push(request.method() + ' ' + new URL(request.url()).pathname);
+    });
+    await check.click();
+    await row.getByText('原会话已接收', { exact: true }).waitFor();
+    assert.equal(await row.getByText('未提交撤回', { exact: true }).count(), 1);
+    assert.equal(await check.count(), 0);
+    assert.deepEqual(originalReads.filter(search => search === '?depth=deep'), ['?depth=deep']);
+    assert.deepEqual(events, []);
+    assert.deepEqual(h.errors, []);
+    assert.deepEqual(h.unexpected, []);
+  });
+
   test(`${engine}: native withdrawal keeps the draft, refuses a mismatched receipt and recovers the same operation across refresh`,{timeout:35000},async t=>{
     const h=await createHarness(engine,{width:390});t.after(()=>h.close());h.patchHistory(ids.regular,offline);
     const writes=[],reads=[];let allowRead=false;

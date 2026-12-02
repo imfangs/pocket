@@ -1,4 +1,4 @@
-import { QueueWithdrawalAction, withdrawalLabel, type WithdrawalFor } from "./QueueWithdrawalAction";
+import { OriginalReceiptAfterWithdrawal, QueueWithdrawalAction, withdrawalLabel, type WithdrawalFor } from "./QueueWithdrawalAction";
 import { AppIcon } from "./ui/AppIcon";
 import { t, useLocale } from "./i18n";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
@@ -110,10 +110,10 @@ export default function SubmittedQueryCards({ withdrawalFor, items, connecting, 
     try { await restore(item); } catch (error) { recordError(item, error); }
     finally { setRestoring(null); }
   };
-  const verify = async (item: SubmittedQuery) => {
+  const verify = async (item: SubmittedQuery, originalOnly = false) => {
     if (checking) return;
     setChecking(item.requestId); clearError(item.requestId);
-    try { if (uploadActions && pendingSubmittedUpload(item)) await uploadActions.check(item.requestId); else await check(item); }
+    try { if (!originalOnly && uploadActions && pendingSubmittedUpload(item)) await uploadActions.check(item.requestId); else await check(item); }
     catch (error) { recordError(item, error); }
     finally { setChecking(null); }
   };
@@ -172,6 +172,8 @@ export default function SubmittedQueryCards({ withdrawalFor, items, connecting, 
               {copied === item.requestId ? <span>{t("已复制")}</span> : <AppIcon icon={Copy} kind="action" aria-hidden="true" />}
             </button>}
             <QueueWithdrawalAction action={withdraw} />
+            <OriginalReceiptAfterWithdrawal receipt={withdraw?.receipt} status={item.nativeStatus}
+              disabled={disabled || !!checking || !!uploadBusy} check={() => void verify(item, true)} />
             {!withdraw?.receipt && <button type="button" disabled={disabled || !!checking || !!uploadBusy} title={item.status === "unknown" || uploadUnknown ? t("核对不会重复发送") : undefined}
               onClick={() => void verify(item)}>{checking === item.requestId ? t("正在核对…") : accepted ? t("刷新历史") : t("核对状态")}</button>}
           </div>

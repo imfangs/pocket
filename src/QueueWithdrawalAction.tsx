@@ -1,6 +1,25 @@
 import { t } from "./i18n";
 import { conflictingWithdrawal, unresolvedWithdrawal, type DisplayWithdrawal } from "./withdrawalReceipt";
 
+export const nativeQueueLabels = {
+  pending: "正在提交到 Codex 队列", native_queued: "已加入 Codex 队列，等待桌面接收",
+  unknown: "Codex 队列回执待核对", accepted: "原会话已接收", rejected: "未加入 Codex 队列",
+} as const;
+
+// A failed withdrawal settles that operation only. Keep the independent
+// delivery receipt readable until its original send is confirmed.
+export function OriginalReceiptAfterWithdrawal({ receipt, status, disabled, check }: {
+  receipt?: DisplayWithdrawal; status?: keyof typeof nativeQueueLabels; disabled: boolean; check: () => void;
+}) {
+  if (!status || !receipt || receipt.unresolvedLocalAttemptId || receipt.nativeDeleteConfirmed || receipt.code === "already_consumed" ||
+      (receipt.status !== "not_dispatched" && receipt.status !== "not_removed")) return null;
+  return <>
+    <span role="status">{t(nativeQueueLabels[status])}</span>
+    {status !== "accepted" && status !== "rejected" &&
+      <button type="button" disabled={disabled} onClick={check}>{t("核对原消息")}</button>}
+  </>;
+}
+
 export type WithdrawalAction = {
   receipt?: DisplayWithdrawal; canWithdraw: boolean; disabled: boolean; activate: () => void;
 };

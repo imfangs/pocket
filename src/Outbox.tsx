@@ -1,4 +1,4 @@
-import { QueueWithdrawalAction, withdrawalLabel, type WithdrawalFor } from "./QueueWithdrawalAction";
+import { OriginalReceiptAfterWithdrawal, QueueWithdrawalAction, withdrawalLabel, type WithdrawalFor } from "./QueueWithdrawalAction";
 import { t, useLocale } from "./i18n";
 import AutoTextarea from "./AutoTextarea";
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
@@ -136,7 +136,7 @@ export default function Outbox({ withdrawalFor, threadId, items, paused, disable
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
   }, [editing]);
-  const act = async (item: QueuedMessage, action: Action) => {
+  const act = async (item: QueuedMessage, action: Action, originalOnly = false) => {
     if (busy) return;
     if (pendingSubmittedUpload(item) && ["send", "edit", "save"].includes(action)) return;
     const release = holdReload();
@@ -152,7 +152,7 @@ export default function Outbox({ withdrawalFor, threadId, items, paused, disable
       const base = `/api/tasks/${threadId}/outbox/${item.id}`;
       const expectedRevision = editing?.id === item.id ? editing.revision : item.revision;
       if (action === "check") {
-        if (uploadActions && (uploadActions.owns?.(item.id) || pendingSubmittedUpload(item))) {
+        if (!originalOnly && uploadActions && (uploadActions.owns?.(item.id) || pendingSubmittedUpload(item))) {
           await uploadActions.check(item.id);
           if (currentView()) await refresh();
           return;
@@ -296,6 +296,8 @@ export default function Outbox({ withdrawalFor, threadId, items, paused, disable
               item.status === "editing" ? editing?.id === item.id ? t("编辑中，已暂停发送") : t("已暂停") :
               item.status === "rejected" ? t("发送未完成，可编辑后重试") : paused ? t("已暂停") : t("排队中"))}</small>
             <QueueWithdrawalAction action={withdraw} />
+            <OriginalReceiptAfterWithdrawal receipt={withdraw?.receipt} status={item.nativeStatus}
+              disabled={!!busy || disabled} check={() => void act(item, "check", true)} />
             {editing?.id === item.id ? <>
               <button disabled={!!busy || disabled || (!text.trim() && !item.attachments?.length)} onClick={() => void act(item, "save")}>{paused ? t("保存并保持暂停") : t("保存并排队")}</button>
               <button disabled={!!busy} onClick={() => discardEdit(item)}>{t("放弃修改")}</button>

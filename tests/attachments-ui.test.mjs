@@ -115,6 +115,35 @@ test('submitted and queued attachment-only messages retain both attachments inde
   assert.doesNotMatch(renderSubmitted('unknown'), /复制已提交消息/);
 });
 
+test('attachment cards keep failed withdrawal and original delivery receipts independently readable', () => {
+  const entry = { ...submission('unknown'), id: 'submitted-one', revision: 0, nativeDelivery: 'queue-and-open', nativeStatus: 'unknown' };
+  function renderBoth(receipt, nativeStatus = 'unknown') {
+    const props = { items: [{ ...entry, nativeStatus }], disabled: false,
+      withdrawalFor: () => ({ receipt, canWithdraw: false, disabled: false, activate() {} }) };
+    return [render(Submitted, { ...props, connecting: false, paused: false, check() {}, dismiss() {} }),
+      render(Outbox, { ...props, threadId, allowSend: true, refresh() {}, drafts: new Map() })];
+  }
+  const notDispatched = { status: 'not_dispatched', code: 'queue_unverified' };
+  for (const receipt of [notDispatched, { status: 'not_removed', code: 'not_found' }]) {
+    for (const html of renderBoth(receipt)) {
+      assert.match(html, receipt.status === 'not_dispatched' ? /未提交撤回/ : /未撤回/);
+      assert.match(html, /Codex 队列回执待核对/);
+      assert.deepEqual(buttons(html).filter(button => button.text === '核对原消息'), [{ text: '核对原消息', disabled: false }]);
+    }
+    for (const [status, label] of [['accepted', '原会话已接收'], ['rejected', '未加入 Codex 队列']]) {
+      for (const html of renderBoth(receipt, status)) {
+        assert.ok(html.includes(label));
+        assert.doesNotMatch(html, /核对原消息/);
+      }
+    }
+  }
+  for (const receipt of [{ status: 'pending' }, { status: 'unknown' }, { status: 'withdrawn' },
+    { status: 'not_removed', code: 'already_consumed' }, { ...notDispatched, nativeDeleteConfirmed: true },
+    { ...notDispatched, unresolvedLocalAttemptId: 'another-attempt' }]) {
+    for (const html of renderBoth(receipt)) assert.doesNotMatch(html, /核对原消息/);
+  }
+});
+
 test('only definitely rejected or missing submissions expose re-edit while unknown outcomes retain verification', () => {
   for (const status of ['rejected', 'not_found']) assert.match(renderSubmitted(status), />重新编辑<\/button>/);
   for (const status of ['unknown', 'pending', 'accepted', 'queued', 'cancelled']) assert.doesNotMatch(renderSubmitted(status), />重新编辑<\/button>/);

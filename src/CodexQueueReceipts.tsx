@@ -1,13 +1,9 @@
-import { QueueWithdrawalAction, withdrawalLabel, type WithdrawalFor } from "./QueueWithdrawalAction";
+import { OriginalReceiptAfterWithdrawal, nativeQueueLabels, QueueWithdrawalAction, withdrawalLabel, type WithdrawalFor } from "./QueueWithdrawalAction";
 import { useEffect, useState } from "react";
 import { t } from "./i18n";
 import type { Message } from "./conversationFeed";
 import { sameQueueFiles, type CodexQueueReceipt } from "./codexQueue";
 
-const labels = {
-  pending: "正在提交到 Codex 队列", native_queued: "已加入 Codex 队列，等待桌面接收",
-  unknown: "Codex 队列回执待核对", accepted: "原会话已接收", rejected: "未加入 Codex 队列",
-} as const;
 const feedbackMs = 10000;
 export function CodexQueueReceipts({ withdrawalFor, items, messages, attachmentNames, busy, failedChecks, settledAt, needsReview, finishReview, online, canOpenOnMac, check }: {
   withdrawalFor?: WithdrawalFor; needsReview: ReadonlySet<string>; finishReview: (id: string) => void;
@@ -43,8 +39,10 @@ export function CodexQueueReceipts({ withdrawalFor, items, messages, attachmentN
       {!!item.attachmentIds?.length && <small dir="auto">{attachmentNames.has(item.requestId)
         ? t("发送到 Codex 的附件 · {{names}}", {names:attachmentNames.get(item.requestId)!.join("、")})
         : t("发送到 Codex 的附件 · {{count}} 个", {count:item.attachmentIds.length})}</small>}
-      <div><span role="status">{withdrawalLabel(withdraw?.receipt) ?? t(labels[item.status])}</span>
+      <div><span role="status">{withdrawalLabel(withdraw?.receipt) ?? t(nativeQueueLabels[item.status])}</span>
         <QueueWithdrawalAction action={withdraw} />
+        <OriginalReceiptAfterWithdrawal receipt={withdraw?.receipt} status={item.status}
+          disabled={!online || busy.has(item.requestId)} check={() => void check(item)} />
         {needsReview.has(item.requestId) && (item.status === "accepted" || item.status === "native_queued") &&
           <button type="button" onClick={() => finishReview(item.requestId)}>{t("完成核对")}</button>}
         {!withdraw?.receipt && item.status !== "accepted" && item.status !== "rejected" && <button type="button" disabled={!online || busy.has(item.requestId)}

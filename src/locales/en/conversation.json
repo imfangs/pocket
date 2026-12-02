@@ -9,6 +9,7 @@
   "未提交撤回": "Withdrawal not submitted",
   "未撤回": "Not withdrawn",
   "核对撤回": "Check withdrawal",
+  "核对原消息": "Check original message",
   "图片合计超过此 Mac 的发送上限，可取消后分开发送。": "The images exceed this Mac’s delivery limit. Cancel and send them in smaller groups.",
   "已找到原附件提交，等待更新。": "Found the original file submission. Waiting for an update.",
   "附件和消息一起送入原会话。忙时排队，本轮完成后自动续发。": "Files and text go to the original chat together. If it is busy, they run automatically after the current turn completes.",
