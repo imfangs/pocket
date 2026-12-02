@@ -43,7 +43,7 @@ import { usePocketFeedback } from "./PocketFeedback";
 import { filterThreads, preserveOpenThread } from "./model";
 import { UNASSIGNED_PROJECT } from "./projectNavigation";
 import { readPocketActivity, recordPocketVisit, rememberPocketCreations, savePocketActivity } from "./pocketActivity";
-import type { Catalog, Thread, View } from "./types";
+import type { ActivityFilter, Catalog, Thread, View } from "./types";
 import NewConversationDialog, { type NewConversationInput } from "./NewConversationDialog";
 import { startUsageAnalytics } from "./usageAnalytics";
 import { createSubmittedQueryStore, seedSubmittedQuery, visibleSubmittedQueries } from "./submittedQueries";
@@ -514,7 +514,7 @@ export default function App({
   useLayoutEffect(() => { if (!catalogFromDisk) pocketReadState.observeCatalog(catalog.threads, pocketReadScope); }, [catalog.threads, pocketReadScope, catalogFromDisk]);
   const runtimeKnown = !taskStatuses.runtimeLoading && !taskStatuses.runtimeUnavailable;
   const runtimeStates = runtimeKnown ? taskStatuses.runtimeStates : undefined;
-  const listRuntimeStates = taskStatuses.listRuntimeStates;
+  const { listRuntimeStates, listCachedRunningIds } = taskStatuses;
   const listRuntimeKnown = !taskStatuses.listRuntimeLoading && !taskStatuses.listRuntimeUnavailable;
   const prefetchExcluded = useMemo(() => {
     const ids = new Set(catalog.excludedThreadIds);
@@ -537,20 +537,19 @@ export default function App({
     if (!loading && catalog.sourceInfo && !catalog.sourceError && project && project !== UNASSIGNED_PROJECT &&
       !catalog.projects.some(item => item.id === project && !item.separator)) setNavigation(previous => ({ ...previous, project: "" }));
   }, [catalog.projects, catalog.sourceInfo, catalog.sourceError, loading, project]);
-  const threads = useMemo(
-    () =>
-      filterThreads(
-        displayCatalog.threads,
-        scope,
-        query,
-        project,
-        sort,
-        listRuntimeStates,
-        { now: rankingTime, draftIds, pocketActivity },
-        activity,
-      ),
-    [displayCatalog, scope, activity, sort, query, project, listRuntimeStates, rankingTime, draftIds, pocketActivity],
-  );
+  const { threads, unconfirmedThreads, cachedRunningCount } = useMemo(() => {
+    const select = (source: readonly Thread[], filter: ActivityFilter) => filterThreads(source, scope, query, project,
+      sort, listRuntimeStates, { now: rankingTime, draftIds, pocketActivity }, filter);
+    // Only explicit unknowns in the current read qualify. A remembered active
+    // row already has its own place in the list, even during a weak connection.
+    const unknown = runtimeStates && scope !== "archived" && scope !== "hidden"
+      ? displayCatalog.threads.filter(thread => !thread.missing && !thread.separator &&
+          runtimeStates.get(thread.id) === "unknown" && listRuntimeStates.get(thread.id) === "unknown")
+      : [];
+    const cachedRunningCount = listCachedRunningIds.size && scope !== "archived" && scope !== "hidden"
+      ? select(displayCatalog.threads.filter(thread => listCachedRunningIds.has(thread.id)), "running").length : 0;
+    return { threads: select(displayCatalog.threads, activity), unconfirmedThreads: select(unknown, "all"), cachedRunningCount };
+  }, [displayCatalog.threads, scope, activity, sort, query, project, runtimeStates, listRuntimeStates, listCachedRunningIds, rankingTime, draftIds, pocketActivity]);
   const creationRows = taskOperations.creations.flatMap(operation => {
     const cue = creationCue(operation);
     if (!cue || cue.phase === "confirmed" && !recentCreationConfirmation(operation)) return [];
@@ -572,7 +571,8 @@ export default function App({
   const pendingCreationRows = showCreationArrival ? creationRows.filter(row => !row.thread) : [];
   const promotedThreads = showCreationArrival ? creationRows.flatMap(row => row.thread && !pocketHidden(row.thread) ? [row.thread] : []) : [];
   const promotedIds = new Set(promotedThreads.map(thread => thread.id));
-  const listThreads = [...promotedThreads, ...threads.filter(thread => !promotedIds.has(thread.id))];
+  const listThreads = [...promotedThreads, ...threads.filter(thread => !promotedIds.has(thread.id)),
+    ...(activity === "running" ? unconfirmedThreads : [])];
   const creationNoticeKey = (operation: TaskOperation) => JSON.stringify([operation.requestId, operation.status,
     operation.initialMessage?.status, taskOperations.errors[operation.requestId]]);
   const operationNotices = taskOperations.notices.filter(operation => operation.operation !== "create" ||
@@ -589,6 +589,21 @@ export default function App({
   const hasCatalog = catalogLoaded || catalog.threads.length > 0;
   const catalogReadError = catalogReading ? "" : readError || (catalog.sourceError ? "暂时无法更新，请稍后重试。" : "");
   const { unread: unreadCount, running: runningCount } = navigationActivityCounts(displayCatalog.threads, navigation, query, listRuntimeStates);
+  const currentRunningCount = runningCount - cachedRunningCount;
+  const countDetails = { running: currentRunningCount, cached: cachedRunningCount, unknown: unconfirmedThreads.length };
+  let runningCountHint: string | undefined;
+  if (unconfirmedThreads.length) {
+    runningCountHint = cachedRunningCount
+      ? tr("本次确认运行 {{running}} 个，上次运行 {{cached}} 个，另有 {{unknown}} 个状态待确认", countDetails)
+      : tr("运行中 {{running}} 个，另有 {{unknown}} 个状态待确认", countDetails);
+  } else if (cachedRunningCount) {
+    runningCountHint = currentRunningCount
+      ? tr("本次确认运行 {{running}} 个，上次运行 {{cached}} 个", countDetails) : tr("上次确认运行 {{cached}} 个", countDetails);
+  }
+  let runningCountLabel: string | number = listRuntimeKnown ? runningCount : "—";
+  if (unconfirmedThreads.length) runningCountLabel = currentRunningCount ? `${currentRunningCount}+` : "—";
+  const workspaceCount = !hasCatalog || activity === "unread" && !unreadKnown ? "—"
+    : activity === "running" ? runningCountLabel : listThreads.length + pendingCreationRows.length;
   const guard = async (action: () => Promise<void>) => {
     setError("");
     try {
@@ -757,9 +772,9 @@ export default function App({
               <AppIcon icon={Menu} kind="navigation" />
             </IconButton>
             <div className="heading">
-              <h1 title={title}>
+              <h1 title={title} aria-describedby={activity === "running" && runningCountHint ? "running-status-detail" : undefined}>
                 <NetworkTitle className="workspace-title" machine={currentMachineId()}>{title}</NetworkTitle>
-                <span className="workspace-count">{!hasCatalog || activity === "unread" && !unreadKnown || activity === "running" && !listRuntimeKnown ? "—" : listThreads.length + pendingCreationRows.length}</span>
+                <span className="workspace-count">{workspaceCount}</span>
               </h1>
             </div>
             <IconButton type="button"
@@ -793,17 +808,20 @@ export default function App({
           <div className="filter-row">
             <div className="activity-filters">
               {scope !== "archived" && scope !== "hidden" && ([
-                { activity: "unread", label: "未读", Icon: CircleDot, count: unreadKnown ? unreadCount : "—" },
-                { activity: "running", label: "运行中", Icon: CirclePlay, count: listRuntimeKnown ? runningCount : "—" },
+                { activity: "unread", label: "未读", Icon: CircleDot, count: unreadKnown ? unreadCount : "—", hint: undefined },
+                { activity: "running", label: "运行中", Icon: CirclePlay, count: runningCountLabel, hint: runningCountHint },
               ] as const).map(filter => (
                 <button key={filter.activity} className={`needs-input-toggle ${filter.activity}-toggle`}
                   data-inbox={activity === filter.activity} aria-pressed={activity === filter.activity}
-                  title={activity === filter.activity ? tr("取消{{label}}筛选", { label: tr(filter.label) }) : tr("查看{{label}}的会话", { label: tr(filter.label) })}
+                  aria-describedby={filter.hint ? "running-status-detail" : undefined}
+                  title={filter.hint || (activity === filter.activity
+                    ? tr("取消{{label}}筛选", { label: tr(filter.label) }) : tr("查看{{label}}的会话", { label: tr(filter.label) }))}
                   onClick={() => updateNavigation({ type: "activity", activity: filter.activity })}>
                   <AppIcon icon={filter.Icon} kind="auxiliary" aria-hidden="true" />
                   <span>{tr(filter.label)}</span><small>{filter.count}</small>
                 </button>
               ))}
+              {runningCountHint && <span hidden id="running-status-detail">{runningCountHint}</span>}
               {scope !== "archived" && scope !== "hidden" && <button className="needs-input-toggle priority-toggle"
                 data-inbox={scope === "priority"} aria-pressed={scope === "priority"}
                 aria-label={scope === "priority" ? tr("返回{{view}}", { view: navigationTitle(navigation.priorityReturn || { scope: "all", project: "" }, catalog.projects) }) : tr("查看 Pocket 关注的会话")}
@@ -898,6 +916,7 @@ export default function App({
                 onRefresh={() => void syncTasks().catch(() => {})}
                 draftIds={draftIds}
                 threads={listThreads}
+                unconfirmedStartId={activity === "running" ? unconfirmedThreads[0]?.id : undefined}
                 creationCues={creationCues}
                 projectScope={project}
                 selected={selected}

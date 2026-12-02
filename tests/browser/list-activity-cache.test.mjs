@@ -139,9 +139,17 @@ for (const engine of engines) {
     assert.equal(await row(page, ids.regular).locator('[data-state="running"]').count(), 0);
     release(); await page.waitForTimeout(80);
     assert.equal(await row(page, ids.regular).locator('[data-state="running"]').count(), 0);
-    assert.deepEqual(await counts(page), { unread: '2', running: '0' });
+    assert.deepEqual(await counts(page), { unread: '2', running: '—' });
+    await page.locator('.running-toggle').click();
+    const heading = page.getByRole('heading', { name: '状态待确认', exact: true });
+    await heading.waitFor();
+    await row(page, ids.regular).waitFor();
     await online(page, false);
-    assert.equal(await row(page, ids.regular).locator('[data-state="running"]').count(), 0);
+    await heading.waitFor({ state: 'detached' });
+    assert.equal(await row(page, ids.regular).count(), 0);
+    await online(page, true);
+    await heading.waitFor();
+    assert.equal(await row(page, ids.regular).count(), 1);
     readOnly(h);
   });
 

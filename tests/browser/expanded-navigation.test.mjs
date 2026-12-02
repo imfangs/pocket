@@ -44,7 +44,7 @@ async function directory(page, h, threads, runtimes = new Map(), projectRows = p
         active: threads.filter(thread => !thread.archived).length, total: threads.length, archived: 0,
         scope: 'synthetic', pocketRead: { available: true, scope: 'smoke-ged' } }, sourceError: null, csrfToken: 'synthetic-token' };
     } else if (request.method() === 'GET' && path.endsWith('/task-statuses')) {
-      data = { available: true, checkedAt: Date.now(), states: threads.map(thread => ({ threadId: thread.id,
+      data = { available: true, checkedAt: Date.now(), states: threads.filter(thread => runtimes.get(thread.id) !== null).map(thread => ({ threadId: thread.id,
         status: runtimes.get(thread.id) || 'idle', checkedAt: Date.now() })) };
     } else {
       const task = /\/tasks\/([^/]+)\/(history|transcript)$/.exec(path);
@@ -83,6 +83,107 @@ for (const engine of engines) for (const locale of ['zh-CN', 'en-US']) {
   const flow = (name, options, run) => test(`${engine}/${locale}: ${name}`, { timeout: 45000 }, () => runScenario({ engine,
     name: `${locale}: ${name}`, create: () => createHarness(engine, { width: 320, locale, ...options }), run,
     record: result => results.push(result) }));
+
+  flow('running filter keeps explicitly unconfirmed conversations reachable within project and search', { width: 390 }, async h => {
+    const page = await h.open(null);
+    h.seedThread(ids.regular, { title: 'Pocket status review' });
+    h.seedThread(ids.empty, { title: 'Pocket status release' });
+    const template = h.metadata(ids.empty);
+    const extra = (suffix, title, flags = {}) => ({ ...template, id: `a7100000-0000-4000-8000-0000000000${suffix}`, title, ...flags });
+    const hidden = extra('03', 'Pocket status hidden', { pocketHidden: true });
+    const otherProject = extra('04', 'Pocket status elsewhere', { projectId: 'second' });
+    const unobserved = extra('05', 'Pocket status never sampled');
+    const unrelated = extra('06', 'Different conversation');
+    const threads = [h.metadata(ids.regular), template, hidden, otherProject, unobserved, unrelated];
+    const runtimes = new Map([[ids.regular, 'unknown'], [ids.empty, 'idle'], [hidden.id, 'unknown'],
+      [otherProject.id, 'unknown'], [unobserved.id, null], [unrelated.id, 'unknown']]);
+    const calls = await directory(page, h, threads, runtimes);
+    await row(page, ids.regular).locator('[data-state="unknown"]').waitFor();
+    const heading = page.getByRole('heading', { name: locale === 'en-US' ? 'Unconfirmed' : '状态待确认', exact: true });
+    assert.equal(await heading.count(), 0);
+    await navigation(page, '[data-project-id="fixture"]');
+    await page.locator('.search-toggle').click();
+    await page.locator('.search-box input').fill('Pocket status');
+    await page.locator('.running-toggle').click();
+    await heading.waitFor();
+    const renderedIds = () => page.locator('.task-select[data-thread-id]').evaluateAll(nodes => nodes.map(node => node.dataset.threadId));
+    const runningCount = page.locator('.running-toggle small');
+    assert.equal(await runningCount.textContent(), '—');
+    assert.deepEqual(await renderedIds(), [ids.regular]);
+    assert.equal(await page.locator('.empty-list-actions').count(), 0);
+    await waitCount(page, '—');
+
+    runtimes.set(ids.empty, 'running');
+    await refresh(page);
+    await row(page, ids.empty).locator('[data-state="running"]').waitFor();
+    assert.deepEqual(await renderedIds(), [ids.empty, ids.regular]);
+    assert.equal(await runningCount.textContent(), '1+');
+    const countDescription = await page.locator('.running-toggle').getAttribute('aria-describedby');
+    assert.ok(countDescription);
+    assert.match(await page.locator(`[id="${countDescription}"]`).textContent(), locale === 'en-US'
+      ? /Running: 1.*unconfirmed: 1/i : /运行中 1 个.*1 个状态待确认/);
+    await waitCount(page, '1+');
+    assert.equal(await row(page, ids.regular).locator('[data-state="running"]').count(), 0);
+
+    runtimes.set(ids.regular, 'running');
+    await refresh(page);
+    await row(page, ids.regular).locator('[data-state="running"]').waitFor();
+    await heading.waitFor({ state: 'detached' });
+    assert.equal(await runningCount.textContent(), '2');
+
+    runtimes.set(ids.regular, 'idle');
+    await refresh(page);
+    await row(page, ids.regular).waitFor({ state: 'detached' });
+    assert.deepEqual(await renderedIds(), [ids.empty]);
+
+    runtimes.set(ids.regular, 'unknown');
+    await refresh(page);
+    await heading.waitFor();
+    await row(page, ids.regular).click();
+    await page.locator('.conversation-live').waitFor();
+    await page.getByText('已有的合成回复', { exact: true }).waitFor();
+    await page.locator('.inspector-title-trigger').filter({ hasText: 'Pocket status review' }).waitFor();
+    assert.ok(h.calls.some(call => call.method === 'GET' && call.path === `/api/tasks/${ids.regular}/history`));
+    readonlyCalls(h, calls);
+  });
+
+  flow('a cached running row cannot supply a current lower bound alongside unconfirmed rows', { width: 390 }, async h => {
+    const page = await h.open(null), toggle = page.locator('.running-toggle');
+    const previous = { ...h.metadata(ids.regular), title: 'Previously running' };
+    const unconfirmed = { ...h.metadata(ids.empty), title: 'Live review, unknown status' };
+    const current = { ...unconfirmed, id: 'a7100000-0000-4000-8000-000000000003', title: 'Live review, current status' };
+    const runtimes = new Map([[previous.id, 'running'], [unconfirmed.id, 'idle'], [current.id, 'idle']]);
+    const calls = await directory(page, h, [previous, unconfirmed, current], runtimes);
+    await row(page, current.id).waitFor();
+    await toggle.locator('small').filter({ hasText: /^1$/ }).waitFor();
+
+    runtimes.set(previous.id, 'unknown');
+    runtimes.set(unconfirmed.id, 'unknown');
+    await refresh(page);
+    await row(page, unconfirmed.id).locator('[data-state="unknown"]').waitFor();
+    await toggle.click();
+    await page.getByRole('heading', { name: locale === 'en-US' ? 'Unconfirmed' : '状态待确认', exact: true }).waitFor();
+    await row(page, previous.id).locator('[data-state="running"]').waitFor();
+    await row(page, unconfirmed.id).waitFor();
+    const description = async () => (await toggle.getAttribute('title')).match(/\d+/g)?.map(Number);
+    assert.equal(await toggle.locator('small').textContent(), '—');
+    await waitCount(page, '—');
+    assert.deepEqual(await description(), [0, 1, 1], 'current, last known, explicitly unconfirmed');
+
+    runtimes.set(current.id, 'running');
+    await refresh(page);
+    await row(page, current.id).locator('[data-state="running"]').waitFor();
+    assert.equal(await toggle.locator('small').textContent(), '1+');
+    await waitCount(page, '1+');
+    assert.deepEqual(await description(), [1, 1, 1]);
+
+    await page.locator('.search-toggle').click();
+    await page.locator('.search-box input').fill('Live review');
+    await row(page, previous.id).waitFor({ state: 'detached' });
+    assert.equal(await toggle.locator('small').textContent(), '1+');
+    assert.deepEqual(await description(), [1, 1], 'a cached row outside the search should not be reported');
+    readonlyCalls(h, calls);
+  });
 
   flow('project search expands with keyboard focus, then returns with query and sort intact', {}, async h => {
     const page = await h.open(null), threads = pair(h);

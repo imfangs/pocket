@@ -18,6 +18,7 @@ export function createListActivityCache(machine: string | null, scope?: string, 
   // fallback memory. Its per-row facts also survive a server-cache replay.
   let freshFacts = new Map<string, Observation>();
   let eligible = new Set<string>(), freshStates = new Map<string, TaskStatus>();
+  const carriedRunning = new Set<string>();
   let collectionAt = -Infinity, discardedThrough = -Infinity, collectionStale = false;
   const newer = (first?: Observation, second?: Observation) => !first ? second
     : !second || first.checkedAt >= second.checkedAt ? first : second;
@@ -53,15 +54,20 @@ export function createListActivityCache(machine: string | null, scope?: string, 
         discardedThrough = Math.max(discardedThrough, observation.checkedAt);
         freshFacts.delete(id);
       }
-      for (const id of freshStates.keys()) if (!eligible.has(id)) freshStates.delete(id);
+      for (const id of freshStates.keys()) if (!eligible.has(id)) { freshStates.delete(id); carriedRunning.delete(id); }
     },
     observe(value: TaskStatusResponse) {
       if (!enabled || !taskStatusMap(value)) return;
-      if (value.checkedAt < collectionAt) { collectionStale = true; return; }
+      if (value.checkedAt < collectionAt) {
+        collectionStale = true;
+        for (const [id, status] of freshStates) if (status === "running") carriedRunning.add(id);
+        return;
+      }
       collectionAt = value.checkedAt; collectionStale = false;
       const previousFacts = freshFacts, previousCache = new Map(observations), floor = discardedThrough;
       freshStates = new Map();
       freshFacts = new Map();
+      carriedRunning.clear();
       for (const row of value.states) {
         if (!eligible.has(row.threadId) || row.checkedAt <= 0 || row.checkedAt > value.checkedAt + 1000 ||
           value.checkedAt - row.checkedAt >= 30000) continue;
@@ -84,6 +90,7 @@ export function createListActivityCache(machine: string | null, scope?: string, 
           if (previous?.confirmed) {
             freshStates.set(row.threadId, previous.confirmed);
             freshFacts.set(row.threadId, previous);
+            if (previous.confirmed === "running") carriedRunning.add(row.threadId);
           }
           collectionStale = true;
         }
@@ -112,19 +119,22 @@ export function createListActivityCache(machine: string | null, scope?: string, 
       if (!status || !remember(threadId, status, history.checkedAt, discardedThrough,
         newer(observations.get(threadId), freshFacts.get(threadId)), latestTurnId ?? undefined)) return false;
       freshStates.set(threadId, status);
+      carriedRunning.delete(threadId);
       freshFacts.set(threadId, { checkedAt: history.checkedAt, confirmed: status, ...(latestTurnId ? { latestTurnId } : {}) });
       return true;
     },
     project(view: TaskStatusesView) {
       const fresh = !view.runtimeLoading && !view.runtimeUnavailable;
       const states = fresh ? new Map(enabled ? freshStates : view.runtimeStates) : new Map<string, TaskStatus>();
+      const listCachedRunningIds = new Set(fresh ? carriedRunning : []);
       let cachedActivity = false;
       if (enabled) for (const [id, observation] of observations) {
         if (observation.confirmed && observation.confirmed !== "idle" && (!states.has(id) || states.get(id) === "unknown")) {
           states.set(id, observation.confirmed); cachedActivity = true;
+          if (observation.confirmed === "running") listCachedRunningIds.add(id);
         }
       }
-      return { listRuntimeStates: states, listRuntimeStale: cachedActivity || view.runtimeUnavailable || fresh && collectionStale,
+      return { listRuntimeStates: states, listCachedRunningIds, listRuntimeStale: cachedActivity || view.runtimeUnavailable || fresh && collectionStale,
         listRuntimeCached: cachedActivity || fresh && collectionStale && states.size > 0,
         listRuntimeUnavailable: view.runtimeUnavailable && !cachedActivity,
         listRuntimeLoading: view.runtimeLoading && !cachedActivity };

@@ -6,8 +6,8 @@ import { bindRowSwipe, ROW_ACTION_WIDTH } from "./rowSwipe";
 import "./row-swipe.css";
 
 type RowAction = "priority" | "hidden";
-export default function SwipeTaskRow({ threadId, title, prioritized, hidden = false, className, children, open, disabled, pending, pendingAction = "priority", error, onPriority, onHidden, onOpenChange, onClaim, onDismissError }: {
-  threadId: string; title: string; prioritized: boolean; hidden?: boolean; className: string; children: ReactNode;
+export default function SwipeTaskRow({ threadId, title, prioritized, hidden = false, className, children, heading, open, disabled, pending, pendingAction = "priority", error, onPriority, onHidden, onOpenChange, onClaim, onDismissError }: {
+  threadId: string; title: string; prioritized: boolean; hidden?: boolean; className: string; children: ReactNode; heading?: ReactNode;
   open: boolean; disabled: boolean; pending: boolean; pendingAction?: RowAction; error?: string;
   onPriority?: (animate: boolean) => void; onHidden?: (animate: boolean) => void;
   onOpenChange: (open: boolean) => void; onClaim: () => void; onDismissError: () => void;
@@ -77,7 +77,7 @@ export default function SwipeTaskRow({ threadId, title, prioritized, hidden = fa
       {icon(kind)}
     </button>)}
   </div>;
-  if (!width) return <div role="listitem" data-row-motion-id={threadId} data-row-priority={prioritized}>{row}</div>;
+  if (!width) return <div role="listitem" data-row-motion-id={threadId} data-row-priority={prioritized}>{heading}{row}</div>;
   return <div className="task-row-swipe" role="listitem" data-row-motion-id={threadId} data-row-priority={prioritized} data-swipe-row-id={threadId} data-swipe-open={open || undefined} aria-busy={pending || undefined}
     onKeyDown={event => {
       if (event.key === "Escape" && open) {
@@ -86,6 +86,7 @@ export default function SwipeTaskRow({ threadId, title, prioritized, hidden = fa
         shortcuts.current[kind]?.focus({ preventScroll: true });
       }
     }}>
+    {heading}
     <div className="row-swipe-track" ref={track} data-swipe-enabled={!disabled}>
       <div className="row-swipe-actions" style={{ width }}>
         {actionTypes.map(kind => <button key={kind} ref={element => { actions.current[kind] = element; }} type="button" data-row-action={kind}

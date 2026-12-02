@@ -6,6 +6,13 @@
 .task-list-surface .row-status-slot > .task-state-badge { padding:0; border-radius:0; background:none; line-height:inherit; }
 .task-list-surface .row-secondary-states { display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap; }
 .task-list-surface [data-list-moving] { will-change:transform; }
+.task-list-heading {
+  margin:0;
+  padding:14px var(--page-gutter) 4px;
+  color:var(--muted);
+  font-size:var(--font-size-caption);
+  font-weight:600;
+}
 
 /* Keep status accents in the gutter and icons, leaving the reading surface quiet. */
 .task-list-surface { --row-pin-codex:var(--codex-pin); }

@@ -10,7 +10,7 @@ import {
   Clock,
   AlarmClockOff,
 } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { ActivityFilter, Thread, ThreadSort, View } from "./types";
 import { ago } from "./model";
 import { lastMessageTime, recentCreationExpiry } from "./threadTime";
@@ -28,6 +28,7 @@ import "./thread-automations.css";
 import "./creation-list.css";
 interface Props {
   threads: Thread[];
+  unconfirmedStartId?: string;
   projectScope?: string;
   selected: string | null;
   view: View;
@@ -67,9 +68,18 @@ export default function TaskList(p: Props) {
   const motion = useRef<ReturnType<typeof bindTaskListMotion> | null>(null);
   const scope = `${p.view}\0${p.projectScope || ""}\0${p.activity || "all"}\0${p.sort || "smart"}\0${p.query}`;
   const limit = limits.get(scope) ?? 80;
-  const [held, setHeld] = useState<{ scope: string; rows: Thread[] } | null>(null);
+  const [held, setHeld] = useState<{ scope: string; rows: Thread[]; unconfirmedStartId?: string;
+    runtimeStates?: ReadonlyMap<string, TaskStatus> } | null>(null);
   const currentRows = new Map(p.threads.map(thread => [thread.id, thread]));
-  const rows = held?.scope === scope ? heldListRows(p.threads, held.rows) : p.threads.slice(0, limit);
+  const activeHold = held?.scope === scope ? held : null;
+  const rows = activeHold ? heldListRows(p.threads, activeHold.rows) : p.threads.slice(0, limit);
+  const unconfirmedStartId = activeHold ? activeHold.unconfirmedStartId : p.unconfirmedStartId;
+  // Keep a pressed row in its displayed group until the gesture ends. Actions
+  // still check currentRows, so a thread that just left the filter cannot open.
+  const runtimeStates = activeHold && p.activity === "running" ? activeHold.runtimeStates
+    : p.runtimeUnavailable || p.runtimeLoading ? undefined : p.runtimeStates;
+  const unconfirmedIndex = unconfirmedStartId ? rows.findIndex(thread => thread.id === unconfirmedStartId) : -1;
+  const unconfirmedHeading = useId();
   const [, refreshCreationClock] = useState(0);
   const now = Date.now();
   const recentExpiries = rows.map(thread => recentCreationExpiry(thread, now)).filter((expiry): expiry is number => expiry !== null);
@@ -86,15 +96,18 @@ export default function TaskList(p: Props) {
       window.removeEventListener("pageshow", refresh);
     };
   }, [nextCreationExpiry]);
-  const latest = useRef({ scope, rows, currentRows });
-  latest.current = { scope, rows, currentRows };
+  const latest = useRef({ scope, rows, currentRows, unconfirmedStartId, runtimeStates });
+  latest.current = { scope, rows, currentRows, unconfirmedStartId, runtimeStates };
   const interaction = useRef<ReturnType<typeof bindListInteraction> | null>(null);
   useLayoutEffect(() => {
     if (!list.current) return;
     const control = bindListInteraction(list.current, {
       scope: () => latest.current.scope,
       current: id => latest.current.currentRows.has(id),
-      hold: () => setHeld({ scope: latest.current.scope, rows: latest.current.rows }),
+      hold: () => {
+        const { scope, rows, unconfirmedStartId, runtimeStates } = latest.current;
+        setHeld({ scope, rows, unconfirmedStartId, runtimeStates });
+      },
       release: () => setHeld(null),
     });
     interaction.current = control;
@@ -317,15 +330,17 @@ export default function TaskList(p: Props) {
         </div>
       ) : (
         <div className="task-list" role="list" aria-label={tr("会话列表")}>
-          {rows.map((t) => {
+          {rows.map((t, index) => {
             const inactive = !currentRows.has(t.id);
             const creation = inactive ? undefined : p.creationCues?.get(t.id);
             const creationPending = creation && creation.phase !== "confirmed" ? creation : undefined;
             const recentlyCreated = !inactive && (creation ? creation.phase === "confirmed" : recentCreationExpiry(t, now) !== null);
             const messageAt = lastMessageTime(t);
-            const runtime = p.runtimeUnavailable || p.runtimeLoading ? undefined : p.runtimeStates?.get(t.id);
+            const runtime = runtimeStates?.get(t.id);
             const presentation = threadListPresentation(t, p.draftIds?.has(t.id), runtime);
-            const states = presentation.secondaryStates.filter(state => state.key !== "archived" || p.view !== "archived");
+            const inUnconfirmedGroup = unconfirmedIndex >= 0 && index >= unconfirmedIndex && runtime === "unknown";
+            const states = presentation.secondaryStates.filter(state =>
+              !(state.key === "archived" && p.view === "archived" || state.key === "unknown" && inUnconfirmedGroup));
             const rowState = creationPending ? `creation-${creationPending.phase}` : presentation.primaryState?.key ?? states.find(state => state.key === "unread")?.key;
             const automations = t.automationSummary;
             const hasAutomations = !!automations && Number.isInteger(automations.count) && automations.count > 0;
@@ -344,6 +359,7 @@ export default function TaskList(p: Props) {
               <SwipeTaskRow
                 className={`task-row ${p.selected === t.id ? "is-selected" : ""} ${recentlyCreated ? "is-recently-created" : ""} ${creationPending ? `is-creation-${creationPending.phase}` : ""}`}
                 key={t.id}
+                heading={index === unconfirmedIndex && <h2 id={unconfirmedHeading} className="task-list-heading" data-running-section="unconfirmed">{tr("状态待确认")}</h2>}
                 threadId={t.id} title={t.title} prioritized={pocketPriority(t)} hidden={t.pocketHidden === true} open={openRowId === t.id}
                 disabled={inactive || p.busy || !!pendingId} pending={pendingId === t.id} pendingAction={pendingAction?.kind} error={actionErrors[t.id]}
                 onPriority={p.onPriority ? animate => void changePriority(t, animate) : undefined}
@@ -360,6 +376,7 @@ export default function TaskList(p: Props) {
                   disabled={inactive}
                   onClick={event => { if (!latest.current.currentRows.has(t.id)) return; setOpenRowId(null); p.onSelect(t.id, event.detail !== 0, inspectorEntryFromClick(event)); }}
                   aria-pressed={p.selected === t.id}
+                  aria-describedby={inUnconfirmedGroup ? unconfirmedHeading : undefined}
                   title={t.title}
                 >
                   {recentlyCreated && <span className="sr-only">{tr("5 分钟内新建，")}</span>}
