@@ -40,6 +40,66 @@ async function swipeBack(page){
 }
 const noWrites=h=>{assert.ok(h.calls.filter(c=>c.method!=='GET').every(c=>c.path==='/api/sync'));assert.deepEqual(h.errors,[]);assert.deepEqual(h.unexpected,[]);};
 for(const engine of engines){
+ test(`${engine}: an ordinary mobile list selection survives refresh and edge-back restores the list URL`, { timeout: 30000 }, async () => {
+   const h = await createHarness(engine, { width: 390 });
+   try {
+     const page = await h.open(null);
+     const initialLength = await page.evaluate(() => {
+       history.replaceState({ fixture: 'preserve' }, '', '?machine=ged&extra=synthetic#discard');
+       return history.length;
+     });
+     await page.locator(`.task-select[data-thread-id="${ids.empty}"]`).click();
+     await current(page, '合成空会话');
+     const expected = `?machine=ged&task=${ids.empty}`;
+     const url = new URL(page.url());
+     assert.equal(url.search, expected);
+     assert.equal(url.hash, '');
+     assert.deepEqual(await page.evaluate(() => [history.length, history.state]), [initialLength, { fixture: 'preserve' }]);
+     await page.reload();
+     await current(page, '合成空会话');
+     assert.equal(await page.evaluate(() => sessionStorage.getItem('pocket.pending-task')), null);
+     await swipeBack(page);
+     await page.locator('.inspector').waitFor({ state: 'detached' });
+     assert.equal(new URL(page.url()).search, '?machine=ged');
+     await page.reload();
+     await page.locator(`.task-select[data-thread-id="${ids.empty}"]`).waitFor();
+     assert.equal(await page.locator('.inspector').count(), 0);
+     noWrites(h);
+   } finally { await h.close(); }
+ });
+ test(`${engine}: a second-machine deep link follows the selected row across leaving, returning and authentication`, { timeout: 30000 }, async () => {
+   const h = await createHarness(engine, { width: 1280 });
+   try {
+     const machine = 'wandou', page = await h.open(ids.regular, machine);
+     const expected = `?machine=${machine}&task=${ids.empty}`;
+     await page.locator(`.task-select[data-thread-id="${ids.empty}"]`).click();
+     await current(page, h.metadata(ids.empty, machine).title);
+     assert.equal(new URL(page.url()).search, expected);
+     await page.goto('about:blank');
+     await page.goBack();
+     await page.reload();
+     await current(page, h.metadata(ids.empty, machine).title);
+
+     let authenticated = true;
+     const auth = route => route.fulfill({ status: 200, contentType: 'application/json',
+       headers: { 'X-Pocket-Machine': machine }, body: JSON.stringify({ authenticated }) });
+     await page.route('**/api/machines/wandou/auth/status', auth);
+     await page.route('**/api/machines/wandou/auth/logout', route => { authenticated = false; return auth(route); });
+     await page.route('**/api/machines/wandou/auth/login', route => { authenticated = true; return auth(route); });
+     await page.getByRole('button', { name: '设置', exact: true }).click();
+     await page.locator('.settings-logout-button').click();
+     await page.locator('.access-screen #passphrase').waitFor();
+     await page.reload();
+     await page.locator('.access-screen #passphrase').waitFor();
+     assert.equal(await page.locator('.inspector').count(), 0);
+     assert.equal(new URL(page.url()).search, expected);
+     await page.locator('#passphrase').fill('Synthetic route fixture');
+     await page.getByRole('button', { name: '进入 Pocket', exact: true }).click();
+     await current(page, h.metadata(ids.empty, machine).title);
+     assert.ok(h.calls.every(call => call.machine === machine));
+     noWrites(h);
+   } finally { await h.close(); }
+ });
  test(`${engine}: references build A B C back to B A then list, keeping drafts and reading offsets`,{timeout:30000},async()=>{
   const h=await createHarness(engine);try{
    h.patchHistory(ids.regular,{messages:[message('a-card',ref(ids.empty)+'\n\n'+('Earlier reading content.\n\n'.repeat(45)))]});

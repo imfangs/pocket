@@ -96,6 +96,16 @@ const empty: Catalog = {
   sourceInfo: null,
   sourceError: null,
 };
+function replaceReadingRoute(threadId: string | null) {
+  try {
+    const machine = currentMachineId();
+    if (!machine) return false;
+    const href = notificationRouteUrl(location.href, machine, threadId);
+    if (href !== location.href) history.replaceState(history.state, "", href);
+    return true;
+  } catch { return false; }
+}
+
 export default function App({
   appearanceActions,
   logoutAction,
@@ -187,25 +197,16 @@ export default function App({
     selectionRevision.current++;
     selectedRef.current = id;
     if (navigation === "push" && id) latestConversationStack.current.push(from, id);
+    // A reload should reopen the selection on its own Mac. References keep
+    // their existing in-page back stack rather than adding browser entries.
+    replaceReadingRoute(id);
     const owned = notificationRouteOwner.current;
     if (owned && id !== owned.id) {
       // Explicitly choosing the already-selected row is still a new intent.
       // React may skip a same-value state update, so revoke the old route here.
-      try {
-        const machine = currentMachineId();
-        if (machine) history.replaceState(history.state, "", notificationRouteUrl(location.href, machine, id));
-      } catch {}
       notificationRouteOwner.current = null;
       notificationTarget.current = null;
       try { clearNotificationTarget(sessionStorage); } catch {}
-    }
-    if (navigation === "back") {
-      // Reference navigation owns a durable URL, including the final return
-      // to the list after a previous back already released route ownership.
-      try {
-        const machine = currentMachineId();
-        if (machine) history.replaceState(history.state, "", notificationRouteUrl(location.href, machine, id));
-      } catch {}
     }
     setEntryOrigin(origin);
     setAnimateSelection(!!id && animate);
@@ -225,13 +226,9 @@ export default function App({
     });
   }, []);
   const pinNotificationRoute = (id: string) => {
-    try {
-      const machine = currentMachineId();
-      if (!machine) return false;
-      history.replaceState(history.state, "", notificationRouteUrl(location.href, machine, id));
-      notificationRouteOwner.current = { id, selection: selectionRevision.current };
-      return true;
-    } catch { return false; }
+    if (!replaceReadingRoute(id)) return false;
+    notificationRouteOwner.current = { id, selection: selectionRevision.current };
+    return true;
   };
   useEffect(() => {
     setCatalog(current => current);
@@ -655,10 +652,7 @@ export default function App({
       // system notification it must not enter the same ID in a new scope.
       notificationTarget.current = null; notificationRouteOwner.current = null;
       try { clearNotificationTarget(sessionStorage); } catch {}
-      try {
-        const machine = currentMachineId();
-        if (machine) history.replaceState(history.state, "", notificationRouteUrl(location.href, machine, selectedRef.current));
-      } catch {}
+      replaceReadingRoute(selectedRef.current);
     } else if (!catalog.sourceError && catalog.threads.some(thread => thread.id === pending.id)) {
       notificationTarget.current = null;
       setSelected(pending.id, false, pending.origin, pending.stack === latestConversationStack.current ? "push" : "root"); setMobile(false);
