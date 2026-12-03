@@ -175,3 +175,81 @@ for (const engine of engines) {
     readOnly(h);
   });
 }
+
+for (const engine of engines) {
+  test(`${engine}: recent activity on the original turn appears in the running list and detail, then clears on completion`, async t => {
+    const h = await createHarness(engine);
+    t.after(() => h.close());
+    const turnId = 'd4100000-0000-4000-8000-000000000081';
+    const at = Date.now() - 110000;
+    let done = false, batchEnded = false;
+    const setDetail = () => {
+      const recordedTurn = done ? { turnId, status: 'completed', at: Date.now() - 100 } : { turnId, status: 'activity', at, action: 'tool' };
+      h.patchHistory(ids.regular, { source: 'rollout', runtime: 'unavailable', canSend: false, canStop: false, activeTurnId: null, recordedTurn });
+      h.patchTranscript(ids.regular, { recordedTurn });
+    };
+    setDetail();
+    await h.route('**/task-statuses*', route => {
+      const checkedAt = Date.now();
+      return route.fulfill({ json: { available: true, checkedAt, states: [
+        { threadId: ids.regular, status: batchEnded ? 'idle' : 'unknown', checkedAt, latestTurnId: turnId, statusSource: 'rollout',
+          ...(batchEnded ? {} : { recentActivityAt: at }) },
+        { threadId: ids.empty, status: 'unknown', checkedAt },
+      ] } });
+    });
+    const page = await h.open(null), item = row(page, ids.regular);
+    const active = item.locator('[data-state="recent_activity"]');
+    await active.waitFor();
+    assert.match(await active.textContent(), /运行中.*活动/);
+    await page.locator('.running-toggle').click();
+    await active.waitFor();
+    assert.equal((await counts(page)).running, '1+');
+    assert.deepEqual(await order(page), [ids.regular, ids.empty]);
+    await item.click();
+    const detail = page.locator('.recorded-turn-status');
+    await detail.getByText(/运行中.*活动/).waitFor();
+    assert.equal(await detail.locator('time').getAttribute('datetime'), new Date(at).toISOString());
+    assert.equal(await page.locator('.conversation-working-dots:visible,.stop-execution button:visible').count(), 0);
+    done = true; setDetail();
+    await refresh(page);
+    await detail.getByText(/轮次完成/).waitFor();
+    assert.doesNotMatch(await detail.textContent(), /运行中/);
+    await page.locator('[data-inspector-close]').click();
+    await item.waitFor();
+    await active.waitFor({ state: 'detached' });
+    assert.equal((await counts(page)).running, '—', 'a cached batch must not revive the turn that just completed');
+    batchEnded = true; await refresh(page);
+    await item.waitFor({ state: 'detached' });
+    assert.equal((await counts(page)).running, '—');
+    readOnly(h);
+  });
+
+  test(`${engine}: polling old event time cannot keep a working badge lit and offline cannot count it`, { timeout: 35000 }, async t => {
+    const h = await createHarness(engine); t.after(() => h.close());
+    let at, polls = 0;
+    await h.route('**/task-statuses*', route => {
+      const checkedAt = Date.now(); polls++;
+      at ??= checkedAt - 174000;
+      return route.fulfill({ json: { available: true, checkedAt, states: [
+        { threadId: ids.regular, status: 'unknown', statusSource: 'rollout', latestTurnId: ids.regular, recentActivityAt: at, checkedAt },
+        { threadId: ids.empty, status: 'idle', checkedAt },
+      ] } });
+    });
+    const page = await h.open(null), item = row(page, ids.regular);
+    const badge = item.locator('[data-state="recent_activity"]');
+    await badge.waitFor(); await page.locator('.running-toggle').click();
+    assert.equal((await counts(page)).running, '1');
+    const firstPoll = polls;
+    await refresh(page); await until(() => polls > firstPoll);
+    await badge.waitFor({ state: 'detached', timeout: 10000 });
+    await page.getByRole('heading', { name: '状态待确认', exact: true }).waitFor();
+    assert.match(await item.textContent(), /活动/);
+    assert.equal((await counts(page)).running, '—');
+    at = Date.now() - 1000;
+    await refresh(page); await badge.waitFor();
+    await online(page, false);
+    await item.waitFor({ state: 'detached' });
+    assert.notEqual((await counts(page)).running, '1');
+    readOnly(h);
+  });
+}

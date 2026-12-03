@@ -22,6 +22,7 @@ export function filterThreads(
   runtimeStates?: ReadonlyMap<string, TaskStatus>,
   ranking?: Pick<SmartOrderOptions, "now" | "draftIds" | "pocketActivity">,
   activity: ActivityFilter = view === "unread" || view === "running" ? view : "all",
+  recentRunningIds?: ReadonlySet<string>,
 ) {
   const terms = query
     .normalize("NFKC")
@@ -37,7 +38,7 @@ export function filterThreads(
       if (view !== "archived" && view !== "hidden" && t.archived)
         return false;
       if (activity === "unread" && !hasUnreadContent(t, runtimeStates?.get(t.id))) return false;
-      if (activity === "running" && (t.missing || t.separator || runtimeStates?.get(t.id) !== "running")) return false;
+      if (activity === "running" && (t.missing || t.separator || runtimeStates?.get(t.id) !== "running" && !recentRunningIds?.has(t.id))) return false;
       if (project === UNASSIGNED_PROJECT ? !!t.projectId : project && t.projectId !== project) return false;
       if (view === "priority" && !pocketPriority(t)) return false;
       if (view === "codex-pinned" && !codexPinned(t)) return false;

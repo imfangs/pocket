@@ -34,6 +34,7 @@ import { rememberHistory, rememberTranscript, startConnectionFeed, startConversa
 import type { History, HistoryCache, SavedTranscript, Message } from "./conversationFeed";
 import { displayConversation } from "./transcript";
 import RecordedTurnStatus from "./RecordedTurnStatus";
+import type { ListRecordedActivity, NativeListObservation } from "./listActivityCache";
 import { renderMessageKey } from "./displayMessageIdentity";
 import { useConversationReadModel } from "./useConversationReadModel";
 import { canAdoptReadingPreview } from "./conversationReadModel";
@@ -105,7 +106,7 @@ export default function Conversation({
   onConnect,
   onRestore,
   onActivity,
-  onNativeListObservation,
+  onNativeListObservation, recordedActivity,
   onMacOpenCapability,
   managementBlocked = false,
   managementHint,
@@ -122,7 +123,8 @@ export default function Conversation({
   onConnect: (options?: ConnectOptions) => Promise<OpenThreadResult>;
   onRestore?: () => Promise<void>;
   onActivity?: () => void;
-  onNativeListObservation?: (threadId: string, history: History, requestedAt: number) => void;
+  recordedActivity?: ListRecordedActivity;
+  onNativeListObservation?: NativeListObservation;
   onMacOpenCapability?: (available: boolean) => void;
   managementBlocked?: boolean;
   managementHint?: string;
@@ -541,7 +543,8 @@ export default function Conversation({
     if (activityKeyRef.current !== activityKey) return;
     setRunAuthority(previous => previous?.key === activityKey && previous.current === current ? previous : { key: activityKey, current });
   }, [activityKey]);
-  const runUnconfirmed = activityAvailable && !!observedRun && runAuthority?.key === activityKey && !runAuthority.current;
+  const showNativeActivity = !!activityTurn && activityAvailable && !(online && recordedActivity && history?.source === "rollout");
+  const runUnconfirmed = showNativeActivity && !!observedRun && runAuthority?.key === activityKey && !runAuthority.current;
   const prepareActivityLayout = useCallback(() => {
     const element = messages.current;
     if (!element || earlierWindow.isActive()) return;
@@ -659,10 +662,16 @@ export default function Conversation({
     return () => subscription.stop();
   }, [thread.id, connectingId, load, managementBlocked]);
   useEffect(() => {
+    let observer = nativeListObserver.current, startedAt = performance.now();
     const subscription = startTranscriptFeed({
-      request: signal => readTranscript ? readTranscript(thread.id, signal)
-        : api<SavedTranscript>(`/api/tasks/${thread.id}/transcript`, "GET", undefined, { signal }),
+      request: signal => {
+        observer = nativeListObserver.current;
+        startedAt = performance.now();
+        return readTranscript ? readTranscript(thread.id, signal)
+          : api<SavedTranscript>(`/api/tasks/${thread.id}/transcript`, "GET", undefined, { signal });
+      },
       onData(data) {
+        observer?.(thread.id, data, startedAt);
         liveReadingAnchor.prepare();
         networkObserved.current.transcript = true;
         receivedTranscript.current = true;
@@ -1302,9 +1311,9 @@ export default function Conversation({
           !visibleSubmissions.some(item => item.requestId === row.requestId && item.nativeDelivery) &&
           !shownOutbox.some(item => item.id === row.requestId && item.nativeDelivery))}
           messages={shownMessages} online={online} canOpenOnMac={canOpenOnMac} />
-        {!(activityTurn && activityAvailable) && !showingDiskPreview && !thread.missing && !thread.sourceExcluded && <RecordedTurnStatus
+        {!showNativeActivity && !showingDiskPreview && !thread.missing && !thread.sourceExcluded && <RecordedTurnStatus activity={online ? recordedActivity : undefined}
           history={networkObserved.current.history ? history : null} transcript={networkObserved.current.transcript ? transcript : null} />}
-        {activityTurn && activityAvailable && <ConversationActivity key={activityKey} turnId={activityTurn} working={working}
+        {showNativeActivity && activityTurn && <ConversationActivity key={activityKey} turnId={activityTurn} working={working}
           feedbackAt={activityFeedbackAt} authorityAt={activityAuthorityAt} refresh={load}
           onLayoutChange={prepareActivityLayout} onAuthorityChange={receiveRunAuthority} />}
         </div>

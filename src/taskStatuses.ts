@@ -4,7 +4,7 @@ export type TaskStatus = "running" | "waiting_input" | "waiting_approval" | "fai
 export type TaskStatusResponse = {
   available: boolean;
   checkedAt: number;
-  states: { threadId: string; status: TaskStatus; checkedAt: number; latestTurnId?: string; statusSource?: "desktop" | "rollout" }[];
+  states: { threadId: string; status: TaskStatus; checkedAt: number; latestTurnId?: string; statusSource?: "desktop" | "rollout"; recentActivityAt?: number }[];
 };
 export type TaskStatusesView = {
   runtimeStates: ReadonlyMap<string, TaskStatus>;

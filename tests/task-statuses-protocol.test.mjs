@@ -388,3 +388,75 @@ print(json.dumps(m.execute(data,verify=invalid_version,discover=unexpected_disco
   assert.equal(result.available, false);
   assert.deepEqual(result.states, []);
 });
+
+test('only dated work from the discovered thread and current turn adds a read-only activity hint', async t => {
+  const home = fixtureHome(t), id = hotId(100), turn = hotId(101), next = hotId(102);
+  const at = Date.now() - 5000, timestamp = new Date(at).toISOString();
+  const work = { type: 'event_msg', timestamp, payload: { type: 'item_completed', thread_id: id, turn_id: turn,
+    completed_at_ms: at - 1, item: { type: 'CommandExecution' } } };
+  const candidate = rollout(home, id, [event('task_started', turn), { type: 'response_item',
+    payload: { text: 'x'.repeat(300000) } }, work]);
+  const row = (await observe(home, [candidate])).states[0];
+  assert.equal(row.status, 'unknown'); assert.equal(row.statusSource, 'rollout');
+  assert.equal(row.latestTurnId, turn); assert.equal(row.recentActivityAt, at - 1);
+  assert.deepEqual((await observe(home, [], { threadIds: [id] })).states, [], 'a saved live-looking file without a current writer is ineligible');
+  const withPayload = change => ({ ...work, payload: { ...work.payload, ...change } });
+  const start = { ...event('task_started', turn), timestamp };
+  const wait = event('request_user_input', turn);
+  const cases = [
+    [start], [work], [work, start], [start, event('turn_complete', turn), work],
+    [work, context(next)], [work, withPayload({turn_id: next})], [work, wait, work],
+    [work, { type:'response_item', payload:{role:'user'} }], [withPayload({thread_id:next})],
+    [withPayload({item:{type:'Reasoning'}})], [withPayload({item:{type:'AgentMessage',phase:'analysis',content:[{type:'Text',text:'private'}]}})],
+    [withPayload({completed_at_ms:at+1000})], [withPayload({completed_at_ms:at-500000})],
+    [work, event('turn_aborted', turn)], [event('task_complete', turn), {type:'response_item',payload:{role:'user'}}, work],
+    [start, {type:'response_item',payload:{role:'user',internal_chat_message_metadata_passthrough:{turn_id:turn}}}],
+    [start, {type:'response_item',payload:{role:'user',internal_chat_message_metadata_passthrough:{turn_id:next}}}, work],
+    [work, {type:'response_item',payload:{type:'function_call',name:'functions.request_user_input'}}, work],
+  ];
+  const results = await python('print(json.dumps([m.recorded_observation(value, data["id"]).get("recentActivityAt") for value in data["texts"]]))',
+    { id, texts: [...cases.map(lines), lines([work]).trimEnd(), lines([work])+'{"incomplete":'] });
+  assert.deepEqual(results, [at,at-1,at-1,null,null,null,null,null,null,null,null,null,at-500000,null,null,at,null,null,null,null]);
+});
+
+test('a matching native snapshot takes precedence over recorded activity, including an idle or waiting turn', async t => {
+  const home = fixtureHome(t), samples = ['active','waitingOnApproval','waitingOnUserInput','idle','failed','invalid'];
+  const at = Date.now() - 1500, snapshots = {};
+  const candidates = samples.map((status, index) => {
+    const id = hotId(200+index), turn = hotId(300+index);
+    snapshots[id] = state(id, status === 'idle' || status === 'failed' ? 'idle' : status === 'invalid' ? 'notLoaded' : 'active',
+      status.startsWith('waiting') ? [status] : []);
+    if (status === 'failed') snapshots[id].turns = [{ turnId: turn, status:'failed' }];
+    return rollout(home, id, [{ ...event('task_started',turn), timestamp:new Date(at).toISOString() }]);
+  });
+  await desktop(t,home,snapshots);
+  const { states }=await observe(home,candidates);
+  assert.deepEqual(states.map(row=>row.status),['running','waiting_approval','waiting_input','idle','failed','unknown']);
+  assert.ok(states.every(row => row.statusSource === 'desktop' && !('recentActivityAt' in row)));
+});
+
+test('only matching answers release their blocking requests, and fresh work must still follow', async () => {
+  const id=hotId(501), turn=hotId(502), other=hotId(503), at=Date.now()-2000;
+  const timestamp=new Date(at).toISOString(), meta={turn_id:turn};
+  const start={...event('task_started',turn),timestamp};
+  const work={type:'event_msg',timestamp,payload:{type:'item_completed',thread_id:id,turn_id:turn,completed_at_ms:at,
+    item:{type:'CommandExecution'}}};
+  const ask=call_id=>({type:'response_item',payload:{type:'function_call',name:'request_user_input',call_id,
+    internal_chat_message_metadata_passthrough:meta,arguments:JSON.stringify({questions:[{id:'choice'}]})}});
+  const outputText = JSON.stringify({answers:{choice:{answers:['first']}}});
+  const answer=(call_id, {turnId=turn, output=outputText}={})=>
+    ({type:'response_item',payload:{type:'function_call_output',call_id,internal_chat_message_metadata_passthrough:{turn_id:turnId},output}});
+  const first=ask('call_one'), second=ask('call_two');
+  const request={type:'event_msg',payload:{type:'request_user_input',isBlocking:true,turn_id:turn,call_id:'call_one',questions:[{id:'choice'}]}};
+  const cases=[
+    [first,request,answer('call_one')], [first,request,answer('call_one'),work], [first,second,answer('call_one'),work],
+    [first,second,answer('call_one'),answer('call_two'),work], [first,answer('unknown'),work],
+    [first,answer('call_one',{turnId:other}),work], [first,answer('call_one',{output:'{}'}),work],
+    [first,answer('call_one',{output:JSON.stringify({answers:{different:{answers:['first']}}})}),work],
+    [first,event('exec_approval_request',turn),answer('call_one'),work],
+    [first,event('task_complete',turn),answer('call_one'),work], [{...request,payload:{...request.payload,isBlocking:false}},work],
+  ];
+  const result=await python('print(json.dumps([m.recorded_observation(value, data["id"]).get("recentActivityAt") for value in data["texts"]]))',
+    {id,texts:cases.map(rest=>lines([start,...rest]))});
+  assert.deepEqual(result,[null,at,null,at,null,null,null,null,null,null,at]);
+});

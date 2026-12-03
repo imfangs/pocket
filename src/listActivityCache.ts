@@ -1,4 +1,4 @@
-import type { History } from "./conversationFeed";
+import type { History, SavedTranscript } from "./conversationFeed";
 import { conversationIsWorking } from "./conversationWorking.ts";
 import { taskStatusMap, type TaskStatus, type TaskStatusResponse, type TaskStatusesView } from "./taskStatuses.ts";
 import type { Thread } from "./types";
@@ -6,10 +6,13 @@ import type { Thread } from "./types";
 // Page-local list presentation only. Neither runtime permissions nor detail
 // animations receive this projection, and no cached timestamp becomes a clock.
 export const listActivityCacheLimit = 128;
+export const recentActivityWindowMs = 180_000;
+export type ListRecordedActivity = { at: number; turnId: string; recent: boolean };
+type ActivitySample = { at: number; turnId: string; expiresAt: number };
 type ConfirmedStatus = Exclude<TaskStatus, "unknown">;
 type Observation = { checkedAt: number; confirmed?: ConfirmedStatus; latestTurnId?: string };
 type NativeListHistory = History & { pocketContent?: { scope?: string } | null };
-export type NativeListObservation = (threadId: string, history: NativeListHistory, requestedAt: number) => void;
+export type NativeListObservation = (threadId: string, history: NativeListHistory | SavedTranscript, requestedAt: number) => void;
 
 export function createListActivityCache(machine: string | null, scope?: string, now: () => number = () => performance.now()) {
   const enabled = !!machine && !!scope && scope !== "unknown";
@@ -19,6 +22,9 @@ export function createListActivityCache(machine: string | null, scope?: string, 
   let freshFacts = new Map<string, Observation>();
   let eligible = new Set<string>(), freshStates = new Map<string, TaskStatus>();
   const carriedRunning = new Set<string>();
+  const recordedEnds = new Map<string, { at: number; turnId: string }>();
+  const activitySamples = new Map<string, ActivitySample>();
+  let serverClock = 0, clockReceivedAt = now();
   let collectionAt = -Infinity, discardedThrough = -Infinity, collectionStale = false;
   const newer = (first?: Observation, second?: Observation) => !first ? second
     : !second || first.checkedAt >= second.checkedAt ? first : second;
@@ -54,6 +60,8 @@ export function createListActivityCache(machine: string | null, scope?: string, 
         discardedThrough = Math.max(discardedThrough, observation.checkedAt);
         freshFacts.delete(id);
       }
+      for (const id of recordedEnds.keys()) if (!eligible.has(id)) recordedEnds.delete(id);
+      for (const id of activitySamples.keys()) if (!eligible.has(id)) activitySamples.delete(id);
       for (const id of freshStates.keys()) if (!eligible.has(id)) { freshStates.delete(id); carriedRunning.delete(id); }
     },
     observe(value: TaskStatusResponse) {
@@ -63,7 +71,11 @@ export function createListActivityCache(machine: string | null, scope?: string, 
         for (const [id, status] of freshStates) if (status === "running") carriedRunning.add(id);
         return;
       }
+      const receivedAt = now();
+      serverClock = Math.max(value.checkedAt, serverClock + Math.max(0, receivedAt - clockReceivedAt));
+      clockReceivedAt = receivedAt;
       collectionAt = value.checkedAt; collectionStale = false;
+      activitySamples.clear();
       const previousFacts = freshFacts, previousCache = new Map(observations), floor = discardedThrough;
       freshStates = new Map();
       freshFacts = new Map();
@@ -81,6 +93,15 @@ export function createListActivityCache(machine: string | null, scope?: string, 
         }
         if (remember(row.threadId, row.status, row.checkedAt, floor, previous, row.latestTurnId)) {
           freshStates.set(row.threadId, row.status);
+          const at = row.recentActivityAt, turnId = row.latestTurnId, end = recordedEnds.get(row.threadId);
+          if (row.status === "unknown" && row.statusSource === "rollout" && typeof at === "number" &&
+              Number.isSafeInteger(at) && at > 0 && at <= row.checkedAt && at <= value.checkedAt && at <= 8.64e15 &&
+              typeof turnId === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(turnId) &&
+              (!end || turnId !== end.turnId && at > end.at) &&
+              (!previous || previous.checkedAt < at && (previous.confirmed === "running" ||
+                previous.latestTurnId && previous.latestTurnId !== turnId || previous.confirmed === "idle" && !previous.latestTurnId))) {
+            activitySamples.set(row.threadId, { at, turnId, expiresAt: receivedAt + recentActivityWindowMs - (serverClock - at) });
+          }
           const confirmed = row.status === "unknown" ? previous : { checkedAt: row.checkedAt, confirmed: row.status,
             ...(row.latestTurnId ? { latestTurnId: row.latestTurnId } : {}) };
           if (confirmed) freshFacts.set(row.threadId, confirmed);
@@ -96,12 +117,26 @@ export function createListActivityCache(machine: string | null, scope?: string, 
         }
       }
     },
-    observeNativeHistory(threadId: string, history: NativeListHistory, requestedAt = now()) {
+    observeNativeHistory(threadId: string, history: NativeListHistory | SavedTranscript, requestedAt = now()) {
       const age = now() - requestedAt;
-      if (!enabled || !eligible.has(threadId) || history.source !== "desktop" || history.resumeState !== "resumed" ||
+      if (!enabled || !eligible.has(threadId) ||
         !Number.isFinite(history.checkedAt) || history.checkedAt <= 0 ||
         !Number.isFinite(age) || age < 0 || age >= 30000 ||
         history.pocketContent?.scope && history.pocketContent.scope !== scope) return false;
+      if (history.source === "rollout") {
+        const item = history.recordedTurn;
+        if (!item || !["completed", "failed", "interrupted"].includes(item.status) ||
+            !Number.isSafeInteger(item.at) || item.at <= 0 || item.at > history.checkedAt ||
+            typeof item.turnId !== "string" || !item.turnId.trim()) return false;
+        const previous = recordedEnds.get(threadId);
+        if (previous && item.at < previous.at) return false;
+        // A saved terminal event withdraws only the activity inference. It
+        // cannot set the native runtime status or change an authoritative read.
+        recordedEnds.set(threadId, { at: item.at, turnId: item.turnId });
+        const sample = activitySamples.get(threadId);
+        return !!sample && (sample.turnId === item.turnId || sample.at <= item.at) && activitySamples.delete(threadId);
+      }
+      if (!("runtime" in history) || history.source !== "desktop" || history.resumeState !== "resumed") return false;
       let status: ConfirmedStatus | undefined;
       const turnId = history.activeTurnId;
       const latestTurnId = history.latestTurnId ?? history.turnTiming?.turnId;
@@ -116,8 +151,10 @@ export function createListActivityCache(machine: string | null, scope?: string, 
       else if (stopped || terminal || history.runtime === "idle" && history.latestTurnStatus !== "inProgress") status = "idle";
       else if (conversationIsWorking(history, { observed: true })) status = "running";
       else if (history.runtime === "active" && history.latestTurnStatus === "inProgress" && latestTurnId) status = "running";
-      if (!status || !remember(threadId, status, history.checkedAt, discardedThrough,
+      const sample = activitySamples.get(threadId);
+      if (!status || sample && history.checkedAt < sample.at || !remember(threadId, status, history.checkedAt, discardedThrough,
         newer(observations.get(threadId), freshFacts.get(threadId)), latestTurnId ?? undefined)) return false;
+      activitySamples.delete(threadId);
       freshStates.set(threadId, status);
       carriedRunning.delete(threadId);
       freshFacts.set(threadId, { checkedAt: history.checkedAt, confirmed: status, ...(latestTurnId ? { latestTurnId } : {}) });
@@ -126,15 +163,24 @@ export function createListActivityCache(machine: string | null, scope?: string, 
     project(view: TaskStatusesView) {
       const fresh = !view.runtimeLoading && !view.runtimeUnavailable;
       const states = fresh ? new Map(enabled ? freshStates : view.runtimeStates) : new Map<string, TaskStatus>();
+      const listRecordedActivity = new Map<string, ListRecordedActivity>();
+      let nextActivityExpiry: number | null = null;
+      const clock = now();
+      if (fresh) for (const [id, sample] of activitySamples) {
+        if (states.get(id) !== "unknown") continue;
+        const recent = clock < sample.expiresAt;
+        listRecordedActivity.set(id, { at: sample.at, turnId: sample.turnId, recent });
+        if (recent) nextActivityExpiry = Math.min(nextActivityExpiry ?? Infinity, sample.expiresAt);
+      }
       const listCachedRunningIds = new Set(fresh ? carriedRunning : []);
       let cachedActivity = false;
       if (enabled) for (const [id, observation] of observations) {
-        if (observation.confirmed && observation.confirmed !== "idle" && (!states.has(id) || states.get(id) === "unknown")) {
+        if (!listRecordedActivity.has(id) && observation.confirmed && observation.confirmed !== "idle" && (!states.has(id) || states.get(id) === "unknown")) {
           states.set(id, observation.confirmed); cachedActivity = true;
           if (observation.confirmed === "running") listCachedRunningIds.add(id);
         }
       }
-      return { listRuntimeStates: states, listCachedRunningIds, listRuntimeStale: cachedActivity || view.runtimeUnavailable || fresh && collectionStale,
+      return { listRuntimeStates: states, listCachedRunningIds, listRecordedActivity, nextActivityExpiry, listRuntimeStale: cachedActivity || view.runtimeUnavailable || fresh && collectionStale,
         listRuntimeCached: cachedActivity || fresh && collectionStale && states.size > 0,
         listRuntimeUnavailable: view.runtimeUnavailable && !cachedActivity,
         listRuntimeLoading: view.runtimeLoading && !cachedActivity };

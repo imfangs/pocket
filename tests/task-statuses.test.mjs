@@ -158,3 +158,20 @@ test('the authenticated status endpoint stays independent of catalog and never o
   const catalog = await fetch(base + '/api/catalog', { headers }).then(response => response.json());
   assert.equal(catalog.threads[0].runtimeStatus, undefined, 'transient state is not persisted in catalog annotations');
 });
+
+test('the status API preserves the event time across polls and exposes it only for exact recorded activity', async () => {
+  let now = 1000000, patch = {};
+  const turn = 'aaaaaaaa-0000-4000-8000-000000000001', at = now - 190000;
+  const service = new TaskStatusService({ codexHome: '/fixture', threads: () => [thread], now: () => now,
+    read: () => ({ available:true, checkedAt:now, states:[{ threadId:id, status:'unknown', statusSource:'rollout',
+      latestTurnId:turn, checkedAt:now, recentActivityAt:at, ...patch }] }) });
+  const get = async () => (await service.snapshot()).states[0];
+  const first = await get(); assert.equal(first.status,'unknown'); assert.equal(first.recentActivityAt,at);
+  now += 5000; assert.equal((await get()).recentActivityAt,at);
+  now += 10000; assert.equal((await get()).recentActivityAt,at, 'resampling the same file cannot renew its activity time');
+  for (patch of [{status:'idle'}, {status:'waiting_input'}, {statusSource:'desktop'}, {latestTurnId:'bad id'},
+    {recentActivityAt:now+90000}, {recentActivityAt:0}, {recentActivityAt:'1000'}, {checkedAt:1}]) {
+    now += 9000; assert.equal((await get()).recentActivityAt,undefined);
+  }
+  service.stop();
+});

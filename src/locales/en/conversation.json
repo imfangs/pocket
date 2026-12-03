@@ -338,6 +338,7 @@
   "{{count}}小时": "{{count}}h",
   "{{time}}前": "{{time}} ago",
   "状态待核对": "Unconfirmed",
+  "运行中 · 最近活动": "Running · recent activity",
   "最近记录": "Last recorded",
   "轮次开始": "Turn started",
   "轮次完成": "Turn completed",

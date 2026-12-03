@@ -271,3 +271,88 @@ test('accepted polling facts survive throw, unavailable, offline, TTL and timeou
     assert.deepEqual(presentation(c.project(view).listRuntimeStates), before, 'cancelled response cannot clear cache');
   }
 });
+
+test('recorded work enters the running filter without confirming a native status or consuming unread', () => {
+  let clock = 10;
+  const c = createListActivityCache('ged', 'source-a', () => clock);
+  c.update(rows);
+  const value = response('unknown');
+  const row = value.states[0];
+  const turn = 'a7100000-0000-4000-8000-000000000042';
+  Object.assign(row, { latestTurnId: turn, recentActivityAt: now - 175_000, statusSource: 'rollout' });
+  c.observe(value);
+  const view = fresh(value), shown = () => c.project(view);
+  const active = shown().listRecordedActivity.get(row.threadId);
+  assert.deepEqual(active, { at: now - 175_000, turnId: turn, recent: true });
+  assert.equal(view.runtimeStates.get(row.threadId), 'unknown');
+  assert.equal(shown().listRuntimeStates.get(row.threadId), 'unknown');
+  assert.equal(shown().listCachedRunningIds.size, 0);
+  const recent = new Set([row.threadId]);
+  assert.deepEqual(navigationActivityCounts(rows, normalizeNavigationPrefs(null), '', shown().listRuntimeStates, recent),
+    { running: 1, unread: 2 });
+  assert.deepEqual(filterThreads(rows, 'all', '', '', 'updated', shown().listRuntimeStates, undefined, 'running', recent).map(t => t.id), [row.threadId]);
+  clock += 3000;
+  c.observe(value); // Cached server response, same event and same observation time.
+  assert.equal(shown().nextActivityExpiry, 5010);
+  clock += 2000;
+  assert.deepEqual(shown().listRecordedActivity.get(row.threadId), { ...active, recent: false });
+  assert.equal(shown().nextActivityExpiry, null);
+  assert.equal(c.project(failed).listRecordedActivity.size, 0);
+  assert.equal(c.project(failed).listRuntimeStates.size, 0);
+  c.update(rows, [row.threadId]);
+  assert.equal(shown().listRecordedActivity.size, 0);
+});
+
+test('only an identified, non-future rollout observation of an unknown status supplies a running hint', () => {
+  const turn = 'a7100000-0000-4000-8000-000000000043';
+  for (const patch of [{ statusSource: 'desktop' }, { recentActivityAt: now + 1 }, { recentActivityAt: 0 },
+    { latestTurnId: 'broken' }, { status: 'waiting_input' }, { status: 'waiting_approval' }, { status: 'idle' }, { status: 'running' }]) {
+    const c = cache(), value = response('unknown');
+    Object.assign(value.states[0], { statusSource: 'rollout', latestTurnId: turn, recentActivityAt: now, ...patch });
+    c.observe(value);
+    assert.equal(c.project(fresh(value)).listRecordedActivity.size, 0, JSON.stringify(patch));
+  }
+  for (const status of ['idle', 'failed', 'waiting_approval']) {
+    const c = cache(), known = response(status), unknown = response('unknown', now + 5000);
+    Object.assign(known.states[0], { statusSource: 'desktop', latestTurnId: turn });
+    Object.assign(unknown.states[0], { statusSource: 'rollout', latestTurnId: turn, recentActivityAt: now + 2000 });
+    c.observe(known);
+    c.observe(unknown);
+    assert.equal(c.project(fresh(unknown)).listRecordedActivity.size, 0, status);
+    unknown.states[0].latestTurnId = 'a7100000-0000-4000-8000-000000000044';
+    c.observe(unknown);
+    assert.equal(c.project(fresh(unknown)).listRecordedActivity.get('running')?.recent, true);
+    c.observe({ available: true, checkedAt: now + 5001, states: [] });
+    assert.equal(c.project(fresh(unknown)).listRecordedActivity.size, 0);
+  }
+});
+
+test('a saved detail completion withdraws same-turn recent work across a replay without changing desktop authority', () => {
+  const turn = 'a7100000-0000-4000-8000-000000000045';
+  const other = 'a7100000-0000-4000-8000-000000000046';
+  for (const status of ['completed', 'failed', 'interrupted']) {
+    const c = cache(), batch = response('unknown');
+    Object.assign(batch.states[0], { latestTurnId: turn, statusSource: 'rollout', recentActivityAt: now - 2000 });
+    c.observe(batch);
+    assert.equal(c.observeNativeHistory('running', { source: 'rollout', checkedAt: now,
+      recordedTurn: { status, turnId: other, at: now - 3000 } }), false);
+    const terminal = { source: 'rollout', checkedAt: now, recordedTurn: { status, turnId: turn, at: now - 1000 } };
+    assert.equal(c.observeNativeHistory('running', { ...terminal, pocketContent: { scope: 'wrong' } }), false);
+    assert.equal(c.observeNativeHistory('running', terminal), true);
+    let projected = c.project(fresh(batch));
+    assert.equal(projected.listRuntimeStates.get('running'), 'unknown');
+    assert.equal(projected.listRecordedActivity.size, 0);
+    c.observe(batch);
+    assert.equal(c.project(fresh(batch)).listRecordedActivity.size, 0);
+    const next = response('unknown', now + 1000);
+    Object.assign(next.states[0], { latestTurnId: other, statusSource: 'rollout', recentActivityAt: now + 500 });
+    c.observe(next);
+    assert.equal(c.project(fresh(next)).listRecordedActivity.get('running')?.turnId, other);
+    const direct = response('running', now + 1200);
+    c.observe(direct);
+    c.observeNativeHistory('running', terminal);
+    projected = c.project(fresh(direct));
+    assert.equal(projected.listRuntimeStates.get('running'), 'running');
+    assert.equal(projected.listRecordedActivity.size, 0);
+  }
+});

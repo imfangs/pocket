@@ -109,9 +109,9 @@ export function navigationTitle(navigation: Pick<NavigationPrefs, "scope" | "pro
 // Both chips describe the result of selecting that activity within the current
 // category/project and search, regardless of which activity is selected now.
 export function navigationActivityCounts(threads: readonly Thread[], navigation: NavigationPrefs, query: string,
-  runtimeStates?: ReadonlyMap<string, TaskStatus>) {
+  runtimeStates?: ReadonlyMap<string, TaskStatus>, recentRunningIds?: ReadonlySet<string>) {
   if (collectionOnly(navigation.scope)) return { unread: 0, running: 0 };
   const count = (activity: ActivityFilter) => filterThreads(threads, navigation.scope, query, navigation.project,
-    "updated", runtimeStates, undefined, activity).length;
+    "updated", runtimeStates, undefined, activity, recentRunningIds).length;
   return { unread: count("unread"), running: count("running") };
 }

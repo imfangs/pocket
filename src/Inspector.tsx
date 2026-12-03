@@ -27,7 +27,7 @@ import UsageFeedback from "./UsageFeedback";
 import type { ReadingCache } from "./readingCache";
 import type { HoldTranscriptPrefetch, TranscriptRead } from "./transcriptReader";
 import NetworkTitle from "./NetworkTitle";
-import type { NativeListObservation } from "./listActivityCache";
+import type { ListRecordedActivity, NativeListObservation } from "./listActivityCache";
 
 interface Props {
   feedback?: { ready: boolean; enabled: boolean; open: (threadId?: string) => Promise<void> };
@@ -50,6 +50,7 @@ interface Props {
   onClose: (origin: InspectorCloseOrigin) => void;
   onActivity?: () => void;
   onNativeListObservation?: NativeListObservation;
+  recordedActivity?: ListRecordedActivity;
   animateEntry?: boolean;
   entryOrigin?: InspectorEntryOrigin;
 }
@@ -110,7 +111,7 @@ export default function Inspector(p: Props) {
         <Conversation key={p.thread.id} thread={p.thread} drafts={p.queryDrafts} submissions={p.submissions}
           historyCache={p.historyCache} onActivity={p.onActivity} managementBlocked={managementBlocked}
           readingCache={p.readingCache} readingScope={p.readingScope} trustedReceiptScope={p.trustedReceiptScope} readTranscript={p.readTranscript} holdPrefetch={p.holdPrefetch}
-          onNativeListObservation={p.onNativeListObservation}
+          recordedActivity={p.recordedActivity} onNativeListObservation={p.onNativeListObservation}
           onMacOpenCapability={reportMacOpen}
           managementHint={managementBlocked && p.operation ? operationText(p.operation) : undefined}
           onConnect={options => p.onOpen(p.thread, options)} onRestore={() => p.onArchive(p.thread, false)} />

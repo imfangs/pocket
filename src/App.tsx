@@ -512,7 +512,8 @@ export default function App({
   useLayoutEffect(() => { if (!catalogFromDisk) pocketReadState.observeCatalog(catalog.threads, pocketReadScope); }, [catalog.threads, pocketReadScope, catalogFromDisk]);
   const runtimeKnown = !taskStatuses.runtimeLoading && !taskStatuses.runtimeUnavailable;
   const runtimeStates = runtimeKnown ? taskStatuses.runtimeStates : undefined;
-  const { listRuntimeStates, listCachedRunningIds } = taskStatuses;
+  const { listRuntimeStates, listCachedRunningIds, listRecordedActivity } = taskStatuses;
+  const recentRunningIds = useMemo(() => new Set([...listRecordedActivity].filter(([, item]) => item.recent).map(([id]) => id)), [listRecordedActivity]);
   const listRuntimeKnown = !taskStatuses.listRuntimeLoading && !taskStatuses.listRuntimeUnavailable;
   const prefetchExcluded = useMemo(() => {
     const ids = new Set(catalog.excludedThreadIds);
@@ -535,19 +536,21 @@ export default function App({
     if (!loading && catalog.sourceInfo && !catalog.sourceError && project && project !== UNASSIGNED_PROJECT &&
       !catalog.projects.some(item => item.id === project && !item.separator)) setNavigation(previous => ({ ...previous, project: "" }));
   }, [catalog.projects, catalog.sourceInfo, catalog.sourceError, loading, project]);
-  const { threads, unconfirmedThreads, cachedRunningCount } = useMemo(() => {
+  const { threads, unconfirmedThreads, cachedRunningCount, recentRunningCount } = useMemo(() => {
     const select = (source: readonly Thread[], filter: ActivityFilter) => filterThreads(source, scope, query, project,
-      sort, listRuntimeStates, { now: rankingTime, draftIds, pocketActivity }, filter);
+      sort, listRuntimeStates, { now: rankingTime, draftIds, pocketActivity }, filter, recentRunningIds);
     // Only explicit unknowns in the current read qualify. A remembered active
     // row already has its own place in the list, even during a weak connection.
     const unknown = runtimeStates && scope !== "archived" && scope !== "hidden"
       ? displayCatalog.threads.filter(thread => !thread.missing && !thread.separator &&
-          runtimeStates.get(thread.id) === "unknown" && listRuntimeStates.get(thread.id) === "unknown")
+          runtimeStates.get(thread.id) === "unknown" && listRuntimeStates.get(thread.id) === "unknown" && !recentRunningIds.has(thread.id))
       : [];
     const cachedRunningCount = listCachedRunningIds.size && scope !== "archived" && scope !== "hidden"
       ? select(displayCatalog.threads.filter(thread => listCachedRunningIds.has(thread.id)), "running").length : 0;
-    return { threads: select(displayCatalog.threads, activity), unconfirmedThreads: select(unknown, "all"), cachedRunningCount };
-  }, [displayCatalog.threads, scope, activity, sort, query, project, runtimeStates, listRuntimeStates, listCachedRunningIds, rankingTime, draftIds, pocketActivity]);
+    const recentRunningCount = recentRunningIds.size && scope !== "archived" && scope !== "hidden"
+      ? select(displayCatalog.threads.filter(thread => recentRunningIds.has(thread.id)), "running").length : 0;
+    return { threads: select(displayCatalog.threads, activity), unconfirmedThreads: select(unknown, "all"), cachedRunningCount, recentRunningCount };
+  }, [displayCatalog.threads, scope, activity, sort, query, project, runtimeStates, listRuntimeStates, listCachedRunningIds, recentRunningIds, rankingTime, draftIds, pocketActivity]);
   const creationRows = taskOperations.creations.flatMap(operation => {
     const cue = creationCue(operation);
     if (!cue || cue.phase === "confirmed" && !recentCreationConfirmation(operation)) return [];
@@ -586,11 +589,20 @@ export default function App({
   const unreadKnown = catalog.sourceInfo?.pocketRead?.available === true || catalog.sourceInfo?.unread?.available === true;
   const hasCatalog = catalogLoaded || catalog.threads.length > 0;
   const catalogReadError = catalogReading ? "" : readError || (catalog.sourceError ? "暂时无法更新，请稍后重试。" : "");
-  const { unread: unreadCount, running: runningCount } = navigationActivityCounts(displayCatalog.threads, navigation, query, listRuntimeStates);
+  const { unread: unreadCount, running: runningCount } = navigationActivityCounts(displayCatalog.threads, navigation, query, listRuntimeStates, recentRunningIds);
   const currentRunningCount = runningCount - cachedRunningCount;
+  const directlyConfirmed = currentRunningCount - recentRunningCount;
   const countDetails = { running: currentRunningCount, cached: cachedRunningCount, unknown: unconfirmedThreads.length };
   let runningCountHint: string | undefined;
-  if (unconfirmedThreads.length) {
+  if (recentRunningCount) {
+    const descriptions = [
+      tr("桌面确认 {{count}} 个", { count: directlyConfirmed }),
+      tr("近期有活动 {{count}} 个", { count: recentRunningCount }),
+    ];
+    if (cachedRunningCount) descriptions.push(tr("上次确认运行 {{cached}} 个", countDetails));
+    if (unconfirmedThreads.length) descriptions.push(tr("状态待确认 {{count}} 个", { count: unconfirmedThreads.length }));
+    runningCountHint = descriptions.join(tr("，"));
+  } else if (unconfirmedThreads.length) {
     runningCountHint = cachedRunningCount
       ? tr("本次确认运行 {{running}} 个，上次运行 {{cached}} 个，另有 {{unknown}} 个状态待确认", countDetails)
       : tr("运行中 {{running}} 个，另有 {{unknown}} 个状态待确认", countDetails);
@@ -906,6 +918,7 @@ export default function App({
                 onPriority={prioritizeThread}
                 onHidden={hideThread}
                 runtimeStates={listRuntimeStates}
+                recordedActivity={listRecordedActivity}
                 runtimeUnavailable={taskStatuses.listRuntimeUnavailable}
                 runtimeLoading={taskStatuses.listRuntimeLoading}
                 onCreate={() => void guard(showNewConversation)}
@@ -953,6 +966,7 @@ export default function App({
               queryDrafts={conversationDrafts.current}
               submissions={submissions}
               historyCache={conversationHistory.current}
+              recordedActivity={listRecordedActivity.get(current.id)}
               onNativeListObservation={taskStatuses.observeNativeHistory}
               readingCache={readingCache} readingScope={pocketReadScope} trustedReceiptScope={catalogFresh.current && !catalogFromDisk && !catalog.sourceError ? pocketReadScope : undefined} readTranscript={readTranscript} holdPrefetch={holdBackground}
               onRenamed={thread => {

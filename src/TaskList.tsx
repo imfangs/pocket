@@ -13,7 +13,8 @@ import {
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { ActivityFilter, Thread, ThreadSort, View } from "./types";
 import { ago } from "./model";
-import { lastMessageTime, recentCreationExpiry } from "./threadTime";
+import type { ListRecordedActivity } from "./listActivityCache";
+import { formatActivityTime, lastMessageTime, recentCreationExpiry } from "./threadTime";
 import { codexPinned, pocketPriority } from "./priority";
 import { emptyListContent, threadListPresentation } from "./listPresentation";
 import type { TaskStatus } from "./taskStatuses";
@@ -51,6 +52,7 @@ interface Props {
   hasFilters?: boolean;
   draftIds?: ReadonlySet<string>;
   runtimeStates?: ReadonlyMap<string, TaskStatus>;
+  recordedActivity?: ReadonlyMap<string, ListRecordedActivity>;
   runtimeUnavailable?: boolean;
   runtimeLoading?: boolean;
   creationCues?: ReadonlyMap<string, CreationCue>;
@@ -69,7 +71,7 @@ export default function TaskList(p: Props) {
   const scope = `${p.view}\0${p.projectScope || ""}\0${p.activity || "all"}\0${p.sort || "smart"}\0${p.query}`;
   const limit = limits.get(scope) ?? 80;
   const [held, setHeld] = useState<{ scope: string; rows: Thread[]; unconfirmedStartId?: string;
-    runtimeStates?: ReadonlyMap<string, TaskStatus> } | null>(null);
+    runtimeStates?: ReadonlyMap<string, TaskStatus>; recordedActivity?: ReadonlyMap<string, ListRecordedActivity> } | null>(null);
   const currentRows = new Map(p.threads.map(thread => [thread.id, thread]));
   const activeHold = held?.scope === scope ? held : null;
   const rows = activeHold ? heldListRows(p.threads, activeHold.rows) : p.threads.slice(0, limit);
@@ -78,6 +80,7 @@ export default function TaskList(p: Props) {
   // still check currentRows, so a thread that just left the filter cannot open.
   const runtimeStates = activeHold && p.activity === "running" ? activeHold.runtimeStates
     : p.runtimeUnavailable || p.runtimeLoading ? undefined : p.runtimeStates;
+  const recordedActivity = activeHold && p.activity === "running" ? activeHold.recordedActivity : p.recordedActivity;
   const unconfirmedIndex = unconfirmedStartId ? rows.findIndex(thread => thread.id === unconfirmedStartId) : -1;
   const unconfirmedHeading = useId();
   const [, refreshCreationClock] = useState(0);
@@ -96,8 +99,8 @@ export default function TaskList(p: Props) {
       window.removeEventListener("pageshow", refresh);
     };
   }, [nextCreationExpiry]);
-  const latest = useRef({ scope, rows, currentRows, unconfirmedStartId, runtimeStates });
-  latest.current = { scope, rows, currentRows, unconfirmedStartId, runtimeStates };
+  const latest = useRef({ scope, rows, currentRows, unconfirmedStartId, runtimeStates, recordedActivity });
+  latest.current = { scope, rows, currentRows, unconfirmedStartId, runtimeStates, recordedActivity };
   const interaction = useRef<ReturnType<typeof bindListInteraction> | null>(null);
   useLayoutEffect(() => {
     if (!list.current) return;
@@ -105,8 +108,8 @@ export default function TaskList(p: Props) {
       scope: () => latest.current.scope,
       current: id => latest.current.currentRows.has(id),
       hold: () => {
-        const { scope, rows, unconfirmedStartId, runtimeStates } = latest.current;
-        setHeld({ scope, rows, unconfirmedStartId, runtimeStates });
+        const { scope, rows, unconfirmedStartId, runtimeStates, recordedActivity } = latest.current;
+        setHeld({ scope, rows, unconfirmedStartId, runtimeStates, recordedActivity });
       },
       release: () => setHeld(null),
     });
@@ -337,11 +340,12 @@ export default function TaskList(p: Props) {
             const recentlyCreated = !inactive && (creation ? creation.phase === "confirmed" : recentCreationExpiry(t, now) !== null);
             const messageAt = lastMessageTime(t);
             const runtime = runtimeStates?.get(t.id);
+            const recorded = runtime === "unknown" ? recordedActivity?.get(t.id) : undefined;
             const presentation = threadListPresentation(t, p.draftIds?.has(t.id), runtime);
             const inUnconfirmedGroup = unconfirmedIndex >= 0 && index >= unconfirmedIndex && runtime === "unknown";
             const states = presentation.secondaryStates.filter(state =>
-              !(state.key === "archived" && p.view === "archived" || state.key === "unknown" && inUnconfirmedGroup));
-            const rowState = creationPending ? `creation-${creationPending.phase}` : presentation.primaryState?.key ?? states.find(state => state.key === "unread")?.key;
+              !(state.key === "archived" && p.view === "archived" || state.key === "unknown" && (inUnconfirmedGroup || recorded)));
+            const rowState = creationPending ? `creation-${creationPending.phase}` : recorded?.recent ? "recent_activity" : presentation.primaryState?.key ?? states.find(state => state.key === "unread")?.key;
             const automations = t.automationSummary;
             const hasAutomations = !!automations && Number.isInteger(automations.count) && automations.count > 0;
             const allAutomationsPaused = hasAutomations && automations.activeCount === 0 && automations.pausedCount === automations.count;
@@ -391,8 +395,11 @@ export default function TaskList(p: Props) {
                       role="img" aria-label={automationLabel} title={automationLabel}>
                       {allAutomationsPaused ? <AppIcon icon={AlarmClockOff} kind="marker" aria-hidden="true" /> : <AppIcon icon={Clock} kind="marker" aria-hidden="true" />}
                     </span>}
-                    <span className="row-status-slot" data-list-status="primary" data-list-status-key={creationPending ? `creation-${creationPending.phase}` : presentation.primaryState?.key ?? "time"}>
+                    <span className="row-status-slot" data-list-status="primary" data-list-status-key={creationPending ? `creation-${creationPending.phase}` : recorded ? recorded.recent ? "recent_activity" : "recorded_activity" : presentation.primaryState?.key ?? "time"}>
                       {creationPending ? <span className="creation-state-label" data-creation-phase={creationPending.phase} role="status">{tr(creationPending.label)}</span>
+                        : recorded?.recent ? <span className="task-state-badge" data-state="recent_activity">{tr("运行中 · 近期有活动")}</span>
+                        : recorded ? <time data-state="recorded_activity" dateTime={new Date(recorded.at).toISOString()} title={formatDate(recorded.at)}>
+                          {tr("最近活动 {{time}}", { time: formatActivityTime(recorded.at) })}</time>
                         : presentation.primaryState ? <span className="task-state-badge" data-state={presentation.primaryState.key}>
                         {tr(presentation.primaryState.label)}
                       </span> : messageAt !== null ? <time dateTime={new Date(messageAt).toISOString()} title={tr("最后消息：{{time}}", { time: formatDate(messageAt) })}>{ago(messageAt)}</time>

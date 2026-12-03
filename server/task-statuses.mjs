@@ -54,8 +54,12 @@ export class TaskStatusService {
       const latestTurnId = fresh && typeof row.latestTurnId === 'string' && row.latestTurnId.length > 0 && row.latestTurnId.length <= 128 &&
         row.latestTurnId.trim() === row.latestTurnId && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(row.latestTurnId)
         ? row.latestTurnId : undefined;
+      const recentActivityAt = fresh && row.status === 'unknown' && row.statusSource === 'rollout' &&
+        threadIdPattern.test(latestTurnId ?? '') && Number.isSafeInteger(row.recentActivityAt) &&
+        row.recentActivityAt > 0 && row.recentActivityAt <= Math.min(row.checkedAt, now) ? row.recentActivityAt : undefined;
       states.push({ threadId: row.threadId, status: fresh && kinds.has(row.status) && (row.status !== 'failed' || latestTurnId) ? row.status : 'unknown',
         checkedAt: fresh ? row.checkedAt : now, ...(latestTurnId ? { latestTurnId } : {}),
+        ...(recentActivityAt !== undefined && { recentActivityAt }),
         ...(fresh && ['desktop', 'rollout'].includes(row.statusSource) ? { statusSource: row.statusSource } : {}) });
     }
     return { available: true, checkedAt: result.checkedAt, states };

@@ -1,4 +1,5 @@
 """Bounded, read-only status observations from the original desktop owner."""
+from datetime import datetime
 import importlib.util
 import json
 import os
@@ -27,6 +28,11 @@ MAX_PRIORITY_IDS = 32
 RESERVED_ORDINARY_CANDIDATES = 16
 THREAD_ID_PATTERN = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}", re.IGNORECASE)
 TAIL_BYTES = 256 * 1024
+EVENT_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})")
+VISIBLE_ITEMS = {"AgentMessage", "CommandExecution", "FileChange", "McpToolCall", "DynamicToolCall",
+                 "WebSearch", "CollabAgentToolCall", "SubAgentActivity"}
+WAIT_REQUESTS = {"request_user_input", "exec_approval_request", "apply_patch_approval_request",
+                 "request_permissions", "elicitation_request"}
 TOTAL_SECONDS = 4.7
 PROBE_SECONDS = 1.15
 
@@ -127,10 +133,70 @@ def discover_candidates(home, allowed, deadline, app):
         db.close()
 
 
-def recorded_observation(text):
+def event_ms(row, sampled):
+    value = row.get("timestamp")
+    if not isinstance(value, str) or not EVENT_TIMESTAMP.fullmatch(value):
+        return None
+    try:
+        timestamp = int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)
+        return timestamp if 0 < timestamp <= sampled else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def item_activity_ms(row, payload, thread_id, sampled):
+    # Compact, exact-turn counterpart of the history reader's visible activity projection.
+    if payload.get("thread_id") != thread_id:
+        return None
+    item = payload.get("item")
+    if not isinstance(item, dict) or item.get("type") not in VISIBLE_ITEMS:
+        return None
+    if item.get("phase") == "analysis" or item.get("channel") == "analysis":
+        return None
+    if item["type"] == "AgentMessage":
+        phases = (None, "commentary", "final", "final_answer")
+        content = item.get("content")
+        if item.get("phase") not in phases or item.get("channel") not in phases or not isinstance(content, list) or not any(
+                isinstance(part, dict) and part.get("type") == "Text" and isinstance(part.get("text"), str)
+                and part["text"].strip() for part in content):
+            return None
+    recorded = event_ms(row, sampled)
+    completed = payload.get("completed_at_ms")
+    # A late persistence or replay must retain the actual item time.
+    return completed if recorded and type(completed) is int and 0 < completed <= recorded else None
+
+
+def question_ids(payload):
+    try:
+        body = json.loads(payload["arguments"]) if "arguments" in payload else payload
+        ids = [question["id"] for question in body["questions"]]
+        if ids and all(isinstance(value, str) and value for value in ids) and len(set(ids)) == len(ids):
+            return frozenset(ids)
+    except (TypeError, ValueError, KeyError):
+        pass
+    return None
+
+
+def answered_questions(output, expected):
+    if not isinstance(output, str):
+        return False
+    try:
+        answers = json.loads(output)["answers"]
+        return (isinstance(answers, dict) and set(answers) == expected and
+                all(isinstance(item, dict) and isinstance(item.get("answers"), list) and item["answers"] and
+                    all(isinstance(value, str) and value.strip() for value in item["answers"])
+                    for item in answers.values()))
+    except (TypeError, KeyError, ValueError):
+        return False
+
+
+def recorded_observation(text, thread_id=None):
     state, current, context, pending_new_input = "unknown", None, None, False
-    lines = text.splitlines()
-    for line in lines:
+    sampled = now_ms()
+    recent, retired, blocked = None, set(), False
+    pending_questions = {}
+    complete_tail = text.endswith("\n")
+    for line in text.splitlines():
         if not line.strip():
             continue
         try:
@@ -141,29 +207,94 @@ def recorded_observation(text):
         if not isinstance(row, dict) or not isinstance(row.get("payload"), dict):
             continue
         payload, kind = row["payload"], row.get("type")
+        if thread_id and (kind == "session_meta" and payload.get("id") != thread_id or
+                          kind == "event_msg" and payload.get("thread_id", thread_id) != thread_id):
+            return {"state": "unknown", "latestTurnId": None}
         if kind == "turn_context" and isinstance(payload.get("turn_id"), str):
             context = payload["turn_id"]
             if context != current:
+                if current:
+                    retired.add(current)
+                pending_questions.clear()
+                recent, blocked = None, context in retired
                 current, state, pending_new_input = context, "unknown", False
         event = payload.get("type") if kind == "event_msg" else None
         user_message = event == "user_message" or kind == "response_item" and payload.get("role") == "user"
+        meta = payload.get("internal_chat_message_metadata_passthrough")
+        scoped_turn = payload.get("turn_id") or (meta.get("turn_id") if isinstance(meta, dict) else None)
+        tool = payload.get("name")
+        wait = tool.removeprefix("functions.") if kind == "response_item" and payload.get("type") == "function_call" and isinstance(tool, str) else event
+        call_id = payload.get("call_id")
+        if wait in WAIT_REQUESTS and not (wait == "request_user_input" and payload.get("isBlocking") is False):
+            recent = None
+            ids = question_ids(payload) if wait == "request_user_input" else None
+            if (ids and current and scoped_turn == current and isinstance(call_id, str) and call_id.strip() and
+                    pending_questions.get(call_id, ids) == ids):
+                pending_questions[call_id] = ids
+            else:
+                blocked = True
+        elif (pending_questions and kind == "response_item" and payload.get("type") == "function_call_output" and
+              scoped_turn == current and isinstance(call_id, str) and call_id in pending_questions and
+              answered_questions(payload.get("output"), pending_questions[call_id])):
+            del pending_questions[call_id]
+            recent = None
         if user_message:
+            input_turn = scoped_turn
+            scoped = isinstance(input_turn, str) and THREAD_ID_PATTERN.fullmatch(input_turn)
+            if scoped and input_turn != current:
+                if current:
+                    retired.add(current)
+                pending_questions.clear()
+                current, recent, blocked = input_turn, None, input_turn in retired
+                pending_new_input = blocked
+            elif not scoped:
+                recent, blocked = None, True
             pending_new_input = pending_new_input or state in ("ended", "failed") or current is None
             state = "unknown"
         elif kind == "compacted" or event == "context_compaction":
+            recent = None
             pending_new_input = pending_new_input or state in ("ended", "failed")
             state = "unknown"
         elif event in ("task_started", "turn_started"):
-            current = payload.get("turn_id") or context
-            state, pending_new_input = "unconfirmed", False
+            turn = payload.get("turn_id") or context
+            if turn is not None and not isinstance(turn, str):
+                return {"state": "unknown", "latestTurnId": None}
+            if turn != current:
+                pending_questions.clear()
+                if current:
+                    retired.add(current)
+            started = event_ms(row, sampled) if thread_id and isinstance(payload.get("turn_id"), str) and THREAD_ID_PATTERN.fullmatch(turn) else None
+            if started and "started_at" in payload:
+                seconds = payload["started_at"]
+                started = seconds * 1000 if type(seconds) is int and 0 < seconds * 1000 <= started else None
+            if current != turn or recent is None:
+                blocked = (blocked and current == turn or not isinstance(turn, str) or turn in retired or
+                           bool(recent and started and started < recent))
+                recent = None if blocked else started
+            current, state, pending_new_input = turn, "unconfirmed", False
         elif event in ("task_complete", "turn_complete", "turn_aborted"):
             turn = payload.get("turn_id") or context
             if pending_new_input or not isinstance(turn, str) or not turn:
+                recent, blocked = None, True
                 continue
             if current and turn != current:
+                retired.add(turn)
                 continue
+            recent, blocked = None, True
+            retired.add(turn)
             current, state = turn, "failed" if event in ("task_complete", "turn_complete") and isinstance(payload.get("error"), dict) else "ended"
-    return {"state": state, "latestTurnId": current if isinstance(current, str) and 0 < len(current) <= 128 else None}
+        elif thread_id and event == "item_completed" and not blocked and not pending_new_input and not pending_questions:
+            turn = payload.get("turn_id")
+            if isinstance(turn, str) and THREAD_ID_PATTERN.fullmatch(turn) and turn not in retired:
+                occurred = item_activity_ms(row, payload, thread_id, sampled)
+                if occurred is not None:
+                    if current is None or turn == current:
+                        current, recent = turn, max(occurred, recent or 0)
+                    else:
+                        # Different turns' items without a new context/start have ambiguous order.
+                        recent, blocked = None, True
+    return {"state": state, "latestTurnId": current if isinstance(current, str) and 0 < len(current) <= 128 else None,
+            **({"recentActivityAt": recent} if recent and complete_tail and not pending_questions else {})}
 
 
 def recorded_state(text):
@@ -189,10 +320,10 @@ def read_recorded_state(home, thread_id, value, *, observation=False):
             if offset:
                 text = text.split(b"\n", 1)[1] if b"\n" in text else b""
             after = os.fstat(stream.fileno())
-        attributes = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns)
+        attributes = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
         if attributes(before) != attributes(after) or attributes(after) != attributes(path.stat()):
             return unknown()
-        result = recorded_observation(text.decode("utf8", errors="strict"))
+        result = recorded_observation(text.decode("utf8", errors="strict"), thread_id)
         return result if observation else result["state"]
     except (OSError, ValueError, TypeError, AttributeError):
         return unknown()
@@ -401,6 +532,9 @@ def execute(data, *, discover=discover_candidates, verify=verify_app, client_fac
                 if recorded["state"] == "failed":
                     failed_refinements.append((candidate, observation))
             else:
+                if recorded.get("recentActivityAt"):
+                    observation.update(statusSource="rollout", latestTurnId=recorded["latestTurnId"],
+                                       recentActivityAt=recorded["recentActivityAt"])
                 pending.append((candidate, observation))
         # Cheap terminal evidence must not wait behind a slow owner lookup.
         for candidate, observation in [*probe_order(pending, priority_ids, rotation), *probe_order(failed_refinements, priority_ids, rotation)]:
@@ -413,6 +547,9 @@ def execute(data, *, discover=discover_candidates, verify=verify_app, client_fac
                 # Injected legacy adapters may still return only the status.
                 if observation["status"] == "failed" and (status.get("status") if isinstance(status, dict) else status) == "unknown":
                     continue
+                if observation.pop("recentActivityAt", None) is not None:
+                    observation.pop("latestTurnId", None)
+                    observation.pop("statusSource", None)
                 if isinstance(status, dict):
                     observation.update(status=status.get("status", "unknown"), checkedAt=now_ms())
                     turn_id = status.get("latestTurnId")
@@ -422,7 +559,10 @@ def execute(data, *, discover=discover_candidates, verify=verify_app, client_fac
                         observation["statusSource"] = "desktop"
                 else:
                     observation.update(status=status, checkedAt=now_ms(), statusSource="desktop")
-            except Exception:
+            except Exception as error:
+                if str(error) == "owner_disconnected" and observation.pop("recentActivityAt", None) is not None:
+                    observation.pop("statusSource", None)
+                    observation.pop("latestTurnId", None)
                 observation["checkedAt"] = now_ms()
         return result
     except StatusCancelled:
