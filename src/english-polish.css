@@ -1,6 +1,5 @@
 /* English labels need more room than the two-character Chinese status labels.
    Keep their right edge aligned without borrowing space from the title. */
-:root:lang(en) .task-list-surface .row-status-slot {
-  flex-basis:8em;
-  width:8em;
+:root:lang(en) .task-list-surface {
+  --row-status-width:8em;
 }

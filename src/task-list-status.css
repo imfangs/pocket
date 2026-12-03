@@ -1,7 +1,7 @@
 /* Activity and time share one trailing slot without wrapping the title row. */
 .task-list-surface .row-first { flex-wrap:nowrap; align-items:baseline; }
 .task-list-surface .row-first > strong { flex:1; min-width:0; }
-.task-list-surface .row-status-slot { display:inline-flex; align-items:center; justify-content:flex-end; flex:0 0 5.5em; width:5.5em; min-height:1.5em; margin-left:auto; font-size:var(--font-size-caption); line-height:1.5; white-space:nowrap; }
+.task-list-surface .row-status-slot { display:inline-flex; align-items:center; justify-content:flex-end; flex:0 0 var(--row-status-width, 5.5em); width:var(--row-status-width, 5.5em); min-height:1.5em; margin-left:auto; font-size:var(--font-size-caption); line-height:1.5; white-space:nowrap; }
 .task-list-surface .row-first .row-status-slot > time { width:auto; margin:0; order:0; font-size:inherit; }
 .task-list-surface .row-status-slot > .task-state-badge { padding:0; border-radius:0; background:none; line-height:inherit; }
 .task-list-surface .row-secondary-states { display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap; }
@@ -17,7 +17,8 @@
 /* Keep status accents in the gutter and icons, leaving the reading surface quiet. */
 .task-list-surface { --row-pin-codex:var(--codex-pin); }
 .task-list-surface .task-select { position:relative; }
-.task-list-surface .row-status-slot:is([data-list-status-key="recent_activity"], [data-list-status-key="recorded_activity"]) { flex-basis:auto; width:auto; }
+.task-list-surface .row-status-slot:is([data-list-status-key="recent_activity"], [data-list-status-key="recorded_activity"]) { --row-status-width:auto; }
+.task-list-surface .task-state-badge[data-state="recent_activity"] { color:var(--positive); }
 .task-list-surface .task-select[data-row-state="recent_activity"],
 .task-list-surface .task-select[data-row-state="running"] { --row-state-color:var(--positive); }
 .task-list-surface .task-select[data-row-state="failed"] { --row-state-color:var(--danger); }

@@ -253,3 +253,25 @@ for (const engine of engines) {
     readOnly(h);
   });
 }
+
+for (const engine of engines) {
+  test(`${engine}: long English activity labels leave the title visible on a narrow phone`, async t => {
+    const h = await createHarness(engine, { locale: 'en-US', width: 320 }); t.after(() => h.close());
+    let age = 60000;
+    await h.route('**/task-statuses*', route => {
+      const checkedAt = Date.now();
+      return route.fulfill({ json: { available: true, checkedAt, states: [{ threadId: ids.regular, checkedAt,
+        status: 'unknown', statusSource: 'rollout', latestTurnId: ids.regular, recentActivityAt: checkedAt - age }] } });
+    });
+    const page = await h.open(null), item = row(page, ids.regular);
+    for (const state of ['recent_activity', 'recorded_activity']) {
+      if (state === 'recorded_activity') { age = 369 * 86400000; await refresh(page); }
+      const badge = item.locator(`.row-status-slot [data-state="${state}"]`); await badge.waitFor();
+      assert.ok(await badge.evaluate(label => {
+        const range = document.createRange(); range.selectNodeContents(label);
+        const text = range.getBoundingClientRect(), title = label.closest('.row-first').querySelector('strong').getBoundingClientRect();
+        return title.width >= 44 && text.left >= title.right && text.right <= innerWidth;
+      }), `${state} overlaps the title or extends outside the phone`);
+    }
+  });
+}
