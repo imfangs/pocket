@@ -210,6 +210,32 @@ export function createPinnedReceiptJournal(runScope: string, trustedReadingScope
   const locks = browser?.navigator?.locks;
   const captured = new Map<string, PinnedIdentity>();
   const unavailable = () => new Error("暂时无法读取，请重试。");
+  // Display a read-only hint from the same identities that match() will check.
+  // Storage changes refresh this snapshot independently of composer keystrokes.
+  const readFingerprints = () => {
+    if (!trusted || !current()) return [];
+    try {
+      return [...new Set([...captured.keys(), ...keys(local, prefix).map(key => key.slice(prefix.length))])].filter(key => plainHash.test(key)).sort();
+    } catch { return [...captured.keys()].sort(); }
+  };
+  let fingerprints = readFingerprints();
+  const listeners = new Set<() => void>();
+  const refreshFingerprints = () => {
+    const next = readFingerprints();
+    if (next.length === fingerprints.length && next.every((key, index) => key === fingerprints[index])) return;
+    fingerprints = next;
+    for (const listener of listeners) listener();
+  };
+  const subscribe = (listener: () => void) => {
+    const changed = (event: StorageEvent) => {
+      if ((!event.storageArea || event.storageArea === local) &&
+          (event.key === null || event.key === logoutPrefix + machine || event.key.startsWith(prefix))) refreshFingerprints();
+    };
+    listeners.add(listener);
+    browser?.addEventListener("storage", changed);
+    refreshFingerprints();
+    return () => { listeners.delete(listener); browser?.removeEventListener("storage", changed); };
+  };
 
   // Retire the disk metadata after 24h. A view that saw the original can still check that ID;
   // passing the disk deadline during a click or receipt read never changes its destination.
@@ -225,6 +251,7 @@ export function createPinnedReceiptJournal(runScope: string, trustedReadingScope
       if ((!matching || fingerprint === matching) && !captured.has(fingerprint)) captured.set(fingerprint, identity);
       local.removeItem(key);
     }
+    refreshFingerprints();
   };
   const pruneExpired = async () => {
     if (!trusted || !local || !locks || !current()) return;
@@ -281,6 +308,7 @@ export function createPinnedReceiptJournal(runScope: string, trustedReadingScope
         if (local.getItem(key) !== raw) return { kind: "unavailable" };
         const record = recordFor({ requestId, expectedTurnId }, fingerprint, submittedTextSha256);
         captured.set(fingerprint, { requestId, expectedTurnId });
+        refreshFingerprints();
         return { kind: "reserved", record };
       });
     } catch { return { kind: "unavailable" }; }
@@ -290,13 +318,14 @@ export function createPinnedReceiptJournal(runScope: string, trustedReadingScope
     const matches = (identity?: PinnedIdentity | null) =>
       identity?.requestId === record.requestId && identity.expectedTurnId === record.expectedTurnId;
     if (matches(captured.get(record.fingerprint))) captured.delete(record.fingerprint);
-    if (!locks || !local) return;
+    if (!locks || !local) { refreshFingerprints(); return; }
     try {
       await locks.request(prefix, async () => {
         const key = prefix + record.fingerprint;
         if (current() && matches(pinnedIdentity(local.getItem(key)))) local.removeItem(key);
       });
     } catch { /* A later verified check may release an inaccessible record. */ }
+    refreshFingerprints();
   };
   const withSendLock = async (text: string, attempt: () => Promise<void>): Promise<boolean> => {
     if (!locks) { await attempt(); return true; }
@@ -310,5 +339,5 @@ export function createPinnedReceiptJournal(runScope: string, trustedReadingScope
       return true;
     });
   };
-  return { match, reserve, settle, withSendLock, pruneExpired };
+  return { match, reserve, settle, withSendLock, pruneExpired, subscribe, getFingerprints: () => fingerprints as readonly string[] };
 }

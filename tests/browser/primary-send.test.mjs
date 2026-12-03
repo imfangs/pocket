@@ -36,6 +36,7 @@ for (const engine of engines) {
     const correction = 'change only the answer already in progress';
     await input.fill(correction);
     await page.getByText('Working on ' + turnA, { exact: true }).waitFor();
+    await send.getByText('引导本轮', { exact: true }).waitFor();
     currentTurn = turnB;
     const submitting = page.waitForRequest(r => r.method() === 'POST' && r.url().endsWith('/messages'));
     await send.click(); await submitting;
@@ -112,10 +113,38 @@ for (const engine of engines) {
     assert.deepEqual(h.errors, []); assert.deepEqual(h.unexpected, []);
   });
 
+  test(`${engine}: conflicting live turn IDs offer a read-only check and preserve the draft for the refreshed turn`, async t => {
+    const h = await createHarness(engine); t.after(() => h.close());
+    const first = ids.empty, next = 'a7100000-0000-4000-8000-000000000083';
+    const show = (latest, active) => h.patchHistory(ids.regular, { source: 'desktop', resumeState: 'resumed', runtime: 'active',
+      canSend: true, canCheckActiveTurn: true, latestTurnStatus: 'inProgress', latestTurnId: latest, activeTurnId: active,
+      messages: [{ id: 'work-' + latest, role: 'assistant', text: 'Working on ' + latest, turnId: latest }] });
+    show(first, next);
+    await h.route('**/codex-queue', route => route.fulfill({ json: { available: true, canSendAndOpen: true, items: [] } }));
+    const page = await h.open(), input = editor(page), button = primary(page);
+    const writes = [], draft = 'Use this in the answer I am reading';
+    page.on('request', req => {
+      if (req.method() === 'POST' && /\/(messages|send|codex-queue)$/.test(new URL(req.url()).pathname)) writes.push(req.url());
+    });
+    await page.locator('[data-message-id="work-' + first + '"]').waitFor();
+    await input.fill(draft);
+    const check = button.getByText('核对本轮', { exact: true });
+    await check.waitFor();
+    show(next, next);
+    const reread = page.waitForRequest(req => req.method() === 'GET' && new URL(req.url()).pathname.endsWith('/history'));
+    await check.click(); await reread;
+    await page.locator('[data-message-id="work-' + next + '"]').waitFor();
+    await button.getByText('引导本轮', { exact: true }).waitFor();
+    assert.equal(await input.inputValue(), draft);
+    assert.deepEqual(writes, []); assert.deepEqual(h.errors, []); assert.deepEqual(h.unexpected, []);
+  });
+
   test(`${engine}: ordinary sends keep the previous route for legacy, idle, queued and waiting conversations`, async t => {
     const h = await createHarness(engine); t.after(() => h.close());
     const turn = ids.empty, requests = [];
-    await h.route('**/codex-queue', route => route.fulfill({ json: { available: true, canSendAndOpen: true, items: [] } }));
+    let nativeItems = [];
+    await h.route('**/codex-queue', route => route.fulfill({ json: { available: true, canSendAndOpen: true, items: nativeItems } }));
+    await h.route(`**/codex-queue/${turn}*`, route => route.fulfill({ json: nativeItems[0] }));
     await h.route('**/tasks/*/messages', route => {
       const data = route.request().postDataJSON(); requests.push({ route: 'messages', data });
       return route.fulfill({ json: { requestId: data.requestId, status: data.enqueue ? 'queued' : 'accepted', turnId: turn } });
@@ -129,13 +158,16 @@ for (const engine of engines) {
       activeTurnId: turn, latestTurnId: turn, canCheckActiveTurn: true };
     const queueItem = { id: turn, text: 'existing item', status: 'queued', revision: 0, createdAt: Date.now() };
     const approval = { key: 'approval', kind: 'unsupported', reason: 'Waiting for user', details: '', choices: [], cwd: '/synthetic' };
-    for (const [name, patch, route, queued] of [
-      ['legacy', { canCheckActiveTurn: false }, 'messages', false],
-      ['idle', { runtime: 'idle', latestTurnStatus: 'completed', activeTurnId: null }, 'messages', false],
-      ['queued', { outbox: [queueItem] }, 'messages', true],
-      ['waiting', { canSend: false, pendingRequests: [approval] }, 'send', true],
-      ['off', {}, 'messages', true],
+    for (const [name, patch, route, queued, label] of [
+      ['legacy', { canCheckActiveTurn: false }, 'messages', false, '发送'],
+      ['idle', { runtime: 'idle', latestTurnStatus: 'completed', activeTurnId: null }, 'messages', false, '发送'],
+      ['queued', { outbox: [queueItem] }, 'messages', true, '排队'],
+      ['waiting', { canSend: false, pendingRequests: [approval] }, 'send', true, '排队'],
+      ['unsettled', { ...offlineOwner, activeTurnId: null, canAttemptSend: true }, 'send', true, '排队'],
+      ['off', {}, 'messages', true, '排队'],
     ]) {
+      // An unresolved native receipt prevents a fresh steer probe, including for unrelated text.
+      nativeItems = name === 'unsettled' ? [{ requestId: turn, text: 'An earlier native request', status: 'unknown' }] : [];
       h.patchHistory(ids.regular, { ...running, ...patch, messages: [{ id: name, role: 'assistant', text: name, turnId: turn }] });
       const page = await h.open(), text = 'Follow up in ' + name;
       if (name === 'off') {
@@ -144,13 +176,13 @@ for (const engine of engines) {
       }
       await page.locator(`[data-message-id="${name}"]`).waitFor(); await editor(page).fill(text);
       const response = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith('/' + route));
-      await primary(page).click(); await response;
+      await primary(page).getByText(label, { exact: true }).click(); await response;
       const entry = requests.at(-1);
       assert.equal(entry.route, route); assert.equal(entry.data.text, text); assert.equal(entry.data.expectedTurnId, undefined);
       assert.equal(!!(entry.data.enqueue || entry.data.intent === 'queue-and-open'), queued);
       await page.close();
     }
-    assert.equal(requests.length, 5); assert.deepEqual(h.errors, []); assert.deepEqual(h.unexpected, []);
+    assert.equal(requests.length, 6); assert.deepEqual(h.errors, []); assert.deepEqual(h.unexpected, []);
   });
 
   test(`${engine}: a live Mac without an active ID confirms the displayed latest turn before sending`, async t => {
@@ -207,11 +239,12 @@ for (const engine of engines) {
     const input = editor(page), button = primary(page);
     const hint = page.getByText('发送前会核对原会话。能引导当前轮时直接发送，否则加入 Codex 队列。', { exact: true });
     await input.fill('original draft'); await hint.waitFor();
+    await button.getByText('核对后发送', { exact: true }).waitFor();
     const checking = page.waitForRequest(request => request.method() === 'GET' && request.url().endsWith('/send'));
     await button.click(); await checking;
     await page.locator('.conversation-composer').evaluate(form => form.requestSubmit());
     await input.fill('a later edit');
-    release(); await button.getByText('发送', { exact: true }).waitFor();
+    release(); await button.getByText('核对后发送', { exact: true }).waitFor();
     assert.deepEqual(probes, ['changedDraft']); assert.deepEqual(writes, []);
     assert.equal(await input.inputValue(), 'a later edit');
     mode = 'wrongThread';
@@ -256,7 +289,7 @@ for (const engine of engines) {
     await page.getByText('可能在所选 Mac 打开此会话。忙时排队，本轮完成后自动进入下一轮。', { exact: true }).waitFor();
     const queued = page.waitForResponse(response => response.request().method() === 'POST' &&
       response.url().endsWith('/send') && response.request().postDataJSON().text === 'off always queues');
-    await button.click(); await queued;
+    await button.getByText('排队', { exact: true }).click(); await queued;
     assert.equal(probeCount, 1); assert.equal(posts.length, 2);
     assert.equal(h.count('messages'), 0); assert.ok(posts.every(row => row.intent === 'queue-and-open'));
     assert.deepEqual(h.errors, []); assert.deepEqual(h.unexpected, []);
@@ -344,7 +377,7 @@ for (const engine of engines) {
     });
     const page = await h.open(); await page.getByText('已有的合成回复', { exact: true }).waitFor();
     const input = editor(page); const btn = primary(page);
-    await input.fill('First ordinary text'); await btn.click();
+    await input.fill('First ordinary text'); await btn.getByText('排队', { exact: true }).click();
     const firstPost = await page.waitForFunction(() => document.querySelector('[data-codex-request]'), null, { timeout: 3000 });
     assert.ok(firstPost); assert.equal(posts.length, 1); assert.ok(probes > 0 && probes <= 2);
     assert.equal(posts[0].intent, 'queue-and-open'); assert.match(posts[0].requestId, uuid);
@@ -372,7 +405,7 @@ for (const engine of engines) {
         : route.fulfill({json:{available:true,items:[]}});
     });
     const page=await h.open(); await editor(page).fill('Recover after temporary failure');
-    await primary(page).getByText('发送',{exact:true}).waitFor();
+    await primary(page).getByText('排队',{exact:true}).waitFor();
     await primary(page).click(); await page.locator('[data-codex-request]').waitFor();
     assert.equal(queued.length,1); assert.equal(probes,2);
     assert.equal(h.calls.some(c=>c.action==='messages' && c.method==='POST'), false);
@@ -403,7 +436,7 @@ for (const engine of engines) {
     const cold = await h.open(ids.empty); const input = editor(cold); await input.fill('Preserve this while rechecking');
     await primary(cold).getByText('留在 Pocket 待发',{exact:true}).waitFor();
     allowQueue = true; await cold.getByRole('button',{name:'重试发送连接',exact:true}).click();
-    await primary(cold).getByText('发送',{exact:true}).waitFor();
+    await primary(cold).getByText('排队',{exact:true}).waitFor();
     assert.equal(checks, 2); assert.equal(await input.inputValue(),'Preserve this while rechecking');
     assert.deepEqual(h.errors, []); assert.deepEqual(h.unexpected, []);
   });
@@ -431,7 +464,7 @@ for (const engine of engines) {
       nativePosts.push(route.request().postDataJSON());await route.abort('failed');
     });
     const page=await h.open();const input=editor(page);
-    await input.fill(text);await primary(page).getByText('发送',{exact:true}).click();
+    await input.fill(text);await primary(page).getByText('排队',{exact:true}).click();
     await page.getByText('Codex 队列回执待核对',{exact:true}).waitFor();
     assert.equal(nativePosts.length,1);const id=nativePosts[0].requestId;
     const saved = await page.evaluate(requestId => [localStorage, sessionStorage].flatMap(storage =>
@@ -443,13 +476,13 @@ for (const engine of engines) {
     // A new view has only the request fingerprint. Its original owner is live before the queue list arrives.
     await input.fill('');phase='live';h.patchHistory(ids.regular,{});await page.reload();
     await input.fill(text);const before=receiptReads.length;
-    await primary(page).getByText('发送',{exact:true}).click();
+    await primary(page).getByText('核对发送状态',{exact:true}).click();
     await page.locator(`[data-codex-request="${id}"]`).getByText('暂未查到新的回执，可以稍后再核对。').waitFor();
     assert.ok(receiptReads.length>before);assert.equal(h.count('messages'),0);
     // Now it can only keep text locally. The explicit button still checks the old UUID before storing new work.
     releaseList();await input.fill('');phase='pocket';h.patchHistory(ids.regular,offlineOwner);await page.reload();await input.fill(text);
     const count=receiptReads.length;
-    await primary(page).getByText('留在 Pocket 待发',{exact:true}).click();
+    await primary(page).getByText('核对发送状态',{exact:true}).click();
     await page.locator(`[data-codex-request="${id}"]`).getByText('暂未查到新的回执，可以稍后再核对。').waitFor();
     assert.ok(receiptReads.length>count);assert.ok(receiptReads.every(value=>value===id));assert.equal(await input.inputValue(),text);
     assert.equal(nativePosts.length,1);assert.equal(h.count('messages'),0);assert.deepEqual(h.unexpected,[]);assert.deepEqual(h.errors,[]);

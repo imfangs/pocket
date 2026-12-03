@@ -30,7 +30,7 @@ function assertPrimaryAction(html, { type, disabled, text }) {
 test('an archived conversation offers explicit restore on its sole main action while retaining the query', () => {
   const { html, drafts } = renderArchived();
   assertPrimaryAction(html, { type: 'button', disabled: false, text: '取消归档' });
-  assert.doesNotMatch(html, />加入队列<\/button>|>发送<\/button>/);
+  assert.doesNotMatch(html, />(?:排队|发送|引导本轮|核对后发送)<\/button>/);
   assert.match(html, />继续这个想法<\/textarea>/);
   assert.equal(drafts.get(id).text, '继续这个想法');
 });

@@ -8,10 +8,11 @@ import StopExecution from "./StopExecution";
 import TurnDuration from "./TurnDuration";
 import QuestionPrompts from "./QuestionPrompts";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ArchiveRestore, ArrowDown, ChevronDown, RefreshCw, Send, LoaderCircle } from "lucide-react";
+import { ArchiveRestore, ArrowDown, ChevronDown, CornerLeftUp, ListPlus, RefreshCw, Send, LoaderCircle } from "lucide-react";
 import { api } from "./api";
 import { sameQueueFiles, useCodexQueue } from "./codexQueue";
 import { createPinnedReceiptJournal, type PinnedReceiptRecord } from "./queueReceiptJournal";
+import { useDraftReceiptMatch } from "./useDraftReceiptMatch";
 import { forgetUploadReservation, queueFingerprint, reservationFingerprints, sameQueueDraft } from "./queueRequestIdentity";
 import { CodexQueueReceipts } from "./CodexQueueReceipts";
 import { isMissingOriginalReceipt, withManualNativeCheck } from "./receiptCheck";
@@ -89,6 +90,9 @@ const statuses: Record<string, string> = {
 const emptyQueryTargets: ReadonlyMap<string, HTMLElement> = new Map();
 const isTurnId = (value: unknown): value is string =>
   typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
+const pendingPin = (entries: readonly SubmittedQuery[], scope: string, text: string) => entries.find(item =>
+  item.pinnedScope === scope && item.expectedTurnId && item.submittedTextSha256 && item.text.trim() === text &&
+  !item.echoed && !item.dismissed && ["submitting", "pending", "unknown", "not_found"].includes(item.status));
 export default function Conversation({
   thread,
   drafts,
@@ -173,6 +177,7 @@ export default function Conversation({
   const activityEpoch = useRef(0);
   const runScope = `${currentMachineId() ?? "local"}:${readingScope ?? "unscoped"}:${thread.id}`;
   const pinnedJournal = useMemo(() => createPinnedReceiptJournal(runScope, trustedReceiptScope), [runScope, trustedReceiptScope]);
+  const pinnedFingerprints = useSyncExternalStore(pinnedJournal.subscribe, pinnedJournal.getFingerprints, pinnedJournal.getFingerprints);
   useEffect(() => { void pinnedJournal.pruneExpired(); }, [pinnedJournal]);
   const runScopeRef = useRef(runScope); runScopeRef.current = runScope;
   const [runObservation, setRunObservation] = useState<RuntimeObservation | null>(null);
@@ -499,9 +504,10 @@ export default function Conversation({
     history.canSend && history.resumeState === "resumed" && history.runtime === "active" && history.latestTurnStatus === "inProgress" &&
     !history.queuePaused && !history.outbox?.length && !history.pendingRequests?.length && !history.compaction?.active &&
     isTurnId(history.latestTurnId) ? history.latestTurnId : null;
+  const visibleTurnMismatch = !!visibleTurn && !!history?.activeTurnId && history.activeTurnId !== visibleTurn;
   const useDeliveryQueue = newMessage && !visibleTurn && !freshDesktop();
   const nativePrimary = useDeliveryQueue && canDeliverText && (!attachments.length || codexQueue.canSendAttachments);
-  const canRecheckOriginalTurn = autoDirect && !attachments.length && canDeliverText && networkObserved.current.history &&
+  const canRecheckOriginalTurn = autoDirect && !attachments.length && canDeliverText && !codexQueue.outstanding && networkObserved.current.history &&
     history?.source === "rollout" && history.canCheckActiveTurn && history.canAttemptSend !== false && !compatibilityCode &&
     !history.queuePaused && !history.outbox?.length && !history.pendingRequests?.length;
   const waitingForUploads = nativePrimary && !filesReady && !codexQueue.canReserveNativeAttachments;
@@ -509,9 +515,13 @@ export default function Conversation({
     (file.attachment?.kind === "image" ? file.attachment.size : 0), 0) > codexQueue.maxNativeImageBytes;
   const discoveringDelivery = useDeliveryQueue && !nativePrimary && codexQueue.discovery === "checking";
   const pocketOnly = useDeliveryQueue && !nativePrimary && !discoveringDelivery;
-  const uncertainSameText = newMessage && codexQueue.items.some(row => (!!row.text || !!row.attachmentIds?.length) &&
-    row.text === draft.text.trim() && sameQueueFiles(row.attachmentIds, selectedIds) &&
-    (codexQueue.busy.has(row.requestId) || codexQueue.needsReview.has(row.requestId) || row.status === "pending" || row.status === "unknown"));
+  const draftText = draft.text.trim();
+  const knownReceipt = newMessage && ((!selectedIds.length && !!pendingPin(submitted, runScope, draftText)) ||
+    codexQueue.items.some(row => (!!row.text || !!row.attachmentIds?.length) && row.text === draftText && sameQueueFiles(row.attachmentIds, selectedIds) &&
+      (codexQueue.busy.has(row.requestId) || codexQueue.needsReview.has(row.requestId) || row.status === "pending" || row.status === "unknown")));
+  const receiptMatch = useDraftReceiptMatch(runScope, newMessage ? draftText : "", newMessage ? selectedIds : [],
+    pinnedFingerprints, codexQueue.unresolvedFingerprints, knownReceipt);
+  const uncertainSameText = receiptMatch === "match";
   const working = conversationIsWorking(history, { observed: activityObserved,
     online, available: targetAvailable && !compatibilityCode && !showingDiskPreview && !earlier.active,
     connectionPending: connecting || connectionFailed, readFailed: !!historyError,
@@ -854,8 +864,7 @@ export default function Conversation({
       try {
         let previous = await pinnedJournal.match(draft.text);
         if (!previous) {
-          const local = submissions.getThread(thread.id).find(item => item.pinnedScope === runScope && item.expectedTurnId &&
-            item.text.trim() === draft.text.trim() && !item.echoed && !item.dismissed && ["submitting", "pending", "unknown", "not_found"].includes(item.status));
+          const local = pendingPin(submissions.getThread(thread.id), runScope, draftText);
           if (local?.expectedTurnId && local.submittedTextSha256) previous = { route: "messages", requestId: local.requestId,
             expectedTurnId: local.expectedTurnId, submittedTextSha256: local.submittedTextSha256,
             fingerprint: await queueFingerprint(runScope, draft.text.trim(), []) };
@@ -871,11 +880,11 @@ export default function Conversation({
     // journal is busy. Only the original executor can admit this follow-up.
     const displayed = plainText && !saveInPocket ? visibleTurn : null;
     let expectedTurnId = displayed;
-    let visibleTurnChanged = !!displayed && !!history?.activeTurnId && history.activeTurnId !== displayed;
+    let visibleTurnChanged = !!displayed && visibleTurnMismatch;
     // Older capable Macs supplied the latest live turn without a separate active
     // ID. Confirm that turn, and recheck a live sample that expired before Send.
     const recheckDisplayed = !!displayed && !visibleTurnChanged && (!history?.activeTurnId || !freshDesktop());
-    if (recheckDisplayed || newMessage && !saveInPocket && canRecheckOriginalTurn && !codexQueue.hasOutstanding()) {
+    if (!uncertainSameText && (recheckDisplayed || newMessage && !saveInPocket && canRecheckOriginalTurn && !codexQueue.hasOutstanding())) {
       checkingNativeDraft.current = true;
       setSending(true);
       try {
@@ -940,6 +949,9 @@ export default function Conversation({
         }
       } finally { checkingNativeDraft.current = false; }
     }
+    // Another view may already have settled the receipt shown on this button.
+    // A tap on "check" may read the original, but must never become a fresh send.
+    if (uncertainSameText) return;
     if (visibleTurnChanged) {
       if (owns()) { setError("会话状态已变化，本次操作已停止，请确认后再操作。"); void load(); }
       return;
@@ -1183,17 +1195,22 @@ export default function Conversation({
     messageOccurrences.set(message.id, occurrence + 1);
     return renderMessageKey(message, occurrence);
   };
-  const primaryLabel = () => {
-    if (restoreOnlyAction) return restoring ? t("取消归档中…") : t("取消归档");
-    if (connectionOnlyAction) return connecting ? t("连接中…") : t("重试连接");
-    if (sending || codexQueue.preparing) return t("提交中…");
-    if (draft.requestId || uncertainSameText) return t("核对发送状态");
-    if (managementBlocked) return t("暂不可发送");
-    if (discoveringDelivery) return t("正在检查发送方式…");
-    if (pocketOnly) return t("留在 Pocket 待发");
-    if (nativePrimary || sendAndConnect || !hasComposerContent && canDeliverText) return t("发送");
-    return enqueue ? t("加入队列") : t("发送");
-  };
+  const primaryAction = (() => {
+    if (restoreOnlyAction) return restoring ? { label: t("取消归档中…"), icon: LoaderCircle } : { label: t("取消归档"), icon: ArchiveRestore };
+    if (connectionOnlyAction) return connecting ? { label: t("连接中…"), icon: LoaderCircle } : { label: t("重试连接"), icon: RefreshCw };
+    if (sending || codexQueue.preparing) return { label: t("提交中…"), icon: Send };
+    if (draft.requestId || uncertainSameText) return { label: t("核对发送状态"), icon: RefreshCw };
+    if (managementBlocked) return { label: t("暂不可发送"), icon: Send };
+    if (receiptMatch === "checking") return { label: t("核对后发送"), icon: RefreshCw };
+    if (discoveringDelivery) return { label: t("正在检查发送方式…"), icon: Send };
+    if (pocketOnly) return { label: t("留在 Pocket 待发"), icon: ListPlus };
+    if (newMessage && visibleTurnMismatch) return { label: t("核对本轮"), icon: RefreshCw };
+    if (newMessage && visibleTurn) return { label: t("引导本轮"), icon: CornerLeftUp };
+    if (nativePrimary && canRecheckOriginalTurn) return { label: t("核对后发送"), icon: Send };
+    if (!hasComposerContent && (canDeliverText || sendAndConnect)) return { label: t("发送"), icon: Send };
+    if (nativePrimary || enqueue) return { label: t("排队"), icon: ListPlus };
+    return { label: t("发送"), icon: Send };
+  })();
   return (
     <section ref={conversationRoot} className="conversation" aria-label={t("会话历史与发送")}>
       <div className="conversation-feed">
@@ -1440,8 +1457,8 @@ export default function Conversation({
                 (!nativePrimary && !uncertainSameText && (enqueue ? !canQueue : !targetAvailable || !history?.canSend))))
             }
           >
-            {restoring || connectionOnlyAction && connecting ? <AppIcon icon={LoaderCircle} kind="action" className="composer-connection-spinner" aria-hidden="true" /> : restoreOnlyAction ? <AppIcon icon={ArchiveRestore} kind="action" aria-hidden="true" /> : connectionOnlyAction ? <AppIcon icon={RefreshCw} kind="action" aria-hidden="true" /> : <AppIcon icon={Send} kind="action" />}
-            {primaryLabel()}
+            <AppIcon icon={primaryAction.icon} kind="action" className={primaryAction.icon === LoaderCircle ? "composer-connection-spinner" : undefined} />
+            {primaryAction.label}
           </Button>
         </div>
       </form>

@@ -75,7 +75,7 @@ for (const engine of engines) {
     await h.route('**/tasks/*/messages**',route=>{if(route.request().method()==='POST'){assert.ok(!reserved);reserved=route.request().postDataJSON();}else{assert.equal(new URL(route.request().url()).pathname.split('/').at(-1),reserved.requestId);reads++;}const result=receipt();if(result.nativeStatus)nativeReplies++;return route.fulfill({json:result});});
     await h.route('**/tasks/*/send',route=>{direct.push(1);return route.abort();});
     const page=await h.open();await input(page).fill('Two files for the original chat');const picked=await addFiles(page,[plain,photo]);
-    await primary(page).getByText('发送',{exact:true}).click();await page.getByText('附件上传后发往 Codex',{exact:true}).first().waitFor();
+    await primary(page).getByText('排队',{exact:true}).click();await page.getByText('附件上传后发往 Codex',{exact:true}).first().waitFor();
     assert.ok(reserved);assert.deepEqual(reserved.attachmentUploads.map(x=>x.id),picked);assert.equal(reserved.nativeDelivery,'queue-and-open');
     assert.equal(reserved.text,'Two files for the original chat');assert.equal(await input(page).inputValue(),'');
     await page.locator('[data-inspector-close]').click();await page.locator('.inspector').waitFor({state:'detached'});paused.release();
@@ -144,7 +144,7 @@ for (const engine of engines) {
     const page=await h.open(), caption='Original request with a file'; await input(page).fill(caption);const ids0=await addFiles(page,[plain]);
     // Complete a plain draft PUT after its separate reservation lost the acknowledgement.
     while (!store.puts.length) await page.waitForTimeout(20);
-    await primary(page).getByText('发送',{exact:true}).click();
+    await primary(page).getByText('排队',{exact:true}).click();
     await page.waitForFunction(()=>Object.keys(sessionStorage).some(k=>k.startsWith('pocket.native-upload.pending')));
     assert.equal(posts.length,1);const original=posts[0].requestId;assert.equal(posts[0].nativeDelivery,'queue-and-open');
     paused.release();const end=Date.now()+6000;while (!store.values.size && Date.now()<end) await page.waitForTimeout(30);assert.equal(store.values.size,1);

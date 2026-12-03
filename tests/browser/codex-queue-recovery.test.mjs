@@ -146,7 +146,7 @@ for (const engine of engines) {
         reply(route,row??{error:'missing'},row?200:404);
     });
     const owner=await h.open();await input(owner).fill(text);
-    await owner.locator('.conversation-composer').getByRole('button',{name:'发送',exact:true}).waitFor();
+    await owner.locator('.conversation-composer').getByRole('button',{name:'排队',exact:true}).waitFor();
     gateSecond=true;const spectator=await h.open();await readerWaiting.promise;
     await send(owner).click();await owner.getByText('Codex 队列回执待核对',{exact:true}).waitFor();
     await owner.close();allowList.resolve();

@@ -11,6 +11,7 @@ const digest = createHash("sha256").update(originalText).digest("hex");
 const unavailableHistory = { source: "rollout", runtime: "unavailable", canSend: false, canAttemptSend: false };
 const editor = page => page.getByRole("textbox", { name: "发送消息", exact: true });
 const primary = page => page.locator(".conversation-composer button.primary");
+const action = (page, label) => primary(page).getByText(label, { exact: true });
 const pinnedRows = page => page.evaluate(() => Object.entries(localStorage).filter(([key]) => key.startsWith("pocket.messages.pinned.")));
 const settleClick = page => page.waitForFunction(() => !document.querySelector(".conversation-composer button.primary")?.disabled);
 
@@ -57,7 +58,7 @@ async function startPinned(h, fixture) {
   const page = await h.open();
   await editor(page).fill(originalText);
   await page.getByText("发送前会核对原会话。能引导当前轮时直接发送，否则加入 Codex 队列。", { exact: true }).waitFor();
-  await primary(page).click();
+  await action(page, "核对后发送").click();
   const { requestId, expectedTurnId } = await fixture.applied;
   assert.equal(expectedTurnId, turnA);
   const disk = await pinnedRows(page);
@@ -75,25 +76,58 @@ for (const engine of engines) {
     h.patchHistory(ids.regular, unavailableHistory);
     const page = await h.open();
     await editor(page).fill(originalText);
+    await action(page, "核对发送状态").waitFor();
+    // Finish an older input's fingerprint after the user has already retyped the original.
+    await page.evaluate(slowText => {
+      const digest = crypto.subtle.digest.bind(crypto.subtle);
+      const gate = Promise.withResolvers(), finished = Promise.withResolvers();
+      window.releaseDraftDigest = () => { gate.resolve(); return finished.promise; };
+      crypto.subtle.digest = async (algorithm, data) => {
+        if (!new TextDecoder().decode(data).includes(slowText)) return digest(algorithm, data);
+        window.draftDigestWaiting = true;
+        await gate.promise;
+        const result = await digest(algorithm, data);
+        crypto.subtle.digest = digest;
+        finished.resolve();
+        return result;
+      };
+    }, independentText);
+    await editor(page).fill(independentText);
+    await page.waitForFunction(() => window.draftDigestWaiting === true);
+    await editor(page).fill(originalText);
+    await action(page, "核对发送状态").waitFor();
+    await page.evaluate(() => window.releaseDraftDigest());
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await primary(page).innerText(), "核对发送状态");
+    // The same text in another chat has no link to this chat's original receipt.
+    h.patchHistory(ids.empty, unavailableHistory);
+    for (const [thread, label] of [[ids.empty, "排队"], [ids.regular, "核对发送状态"]]) {
+      await page.locator("[data-inspector-close]").click();
+      await page.locator(".inspector").waitFor({ state: "detached" });
+      await page.locator(`[data-swipe-row-id="${thread}"] .task-select`).click();
+      await editor(page).fill(originalText);
+      await action(page, label).waitFor();
+    }
+    assert.equal(fixture.writes.length, 1);
     for (const mode of ["404", "missing", "unknown", "id", "hash", "expected", "turn"]) {
       fixture.setMode(mode);
       const read = page.waitForResponse(response => new URL(response.url()).pathname.endsWith("/messages/" + start.requestId));
-      await primary(page).click(); await read; await settleClick(page);
+      await action(page, "核对发送状态").click(); await read; await settleClick(page);
       assert.equal(await editor(page).inputValue(), originalText);
       assert.equal((await pinnedRows(page)).length, 1);
       assert.deepEqual(fixture.writes.map(write => write.route), ["messages"]);
     }
     assert.ok(fixture.reads.every(row => row.id === start.requestId));
-    await editor(page).fill(independentText); await primary(page).click();
+    await editor(page).fill(independentText); await action(page, "排队").click();
     await page.getByText("已加入 Codex 队列，等待桌面接收", { exact: true }).waitFor();
     assert.deepEqual(fixture.writes.map(write => write.body.text), [originalText, independentText]);
     fixture.setMode("accepted");
-    await editor(page).fill(originalText); await primary(page).click();
+    await editor(page).fill(originalText); await action(page, "核对发送状态").click();
     await page.waitForFunction(() => !document.querySelector(".conversation-composer textarea").value &&
       !Object.keys(localStorage).some(key => key.startsWith("pocket.messages.pinned.")));
     assert.equal(fixture.writes.length, 2);
     assert.deepEqual(fixture.probes, ["reconnect"]);
-    await editor(page).fill(originalText); await primary(page).click();
+    await editor(page).fill(originalText); await action(page, "排队").click();
     await page.waitForFunction(() => document.querySelectorAll("[data-codex-request]").length === 2);
     assert.deepEqual(fixture.writes.map(write => write.route), ["messages", "native", "native"]);
     assert.notEqual(fixture.writes[2].body.requestId, start.requestId);
@@ -118,10 +152,10 @@ for (const engine of engines) {
     for (const mode of ["404", "rejected"]) {
       fixture.setMode(mode);
       const read = page.waitForResponse(response => new URL(response.url()).pathname.endsWith("/messages/" + start.requestId));
-      await primary(page).click(); await read; await settleClick(page);
+      await action(page, "核对发送状态").click(); await read; await settleClick(page);
       assert.equal(fixture.writes.length, 1); assert.equal(await editor(page).inputValue(), originalText);
     }
-    await primary(page).click();
+    await action(page, "排队").click();
     await page.getByText("已加入 Codex 队列，等待桌面接收", { exact: true }).waitFor();
     assert.deepEqual(fixture.writes.map(write => write.route), ["messages", "native"]);
     assert.notEqual(fixture.writes[1].body.requestId, start.requestId);

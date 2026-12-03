@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHarness, engines, ids } from './fixture.mjs';
 
 const formInput = page => page.getByRole('textbox', { name: '发送消息', exact: true });
-const queueAction = page => page.locator('.conversation-composer').getByRole('button', { name: '发送', exact: true });
+const queueAction = page => page.locator('.conversation-composer').getByRole('button', { name: '排队', exact: true });
 const disconnected = { source: 'rollout', runtime: 'unavailable', canSend: false, canAttemptSend: false,
   connection: { status: 'failed', code: 'desktop_disconnected', checkedAt: Date.now() } };
 
@@ -89,7 +89,8 @@ for (const engine of engines) {
     // The user intentionally edits the ordinary draft before reloading.
     await input.fill(''); await page.reload();
     const card = page.locator(`[data-codex-request="${posts[0]}"]`);
-    await card.waitFor(); await input.fill(text); await queueAction(page).click();
+    await card.waitFor(); await input.fill(text);
+    await page.locator('.conversation-composer').getByRole('button', { name: '核对发送状态', exact: true }).click();
     await card.getByText('暂未查到新的回执，可以稍后再核对。').waitFor();
     assert.equal(posts.length, 1); assert.ok(checks.every(id => id === posts[0]));
     assert.ok(depths.includes('deep'), 'submitting identical unknown text checks deeply instead of posting');

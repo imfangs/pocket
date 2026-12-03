@@ -47,7 +47,10 @@ function createQueueView(threadId: string, scope: string, trustedReadingScope?: 
   const withdrawals = createWithdrawals(threadId,scope,() => emit());
   let canWithdrawOwnQueued = false;
   const withdrawable = new Map<string, number>();
-  const snapshot = () => ({ needsReview: new Set(needsReview), available, canWithdrawOwnQueued, withdrawable:new Map(withdrawable), withdrawals:new Map(withdrawals.records), withdrawing:new Set(withdrawals.busy), canSendAndOpen, canSendAttachments, canReserveNativeAttachments, maxNativeImageBytes,
+  const hasOutstanding = () => hashes.size > 0 || [...rows.values()].some(unsettled);
+  const snapshot = () => ({ needsReview: new Set(needsReview), outstanding: hasOutstanding(),
+    unresolvedFingerprints: [...rows.values()].filter(row => unsettled(row) || needsReview.has(row.requestId)).flatMap(row => hashes.get(row.requestId) ?? []),
+    available, canWithdrawOwnQueued, withdrawable:new Map(withdrawable), withdrawals:new Map(withdrawals.records), withdrawing:new Set(withdrawals.busy), canSendAndOpen, canSendAttachments, canReserveNativeAttachments, maxNativeImageBytes,
     attachmentNames: new Map(names), discovery, preparing, items: [...rows.values()], busy: new Set(busy), manualChecks: new Map(manualChecks), settledAt: new Map(settledAt) });
   let state = snapshot();
   const emit = () => { state = snapshot(); listeners.forEach(fn => fn()); };
@@ -182,7 +185,7 @@ function createQueueView(threadId: string, scope: string, trustedReadingScope?: 
   };
   return {
     get: () => state, check, finishReview, reportManualCheck,
-    hasOutstanding() { syncJournal(); return hashes.size > 0 || [...rows.values()].some(unsettled); },
+    hasOutstanding() { syncJournal(); return hasOutstanding(); },
     watchJournal: () => { const unsubscribe = journal.subscribe(syncJournal); syncJournal(); return unsubscribe; },
     async observeEcho(source: History | SavedTranscript, signal: AbortSignal) {
       for (const id of needsReview) {

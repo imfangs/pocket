@@ -7,11 +7,47 @@ const shape = async element => element.evaluate(node => {
   const range = document.createRange(); range.selectNodeContents(node);
   const text = range.getBoundingClientRect();
   return { left: box.left, right: box.right, top: box.top, bottom: box.bottom,
-    width: box.width, height: box.height, textLeft: text.left, textRight: text.right };
+    width: box.width, height: box.height, textLeft: text.left, textRight: text.right, textTop: text.top, textBottom: text.bottom };
 });
 const fits = box => assert.ok(box.textLeft >= box.left - 1 && box.textRight <= box.right + 1, JSON.stringify(box));
 
 for (const engine of engines) {
+  test(`${engine}: the send button shows its delivery action inside a 320px English composer`, async t => {
+    const h = await createHarness(engine, { width: 320, locale: 'en-US' }); t.after(() => h.close());
+    await h.route('**/codex-queue', route => route.fulfill({ json: { available: true, canSendAndOpen: true, items: [] } }));
+    const turn = ids.empty;
+    const saved = { source: 'rollout', runtime: 'unavailable', canSend: false, activeTurnId: null };
+    const running = { source: 'desktop', resumeState: 'resumed', runtime: 'active', canSend: true, canCheckActiveTurn: true,
+      activeTurnId: turn, latestTurnId: turn, latestTurnStatus: 'inProgress' };
+    for (const [label, patch] of [
+      ['Queue', { ...saved, canAttemptSend: false, canCheckActiveTurn: false }],
+      ['Check and send', { ...saved, canAttemptSend: true, canCheckActiveTurn: true }],
+      ['Check this turn', { ...running, activeTurnId: ids.regular }],
+      ['Steer this turn', running],
+    ]) {
+      h.patchHistory(ids.regular, { ...patch, messages: [{ id: 'example', role: 'assistant', text: label, turnId: turn }] });
+      const page = await h.open(), form = page.locator('.conversation-composer');
+      await page.locator('[data-message-id="example"]').getByText(label, { exact: true }).waitFor();
+      const input = form.locator('textarea');
+      await input.fill('An update from the phone');
+      const button = form.getByRole('button', { name: label, exact: true });
+      await button.getByText(label, { exact: true }).waitFor();
+      const box = await shape(button);
+      fits(box);
+      assert.ok(box.textTop >= box.top - 1 && box.textBottom <= box.bottom + 1, JSON.stringify(box));
+      assert.ok(box.left >= 0 && box.right <= 321 && box.top >= 0 && box.bottom <= 845, JSON.stringify(box));
+      await button.click({ trial: true });
+      if (label === 'Queue') {
+        await input.fill('');
+        const empty = form.getByRole('button', { name: 'Send', exact: true });
+        await empty.waitFor();
+        assert.equal(await empty.isDisabled(), true);
+      }
+      await page.close();
+    }
+    assert.deepEqual(h.errors, []); assert.deepEqual(h.unexpected, []);
+  });
+
   test(`${engine}: English status text and one-row phone filters keep separate reading space`, { timeout: 30000 }, async () => {
     for (const width of [320, 390]) {
       const h = await createHarness(engine, { width, locale: 'en-US' });

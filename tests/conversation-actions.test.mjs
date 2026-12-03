@@ -48,7 +48,7 @@ test('pending approval blocks direct dispatch and preserves the existing queued 
 });
 test('archived tasks cannot enqueue or directly dispatch and unknown submissions only offer verification',()=>{
  const ui=render({}, {archived:true});
- assert.equal(ui.buttons.find(b=>b.text==='加入队列')?.disabled,true);
+ assert.equal(ui.buttons.find(b=>b.text==='排队')?.disabled,true);
  assert.equal(ui.queue.allowSend,false);
  assert.equal(ui.queue.items[0].status,'queued', 'archiving does not silently discard the saved query');
  const unknown=render({outbox:[{id:'q',text:'Next',status:'unknown',revision:0}]});

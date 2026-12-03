@@ -207,6 +207,24 @@ function pinnedTab(shared, locks = navigator.locks) {
 }
 const pinned = tab => createPinnedReceiptJournal(run, "source-a", tab);
 
+test("a composer sees scoped pending fingerprints without claiming another tab's receipt", async () => {
+  const shared = new MemoryStorage(), owner = pinned(pinnedTab(shared)), tab = pinnedTab(shared), view = pinned(tab);
+  const changes = [];
+  const stop = view.subscribe(() => changes.push(view.getFingerprints()));
+  const { record } = await owner.reserve(pinnedBody, a, tid);
+  const [key] = shared.data.keys();
+  tab.storageEvent(key);
+  assert.deepEqual(view.getFingerprints(), [record.fingerprint]);
+  assert.strictEqual(view.getFingerprints(), changes[0]);
+  const elsewhere = createPinnedReceiptJournal(run.replace(tid, tid2), "source-a", tab);
+  assert.deepEqual(elsewhere.getFingerprints(), []);
+  await owner.settle(record);
+  tab.storageEvent(key);
+  assert.deepEqual(changes, [[record.fingerprint], []]);
+  assert.equal(await view.match(pinnedBody), null);
+  stop();
+});
+
 test("pinned writes reserve a recoverable scoped identity, keeping text, its bare digest and attachments off disk", async () => {
   const shared = new MemoryStorage(), tab = pinnedTab(shared), journal = pinned(tab);
   const digest = createHash("sha256").update(pinnedBody).digest("hex");
@@ -276,11 +294,13 @@ test("matching at the retention boundary checks only the captured ID, without ex
   const atExpiry = pinned(pinnedTab(shared));
   await atExpiry.pruneExpired();
   assert.equal(shared.length, 0);
+  assert.deepEqual(atExpiry.getFingerprints(), [prior.fingerprint]);
   assert.deepEqual(await atExpiry.match(pinnedBody), prior);
   assert.equal(await pinned(pinnedTab(shared)).match(pinnedBody), null);
   assert.deepEqual(await reopened.reserve(pinnedBody, b, tid2), { kind: "existing", record: prior });
   assert.deepEqual(await atExpiry.match(pinnedBody), prior);
   await atExpiry.settle(prior);
+  assert.deepEqual(atExpiry.getFingerprints(), []);
   assert.equal(await atExpiry.match(pinnedBody), null);
   const later = await atExpiry.reserve(pinnedBody, b, tid2);
   assert.equal(later.kind, "reserved");
