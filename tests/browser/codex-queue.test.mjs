@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHarness, engines, ids } from './fixture.mjs';
+import { createHarness, engines, ids, refresh } from './fixture.mjs';
 
 const formInput = page => page.getByRole('textbox', { name: '发送消息', exact: true });
 const queueAction = page => page.locator('.conversation-composer').getByRole('button', { name: '排队', exact: true });
@@ -8,6 +8,58 @@ const disconnected = { source: 'rollout', runtime: 'unavailable', canSend: false
   connection: { status: 'failed', code: 'desktop_disconnected', checkedAt: Date.now() } };
 
 for (const engine of engines) {
+  test(`${engine}: an exact native echo wakes its receipt while a late first POST preserves the next submission`, { timeout: 25000 }, async t => {
+    const h = await createHarness(engine, { width: 390 }); t.after(() => h.close());
+    h.patchHistory(ids.regular, disconnected);
+    const first = 'original queue message', second = 'another queue message', newer = 'new draft after both clicks';
+    const turnId = 'a7100000-0000-4000-8000-000000000014';
+    const received = [Promise.withResolvers(), Promise.withResolvers()];
+    const replies = [Promise.withResolvers(), Promise.withResolvers()];
+    const writes = [], reads = [];
+    t.after(() => replies.forEach(gate => gate.resolve()));
+    await h.route('**/codex-queue**', async route => {
+      const req = route.request(), path = new URL(req.url()).pathname;
+      if (req.method() === 'POST') {
+        const body = req.postDataJSON(), index = writes.length;
+        writes.push(body);
+        assert.ok(index < 2, 'duplicate queue write');
+        received[index].resolve(body);
+        await replies[index].promise;
+        return route.fulfill({ json: { ...body, status: 'native_queued' } });
+      }
+      if (path.endsWith('/codex-queue')) return route.fulfill({ json: { available: true, items: [] } });
+      const requestId = path.split('/').at(-1);
+      reads.push(requestId);
+      assert.equal(requestId, writes[0].requestId);
+      return route.fulfill({ json: { requestId, text: first, status: 'accepted', turnId } });
+    });
+    const page = await h.open(), input = formInput(page), button = page.locator('.conversation-composer button.primary');
+    await input.fill(first); await queueAction(page).click();
+    const a = await received[0].promise;
+    const receipt = page.locator(`[data-codex-request="${a.requestId}"]`);
+    await receipt.waitFor();
+    h.seedThread(ids.regular, { messages: [{ id: 'saved-a', role: 'user', receiptEchoId: a.requestId, turnId, text: first }] });
+    await refresh(page);
+    await receipt.waitFor({ state: 'detached', timeout: 3500 });
+    assert.deepEqual(reads, [a.requestId]);
+    assert.equal(await input.inputValue(), '');
+    await input.fill(second); await queueAction(page).click();
+    const b = await received[1].promise;
+    assert.notEqual(b.requestId, a.requestId);
+    await input.fill(newer);
+    const firstReply = page.waitForResponse(response => response.request().method() === 'POST' &&
+      response.url().endsWith('/codex-queue') && response.request().postDataJSON().requestId === a.requestId);
+    replies[0].resolve(); await (await firstReply).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await button.isDisabled(), true, 'the older reply unlocked a newer POST');
+    assert.match(await button.innerText(), /提交中/);
+    assert.equal(await receipt.count(), 0);
+    replies[1].resolve(); await queueAction(page).waitFor();
+    assert.equal(await input.inputValue(), newer);
+    assert.deepEqual(writes.map(row => row.text), [first, second]);
+    assert.deepEqual(h.errors, []);
+  });
+
   test(`${engine}: a new text uses the native queue once and checks its receipt after a lost reply`, { timeout: 40000 }, async t => {
     const h = await createHarness(engine, { width: 375 }); t.after(() => h.close());
     // The previous native-queue service has no combined send/open capability.

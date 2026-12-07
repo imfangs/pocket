@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { captureDraft } from '../src/draftTransaction.ts';
+import { acknowledgedNativeDraft, bindNativeDraft, captureDraft } from '../src/draftTransaction.ts';
 
 test('a late queue save cannot delete a newer edit in a reopened view', () => {
   const key = 'task/outbox/item';
@@ -50,4 +50,18 @@ test('adding a submission ID retains ownership without changing another task dra
   assert.equal(submission.current(), true);
   assert.equal(submission.clear(), true);
   assert.equal(drafts.get('other'), other);
+});
+
+test('returning to a chat consumes only the exact native draft acknowledged by its queue', () => {
+  const receipt = { requestId: 'receipt-a', text: 'same text', status: 'native_queued', attachmentIds: ['one', 'two'] };
+  const draft = { text: '  same text ', attachments: [{ id: 'one' }, { id: 'two' }] };
+  bindNativeDraft(draft, 'first/thread', receipt.requestId);
+  assert.equal(acknowledgedNativeDraft(draft, 'first/thread', [receipt]), true);
+  assert.equal(acknowledgedNativeDraft(draft, 'first/thread', [{ ...receipt, status: 'accepted', text: '', turnId: 'turn-a' }]), true);
+  assert.equal(acknowledgedNativeDraft({ ...draft }, 'first/thread', [receipt]), false, 'an edit back to identical content is a different draft');
+  assert.equal(acknowledgedNativeDraft(draft, 'other/thread', [receipt]), false);
+  for (const patch of [{ status: 'unknown' }, { status: 'pending' }, { status: 'rejected' }, { status: 'accepted', text: '' }, { requestId: 'another' },
+    { text: 'edited in the queue' }, { text: '' }, { attachmentIds: ['two', 'one'] }, { withdrawal: { status: 'withdrawn' } }]) {
+    assert.equal(acknowledgedNativeDraft(draft, 'first/thread', [{ ...receipt, ...patch }]), false, JSON.stringify(patch));
+  }
 });

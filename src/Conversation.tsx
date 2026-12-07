@@ -11,6 +11,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, use
 import { ArchiveRestore, ArrowDown, ChevronDown, CornerLeftUp, ListPlus, RefreshCw, Send, LoaderCircle } from "lucide-react";
 import { api } from "./api";
 import { sameQueueFiles, useCodexQueue } from "./codexQueue";
+import { visibleQueueEcho } from "./queueReceiptEcho";
 import { createPinnedReceiptJournal, type PinnedReceiptRecord } from "./queueReceiptJournal";
 import { useDraftReceiptMatch } from "./useDraftReceiptMatch";
 import { forgetUploadReservation, queueFingerprint, reservationFingerprints, sameQueueDraft } from "./queueRequestIdentity";
@@ -18,7 +19,7 @@ import { CodexQueueReceipts } from "./CodexQueueReceipts";
 import { isMissingOriginalReceipt, withManualNativeCheck } from "./receiptCheck";
 import type { WithdrawalFor } from "./QueueWithdrawalAction";
 import { unresolvedWithdrawal } from "./nativeQueueWithdrawal";
-import { captureDraft } from "./draftTransaction";
+import { acknowledgedNativeDraft, bindNativeDraft, captureDraft } from "./draftTransaction";
 import { isNetworkError, readableRequestError } from "./requestError";
 import "./conversation-recovery.css";
 import "./message-region-focus.css";
@@ -88,6 +89,7 @@ const statuses: Record<string, string> = {
   systemError: "上次运行出错",
   unavailable: "未连接",
 };
+const emptyDraft: QueryDraft = { text: "" };
 const emptyQueryTargets: ReadonlyMap<string, HTMLElement> = new Map();
 const isTurnId = (value: unknown): value is string =>
   typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
@@ -140,6 +142,8 @@ export default function Conversation({
   const uploadActions = useMemo(() => uploadSubmissions.actions(thread.id), [uploadSubmissions, thread.id]);
   const subscribeAttachments = useCallback((listener: () => void) => uploads.subscribe(thread.id, listener), [uploads, thread.id]);
   const attachments = useSyncExternalStore(subscribeAttachments, () => uploads.get(thread.id), () => uploads.get(thread.id));
+  const readDraft = useCallback(() => drafts.get(thread.id) ?? emptyDraft, [drafts, thread.id]);
+  const draft = useSyncExternalStore(subscribeAttachments, readDraft, readDraft);
   const [attachmentError, setAttachmentError] = useState("");
   const [attachmentRecoveryError, setAttachmentRecoveryError] = useState("");
   const [recoveringAttachments, setRecoveringAttachments] = useState(false);
@@ -152,9 +156,6 @@ export default function Conversation({
     [retryingHistory, setRetryingHistory] = useState(false),
     [loading, setLoading] = useState(true),
     [transcriptLoading, setTranscriptLoading] = useState(true),
-    [draft, setDraft] = useState<QueryDraft>(
-      () => drafts.get(thread.id) || { text: "" },
-    ),
     [sending, setSending] = useState(false),
     [restoring, setRestoring] = useState(false),
     [opening, setOpening] = useState(false),
@@ -341,7 +342,6 @@ export default function Conversation({
     (next: QueryDraft, preserveAttachments = true) => {
       const files = preserveAttachments ? uploads.get(thread.id) : next.attachments;
       const value = { ...next, attachments: files?.length ? files : undefined };
-      setDraft(value);
       if (value.text || value.requestId || hasDraftAttachments(value)) drafts.set(thread.id, value);
       else drafts.delete(thread.id);
       uploads.notify(thread.id);
@@ -425,17 +425,32 @@ export default function Conversation({
   const targetAvailable = !thread.archived && !thread.missing && !managementBlocked;
   const eligibleQueueTarget = targetAvailable && !thread.sourceExcluded && !thread.separator;
   const codexQueue = useCodexQueue(thread.id, runScope, eligibleQueueTarget || history?.codexQueueSupported === true, online, trustedReceiptScope);
+  const refreshedReceipts = useMemo(() => new Set<string>(), [runScope]);
   useEffect(() => {
-    if (!codexQueue.needsReview.size) return;
+    const received = codexQueue.items.filter(row => row.status === "accepted" && codexQueue.settledAt.has(row.requestId) &&
+      !refreshedReceipts.has(row.requestId));
+    if (!received.length) return;
+    for (const row of received) refreshedReceipts.add(row.requestId);
+    // Foreground subscriptions already refresh on resume. Only wake reads for a new acknowledgement.
+    if (!online || document.visibilityState !== "visible") return;
+    if (showingDiskPreview || received.some(row => !visibleQueueEcho(row, shownMessages))) void load();
+    onActivity?.();
+  }, [codexQueue.items, codexQueue.settledAt, refreshedReceipts, shownMessages, showingDiskPreview, online, load, onActivity]);
+
+  useEffect(() => {
+    if (!online || !codexQueue.needsReview.size && !codexQueue.items.some(row => ["pending", "unknown", "native_queued"].includes(row.status))) return;
     const controller = new AbortController();
     const observe = () => {
       if (document.visibilityState !== "visible") return;
       const sources = [networkObserved.current.history && history, networkObserved.current.transcript && transcript];
-      for (const source of sources) if (source) void codexQueue.observeEcho(source, controller.signal);
+      for (const source of sources) if (source) {
+        codexQueue.checkEcho(source);
+        if (codexQueue.needsReview.size) void codexQueue.observeEcho(source, controller.signal);
+      }
     };
     observe(); document.addEventListener("visibilitychange", observe);
     return () => { controller.abort(); document.removeEventListener("visibilitychange", observe); };
-  }, [history, transcript, codexQueue.needsReview, codexQueue.observeEcho]);
+  }, [history, transcript, online, codexQueue.items, codexQueue.needsReview, codexQueue.observeEcho, codexQueue.checkEcho]);
   const feedbackNotice = repeatReview && codexQueue.needsReview.has(repeatReview.id) && draft.text.trim() === repeatReview.text
     ? "要再次发送相同内容，请先完成原消息的核对。" : notice;
   const withdrawalFor: WithdrawalFor = id => {
@@ -638,9 +653,8 @@ export default function Conversation({
   const restoreSubmitted = async (item: SubmittedQuery) => {
     if (!["rejected", "not_found"].includes(item.status)) return;
     const generation = readViewGeneration.current;
-    const value = await uploadSubmissions.restore(thread.id, item.requestId, item.text, () => generation === readViewGeneration.current)
-      ?? await uploads.restoreDraft(thread.id, item, () => generation === readViewGeneration.current);
-    setDraft(value);
+    const fromSubmission = await uploadSubmissions.restore(thread.id, item.requestId, item.text, () => generation === readViewGeneration.current);
+    if (!fromSubmission) await uploads.restoreDraft(thread.id, item, () => generation === readViewGeneration.current);
     submissions.dismiss(thread.id, item.requestId); setAttachmentError("");
   };
   const connectingId = observedConnection.status === "connecting" ? observedConnection.requestId : null;
@@ -835,6 +849,11 @@ export default function Conversation({
       );
     } // Pending/unknown feedback belongs to the original submission card.
   };
+  useEffect(() => {
+    if (composer.composing || drafts.get(thread.id) !== draft || !acknowledgedNativeDraft(draft, runScope, codexQueue.items)) return;
+    updateDraft({ text: "" }, false);
+    uploads.consumeDraftFiles(thread.id, (draft.attachments ?? []).map(file => file.id));
+  }, [composer.composing, draft, drafts, thread.id, runScope, codexQueue.items, updateDraft, uploads]);
   const performSubmit = async (saveInPocket: boolean) => {
     if (!online || sending || composer.composing || checkingNativeDraft.current || codexQueue.preparing || (!draft.requestId && ((!draft.text.trim() && !attachments.length) || attachments.length > MAX_ATTACHMENTS ||
       attachments.some(item => item.status === "removing" || item.deletePending)))) return;
@@ -845,7 +864,7 @@ export default function Conversation({
       currentMachineId() === submittingMachine;
     const consumeNativeDraft = () => {
       if (owns()) updateDraft({text:""}, false);
-      else if (original.current()) original.clear();
+      else if (original.clear()) uploads.notify(thread.id);
       uploads.consumeDraftFiles(thread.id, selectedIds);
     };
     const checkPinned = async (record: PinnedReceiptRecord) => {
@@ -971,7 +990,10 @@ export default function Conversation({
       !filesReady && !codexQueue.canReserveNativeAttachments)))) return;
     if (native && filesReady) {
       earlierWindow.leave(); nearBottom.current = true;
-      await codexQueue.add(draft.text, attachmentRefs(attachments), owns, consumeNativeDraft);
+      await codexQueue.add(draft.text, attachmentRefs(attachments), owns, id => {
+        bindNativeDraft(draft, runScope, id);
+        return consumeNativeDraft;
+      });
       return;
     }
     const requestId = draft.requestId || crypto.randomUUID();

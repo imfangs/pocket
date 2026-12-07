@@ -19,6 +19,8 @@ export type Message = {
   timestamp?: number;
   truncated?: boolean;
   clientMessageId?: string;
+  /** Matching native receipt in the saved conversation; display and read-only lookup only. */
+  receiptEchoId?: string;
   origin?: "codex_delegation";
   turnDurationMs?: number;
   images?: Record<string, string>;

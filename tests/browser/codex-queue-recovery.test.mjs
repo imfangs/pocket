@@ -157,3 +157,82 @@ for (const engine of engines) {
     assert.equal(posts,1);
   });
 }
+
+for (const engine of engines) {
+  test(`${engine}: a verified queue receipt wakes the original message and status reads before their next poll`, async t => {
+    const h = await createHarness(engine); t.after(() => h.close());
+    const bubbleId = 'saved-user-sync', message = 'Show this once in the original chat';
+    let claim, acceptedAt = 0, sends = 0;
+    const oldPolls = [2000, 4000, 8000, 10000, 20000];
+    // Make normal background polling late. Only a read woken by the receipt can publish the bubble in time.
+    await h.addInitScript(delays => {
+      const timeout = window.setTimeout.bind(window);
+      window.setTimeout = (action, ms, ...args) => timeout(action, delays.includes(ms) ? 60000 : ms, ...args);
+    }, oldPolls);
+    h.patchHistory(ids.regular, rollout);
+    await h.route('**/tasks/*/send', route => {
+      sends++; claim = route.request().postDataJSON();
+      return reply(route, { requestId:claim.requestId, text:message, status:'native_queued' });
+    });
+    await h.route('**/codex-queue**', route => {
+      const path = new URL(route.request().url()).pathname;
+      if (path.endsWith('/codex-queue')) return reply(route, { available:true, canSendAndOpen:true, items:[] });
+      assert.ok(claim && path.endsWith('/' + claim.requestId));
+      const bubble = { id:bubbleId, role:'user', text:message, turnId:turn, receiptEchoId:claim.requestId, timestamp:Date.now() };
+      h.patchTranscript(ids.regular, { messages:[bubble] });
+      h.patchHistory(ids.regular, { ...rollout, messages:[bubble] });
+      acceptedAt = Date.now();
+      return reply(route, { requestId:claim.requestId, text:'', status:'accepted', turnId:turn });
+    });
+    const page = await h.open();
+    await input(page).fill(message); await send(page).click();
+    await page.getByText('已加入 Codex 队列，等待桌面接收').waitFor();
+    const receiptCard = card(page, claim.requestId);
+    await receiptCard.getByRole('button', {name:'核对状态'}).click();
+    const bubble = page.locator('article[data-message-id="' + bubbleId + '"]');
+    await bubble.waitFor({timeout:4000});
+    await receiptCard.waitFor({state:'detached',timeout:3000});
+    assert.equal(await bubble.count(), 1); assert.equal(await input(page).inputValue(), '');
+    assert.ok(acceptedAt > 0 && h.calls.some(call => call.action === 'transcript' && call.startedAt >= acceptedAt));
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.ok(h.calls.some(call => call.action === 'task-statuses' && call.startedAt >= acceptedAt));
+    assert.equal(sends, 1); assert.deepEqual(h.errors, []);
+  });
+
+  test(`${engine}: returning to an accepted native send clears only the original draft, including a same-text edit`, {timeout:30000}, async t => {
+    for (const edited of [false,true]) {
+      const h = await createHarness(engine); t.after(() => h.close());
+      const gotPost = Promise.withResolvers(), releasePost = Promise.withResolvers();
+      t.after(releasePost.resolve);
+      const message = 'Same words after returning', bubbleId = 'saved-receipt-user';
+      let id, accepted = false, sends = 0;
+      h.patchHistory(ids.regular, rollout);
+      const receipt = () => ({ requestId:id, text:accepted ? '' : message, status:accepted ? 'accepted' : 'native_queued',
+        ...(accepted ? {turnId:turn} : {}) });
+      await h.route('**/codex-queue**', route => {
+        if (new URL(route.request().url()).pathname.endsWith('/codex-queue'))
+          return reply(route, {available:true, canSendAndOpen:true, items:accepted ? [receipt()] : []});
+        return reply(route, receipt());
+      });
+      await h.route('**/tasks/*/send', async route => {
+        sends++; id = route.request().postDataJSON().requestId; gotPost.resolve();
+        await releasePost.promise;
+        return reply(route, {requestId:id, text:message, status:'native_queued'}).catch(() => {});
+      });
+      const page = await h.open(); await input(page).fill(message); await send(page).click(); await gotPost.promise;
+      if (edited) { await input(page).fill(message + ' changed'); await input(page).fill(message); }
+      await page.locator('[data-inspector-close]').click(); await input(page).waitFor({state:'detached'});
+      accepted = true;
+      const echo = {id:bubbleId, role:'user', text:message, turnId:turn, receiptEchoId:id, timestamp:Date.now()};
+      h.patchHistory(ids.regular, {...rollout, messages:[echo]}); h.patchTranscript(ids.regular, {messages:[echo]});
+      const listAccepted = page.waitForResponse(r => new URL(r.url()).pathname.endsWith('/codex-queue') && r.request().method()==='GET');
+      await page.locator(`.task-select[data-thread-id="${ids.regular}"]`).click(); await listAccepted;
+      await page.locator(`article[data-message-id="${bubbleId}"]`).waitFor();
+      await page.waitForFunction(expected => document.querySelector('.conversation-composer textarea')?.value === expected, edited ? message : '');
+      releasePost.resolve(); await page.waitForTimeout(80);
+      assert.equal(await input(page).inputValue(), edited ? message : '');
+      assert.equal(sends, 1); assert.deepEqual(h.errors, []);
+      await page.close();
+    }
+  });
+}

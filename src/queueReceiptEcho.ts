@@ -1,7 +1,27 @@
 import type { Message, SavedTranscript } from "./conversationFeed";
 import { queueFingerprint } from "./queueRequestIdentity.ts";
+import type { CodexQueueReceipt } from "./codexQueue";
 
 type Source = Pick<SavedTranscript, "messages" | "hasMore" | "turnTiming" | "recordedTurn"> & { source: string };
+
+/** Find the single ordinary bubble represented by this receipt, without settling the receipt itself. */
+export function visibleQueueEcho(row: CodexQueueReceipt, messages: readonly Message[]) {
+  const named = messages.filter(message => message.role === "user" &&
+    (message.clientMessageId === row.requestId || message.receiptEchoId === row.requestId));
+  if (named.length !== 1) return;
+  const message = named[0];
+  if (!message.id || !message.turnId || messages.some(other => other !== message && other.id === message.id) ||
+      message.isQuestion || message.origin === "codex_delegation" || message.truncated ||
+      message.clientMessageId && message.clientMessageId !== row.requestId ||
+      message.receiptEchoId && message.receiptEchoId !== row.requestId ||
+      row.turnId && row.turnId !== message.turnId || message.text !== row.text ||
+      message.unavailableAttachmentPlaceholder || message.unavailableAttachments?.length) return;
+  const ids = row.attachmentIds ?? [], files = message.attachments ?? [];
+  if (ids.length !== files.length || ids.some((id, index) => id !== files[index].id) ||
+      !ids.length && (!row.text || message.attachmentEnvelope || Object.keys(message.images ?? {}).length ||
+        Object.keys(message.files ?? {}).length)) return;
+  return message;
+}
 
 export async function recoveredQueueEcho(scope: string, requestId: string, turnId: string, hash: string, history: Source) {
   if (!globalThis.crypto?.subtle || !["desktop", "rollout"].includes(history.source)) return false;

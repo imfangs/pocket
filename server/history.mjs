@@ -17,6 +17,7 @@ import { HistoryRecordBuffer, MAX_MEDIA_RECORD, MEDIA_PROJECTION_THRESHOLD, RECE
 import { turnFailureFromError } from '../shared/turn-failure.mjs';
 import { userAttachmentEnvelope } from '../shared/user-attachment-envelope.mjs';
 import { RecordedTurnReader, RECORDED_TERMINALS } from './recorded-turn.mjs';
+import { RecordedReceiptEchoes } from './recorded-receipt-echo.mjs';
 
 const injectedKinds = new Set([
   "agents_md.instructions", "environments.environment_context", "hooks.additional_context",
@@ -92,6 +93,7 @@ export function parseHistoryLines(text, startOffset = 0) {
 
 export function parseHistory(text, startOffset = 0, recovered = null, threadId = null, { observeTurns = true } = {}) {
   const observations = observeTurns && threadId ? new RecordedTurnReader(threadId) : null;
+  const echoes = new RecordedReceiptEchoes(threadId);
   const messages = [];
   const contentVersions = new Map();
   const turns = new Map();
@@ -105,11 +107,12 @@ export function parseHistory(text, startOffset = 0, recovered = null, threadId =
   if (recovered) lines.unshift(recovered.json);
   for (const [index,line] of lines.entries()) {
     const fromRecovery = index === 0 && recovered !== null;
+    let echoRecord, echoRow;
     try {
       const record = JSON.parse(line),
         item = record.payload;
       const completeRecord = !fromRecovery && index < lines.length - 1;
-      if (completeRecord) observations?.observe(record);
+      if (completeRecord) { echoRecord = record; observations?.observe(record); }
       const lifecycleType = item?.type === "turn_started" ? "task_started" : item?.type === "turn_complete" ? "task_complete" : item?.type;
       const timestamp = Date.parse(record.timestamp);
       if (Number.isFinite(timestamp)) observedAt = timestamp;
@@ -164,6 +167,7 @@ export function parseHistory(text, startOffset = 0, recovered = null, threadId =
             ...(attachmentPaths?.length ? { attachmentPaths } : {}),
           };
           messages.push(message);
+          echoRow = message;
           if (displayItem.role === "assistant" && value)
             contentVersions.set(message, assistantContentVersion(id, value, displayItem.phase));
           // Token usage and compaction identify the ordinary response stream.
@@ -173,8 +177,10 @@ export function parseHistory(text, startOffset = 0, recovered = null, threadId =
     } catch {
       /* An active append may end with an incomplete JSON record. */
     }
+    echoes.observe(echoRecord, echoRow);
     if (!fromRecovery) offset += Buffer.byteLength(line) + 1;
   }
+  echoes.apply();
   const visibleMessages = selectHistoryQuestions(messages.filter(m => !summaryIds.has(m.id) || nativeMessageIds.has(m.id)));
   const lastMessageAt = visibleMessages.at(-1)?.timestamp ?? null;
   const textMessages = visibleMessages.filter(m => m.text);
@@ -202,11 +208,9 @@ export function parseHistory(text, startOffset = 0, recovered = null, threadId =
       // the aggregate window can be recovered by loading an earlier page.
       budgetTruncated ||= text.length < message.text.length;
       budget -= text.length;
-      return {
-        ...message,
-        text,
-        truncated: message.truncated || text.length < message.text.length,
-      };
+      const truncated = message.truncated || text.length < message.text.length;
+      const { receiptEchoId, ...rest } = message;
+      return { ...rest, text, truncated, ...(!truncated && receiptEchoId && { receiptEchoId }) };
     })
     .filter((m) => m.text)
     .reverse();
@@ -257,6 +261,10 @@ export function currentRecordedHistory(codexHome, threadId, data) {
         stat.ctimeNs === data[POCKET_CONTENT]?.recordedCtimeNs) return data;
   } catch { /* The historical messages can still be read without this observation. */ }
   const { recordedTurn: ignored, [RECORDED_TERMINALS]: discarded, ...rest } = data;
+  if (rest.messages?.some(message => message.receiptEchoId)) rest.messages = rest.messages.map(message => {
+    const { receiptEchoId: displayHint, ...row } = message;
+    return row;
+  });
   return rest;
 }
 

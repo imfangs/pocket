@@ -7,6 +7,7 @@ import { resolveHistorySource, iterateHistoryChunks, readHistoryRanges } from '.
 import { AppError } from './store.mjs';
 import { POCKET_CONTENT } from './pocket-content.mjs';
 import { RECORDED_TERMINALS } from './recorded-turn.mjs';
+import { RecordedReceiptEchoes } from './recorded-receipt-echo.mjs';
 
 const defaults = Object.freeze({ maxMessages: 100000, maxReferences: 200000, maxRecords: 1000000,
   maxIndexBytes: 24 * 1024 * 1024, maxCachedIndexBytes: 32 * 1024 * 1024,
@@ -67,6 +68,7 @@ function decodeCursor(value) {
 // Keep only record positions and display metadata. Raw text exists for one
 // bounded record, and for the last assistant while resolving compacted wrappers.
 async function indexSource(source, prefixEnd = null, signal) {
+  const echoes = new RecordedReceiptEchoes(source.threadId, Math.min(4096, limits.maxReferences, Math.floor(limits.maxIndexBytes / 256)));
   const rows = [], nativeIds = new Set(), summaries = new Set(), responses = new Map(), turns = new Map();
   let currentTurn = null, lastAssistant = null, records = 0, indexBytes = 0, questionReferences = 0;
   let line = new HistoryRecordBuffer(limits.maxRecordBytes, MEDIA_PROJECTION_THRESHOLD), offset = 0, byteEnd = 0;
@@ -80,9 +82,9 @@ async function indexSource(source, prefixEnd = null, signal) {
     const data = input.finish();
     if (!data) throw exceeded();
     if (++records > limits.maxRecords) throw exceeded();
-    let value;
+    let value, echoRow;
     try { value = JSON.parse(data.media?.json ?? data.bytes.toString('utf8')); }
-    catch { return; } // A live append may finish with an incomplete record.
+    catch { echoes.observe(null); return; } // A live append may finish with an incomplete record.
     const item = value.payload, timestamp = Date.parse(value.timestamp);
     const type = item?.type === 'turn_started' ? 'task_started' : item?.type === 'turn_complete' ? 'task_complete' : item?.type;
     if (value.type === 'event_msg' && type === 'item_completed' && item.item?.type === 'AgentMessage' && validId(item.item.id))
@@ -132,9 +134,11 @@ async function indexSource(source, prefixEnd = null, signal) {
         indexBytes += Buffer.byteLength(JSON.stringify(row)) + 128;
         if (rows.length >= limits.maxMessages || indexBytes > limits.maxIndexBytes) throw exceeded();
         rows.push(row);
+        echoRow = row;
         if (displayItem.role === 'assistant' && !row.isQuestion) lastAssistant = { row, text };
       }
     }
+    echoes.observe(complete && !data.media ? value : null, echoRow);
     if (indexBytes > limits.maxIndexBytes || responses.size + nativeIds.size + turns.size + summaries.size + questionReferences > limits.maxReferences)
       throw exceeded();
   }
@@ -154,6 +158,9 @@ async function indexSource(source, prefixEnd = null, signal) {
     }
   }
   if (line.length) record(line, offset, offset + line.length, false);
+  echoes.apply();
+  for (const row of rows) if (row.receiptEchoId) indexBytes += 64;
+  if (indexBytes > limits.maxIndexBytes) throw exceeded();
   const messages = selectHistoryQuestions(rows.filter(row => row.textLength && (!summaries.has(row.offset) || nativeIds.has(row.id))),
     (first, question) => first === question ? question : { ...question, offset: first.offset, contentOffset: question.offset });
   const marked = new Set();

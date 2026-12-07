@@ -2,7 +2,8 @@ import { OriginalReceiptAfterWithdrawal, nativeQueueLabels, QueueWithdrawalActio
 import { useEffect, useState } from "react";
 import { t } from "./i18n";
 import type { Message } from "./conversationFeed";
-import { sameQueueFiles, type CodexQueueReceipt } from "./codexQueue";
+import type { CodexQueueReceipt } from "./codexQueue";
+import { visibleQueueEcho } from "./queueReceiptEcho";
 import type { ManualReceiptCheck } from "./receiptCheck";
 
 const feedbackMs = 10000;
@@ -26,9 +27,7 @@ export function CodexQueueReceipts({ withdrawalFor, items, messages, attachmentN
     if (withdrawalFor?.(item.requestId)?.receipt) return true;
     if (needsReview.has(item.requestId)) return true;
     if (item.status !== "accepted") return item.status !== "rejected" || recent(item);
-    return recent(item) && !messages.some(message => message.role === "user" && !message.truncated &&
-      message.clientMessageId === item.requestId && message.text.trim() === item.text && item.turnId && message.turnId === item.turnId &&
-      sameQueueFiles(item.attachmentIds, message.attachments?.map(file => file.id)));
+    return recent(item) && !visibleQueueEcho(item, messages);
   });
   const rejected = items.filter(item => item.status === "rejected" && !!item.text && !recent(item));
   if (!visible.length && !rejected.length) return null;
@@ -36,7 +35,7 @@ export function CodexQueueReceipts({ withdrawalFor, items, messages, attachmentN
     {visible.map(item => {
       const withdraw = withdrawalFor?.(item.requestId);
       return <div key={item.requestId} className="codex-queue-receipt" data-codex-request={item.requestId}>
-      {item.text && !messages.some(message => message.role === "user" && message.clientMessageId === item.requestId) && <p dir="auto">{item.text}</p>}
+      {item.text && !visibleQueueEcho(item, messages) && <p dir="auto">{item.text}</p>}
       {!!item.attachmentIds?.length && <small dir="auto">{attachmentNames.has(item.requestId)
         ? t("发送到 Codex 的附件 · {{names}}", {names:attachmentNames.get(item.requestId)!.join("、")})
         : t("发送到 Codex 的附件 · {{count}} 个", {count:item.attachmentIds.length})}</small>}
