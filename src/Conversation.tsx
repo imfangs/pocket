@@ -108,6 +108,7 @@ export default function Conversation({
   onConnect,
   onRestore,
   onActivity,
+  refreshTaskStatuses,
   onNativeListObservation, recordedActivity,
   onMacOpenCapability,
   managementBlocked = false,
@@ -125,6 +126,7 @@ export default function Conversation({
   onConnect: (options?: ConnectOptions) => Promise<OpenThreadResult>;
   onRestore?: () => Promise<void>;
   onActivity?: () => void;
+  refreshTaskStatuses?: () => void;
   recordedActivity?: ListRecordedActivity;
   onNativeListObservation?: NativeListObservation;
   onMacOpenCapability?: (available: boolean) => void;
@@ -434,8 +436,8 @@ export default function Conversation({
     // Foreground subscriptions already refresh on resume. Only wake reads for a new acknowledgement.
     if (!online || document.visibilityState !== "visible") return;
     if (showingDiskPreview || received.some(row => !visibleQueueEcho(row, shownMessages))) void load();
-    onActivity?.();
-  }, [codexQueue.items, codexQueue.settledAt, refreshedReceipts, shownMessages, showingDiskPreview, online, load, onActivity]);
+    refreshTaskStatuses?.();
+  }, [codexQueue.items, codexQueue.settledAt, refreshedReceipts, shownMessages, showingDiskPreview, online, load, refreshTaskStatuses]);
 
   useEffect(() => {
     if (!online || !codexQueue.needsReview.size && !codexQueue.items.some(row => ["pending", "unknown", "native_queued"].includes(row.status))) return;

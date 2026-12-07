@@ -335,11 +335,6 @@ export default function App({
     // it settles so a send acknowledged during that read is not missed.
     void (syncing.current ?? Promise.resolve()).catch(() => {}).then(() => syncTasks(true)).catch(() => {});
   }, [syncTasks]);
-  const refreshTaskStatus = taskStatuses.refresh;
-  const refreshChatActivity = useCallback(() => {
-    refreshAfterActivity();
-    void refreshTaskStatus();
-  }, [refreshAfterActivity, refreshTaskStatus]);
   const openCreatedThread = (id: string) => {
     setSelected(id, true); setNavigation(previous => ({ ...changeNavigation(previous, { type: "scope", scope: "all" }), activity: "all" })); setQuery("");
     setSearchOpen(false); setMobile(false);
@@ -990,7 +985,8 @@ export default function App({
               }}
               onCheckOperation={id => void taskOperations.check(id)}
               onCancelOperation={id => void taskOperations.cancel(id)}
-              onActivity={refreshChatActivity}
+              onActivity={refreshAfterActivity}
+              refreshTaskStatuses={taskStatuses.refresh}
               onClose={origin =>
                 void guard(async () => {
                   if (selectedRef.current !== current.id) return;

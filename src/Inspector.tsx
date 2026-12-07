@@ -49,6 +49,7 @@ interface Props {
   onCancelOperation: (requestId: string) => void;
   onClose: (origin: InspectorCloseOrigin) => void;
   onActivity?: () => void;
+  refreshTaskStatuses?: () => void;
   onNativeListObservation?: NativeListObservation;
   recordedActivity?: ListRecordedActivity;
   animateEntry?: boolean;
@@ -109,7 +110,7 @@ export default function Inspector(p: Props) {
       <div className="inspector-conversation">
         {!infoOpen && operationStatus}
         <Conversation key={p.thread.id} thread={p.thread} drafts={p.queryDrafts} submissions={p.submissions}
-          historyCache={p.historyCache} onActivity={p.onActivity} managementBlocked={managementBlocked}
+          historyCache={p.historyCache} onActivity={p.onActivity} refreshTaskStatuses={p.refreshTaskStatuses} managementBlocked={managementBlocked}
           readingCache={p.readingCache} readingScope={p.readingScope} trustedReceiptScope={p.trustedReceiptScope} readTranscript={p.readTranscript} holdPrefetch={p.holdPrefetch}
           recordedActivity={p.recordedActivity} onNativeListObservation={p.onNativeListObservation}
           onMacOpenCapability={reportMacOpen}
