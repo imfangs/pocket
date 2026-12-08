@@ -1,0 +1,97 @@
+.composer-selection-quote {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  margin: 0 0 6px;
+  padding: 2px 4px 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.composer-selection-quote-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 44px;
+  padding: 6px 4px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.composer-selection-quote-action > svg {
+  flex: none;
+  color: var(--accent);
+}
+
+.composer-selection-quote-label {
+  flex: none;
+  font-weight: 500;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.composer-selection-quote-preview {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.composer-selection-quote-dismiss {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  color: var(--muted);
+}
+
+.message-footer .quote-button {
+  flex-shrink: 0;
+  margin-inline: 0;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  color: var(--muted);
+}
+
+.composer-actions:has(.composer-recall) > .attachment-picker {
+  margin-right: 0;
+}
+
+.composer-actions > .composer-recall {
+  margin-right: auto;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  color: var(--muted);
+}
+
+.conversation:has(.outbox textarea) .composer-actions > .composer-recall,
+.conversation:has(.outbox-inline-actions textarea) .composer-actions > .composer-recall,
+.conversation:has(.outbox textarea) .composer-selection-quote,
+.conversation:has(.outbox-inline-actions textarea) .composer-selection-quote {
+  display: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .message-footer .quote-button:hover,
+  .composer-actions > .composer-recall:hover {
+    background: var(--soft);
+    color: var(--ink);
+  }
+}

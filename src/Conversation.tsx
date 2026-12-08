@@ -1,4 +1,5 @@
 import { AppIcon } from "./ui/AppIcon";
+import { IconButton } from "./ui/IconButton";
 import { t, useLocale } from "./i18n";
 import { Button } from "./ui/Button";
 import AutoTextarea from "./AutoTextarea";
@@ -8,7 +9,10 @@ import StopExecution from "./StopExecution";
 import TurnDuration from "./TurnDuration";
 import QuestionPrompts from "./QuestionPrompts";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ArchiveRestore, ArrowDown, ChevronDown, CornerLeftUp, ListPlus, RefreshCw, Send, LoaderCircle } from "lucide-react";
+import { ArchiveRestore, ArrowDown, ChevronDown, CornerLeftUp, ListPlus, RefreshCw, RotateCcw, Send, LoaderCircle } from "lucide-react";
+import ComposerSelectionQuote from "./ComposerSelectionQuote";
+import { appendQuoteToDraft, canRecallPreviousQuery, findLastRecallableUserQuery, MAX_QUOTE_MESSAGE_LENGTH, MAX_QUOTE_SELECTION_LENGTH } from "./composerInputAssist";
+import "./composer-input-assist.css";
 import { api } from "./api";
 import { sameQueueFiles, useCodexQueue } from "./codexQueue";
 import { visibleQueueEcho } from "./queueReceiptEcho";
@@ -825,7 +829,7 @@ export default function Conversation({
     return () => window.removeEventListener("beforeunload", warn);
   }, [draft.text, submissions, uploads, thread.id]);
   useEffect(() => {
-    if (!/^(消息已交给|已加入(?: Mac )?待发|已在(?:原任务|会话)历史|当前执行已中断|这一轮已经结束)/.test(notice)) return;
+    if (!/^(消息已交给|已加入(?: Mac )?待发|已在(?:原任务|会话)历史|当前执行已中断|这一轮已经结束|草稿已接近字数上限)/.test(notice)) return;
     const timer = setTimeout(() => setNotice(""), 4000);
     return () => clearTimeout(timer);
   }, [notice]);
@@ -1167,6 +1171,54 @@ export default function Conversation({
     shownOutbox.some(item => ["pending", "unknown"].includes(item.status)) ||
     visibleSubmissions.some(item => ["pending", "submitting", "connecting", "unknown"].includes(item.status));
   const hasComposerContent = !!draft.text.trim() || attachments.length > 0;
+  const canEditDraft = eligibleQueueTarget && !draft.requestId && !sending && !composer.composing;
+  const recallCandidate = useMemo(() => findLastRecallableUserQuery(shownMessages), [shownMessages]);
+  const hasUnresolvedSubmission = !!draft.requestId || uncertainSameText ||
+    shownOutbox.some(item => ["pending", "unknown"].includes(item.status)) ||
+    visibleSubmissions.some(item => ["pending", "submitting", "connecting", "unknown"].includes(item.status)) ||
+    codexQueue.needsReview.size > 0 ||
+    codexQueue.items.some(row => row.status === "pending" || row.status === "unknown");
+  const canRecall = canRecallPreviousQuery({
+    targetAvailable: eligibleQueueTarget,
+    draftText: draft.text,
+    hasAttachments: attachments.length > 0,
+    hasDraftRequestId: !!draft.requestId,
+    hasUnresolvedSubmission,
+    sending,
+    composing: composer.composing,
+    hasCandidate: !!recallCandidate,
+  });
+  const focusComposerEnd = useCallback((nextLength: number) => {
+    composer.expand();
+    const input = composer.ref.current?.querySelector("textarea");
+    if (input) input.focus({ preventScroll: true });
+    requestAnimationFrame(() => {
+      const target = composer.ref.current?.querySelector("textarea");
+      if (!target) return;
+      target.focus({ preventScroll: true });
+      target.setSelectionRange(nextLength, nextLength);
+    });
+  }, [composer]);
+  const quoteIntoDraft = useCallback((text: string, options?: { fromSelection?: boolean }) => {
+    if (!canEditDraft) return;
+    const current = drafts.get(thread.id)?.text ?? "";
+    const result = appendQuoteToDraft(current, text, {
+      maxQuoteLength: options?.fromSelection ? MAX_QUOTE_SELECTION_LENGTH : MAX_QUOTE_MESSAGE_LENGTH,
+    });
+    if (!result.ok) {
+      if (result.reason === "draft_full") setNotice("草稿已接近字数上限，未能插入引用。");
+      return;
+    }
+    updateDraft({ text: result.text });
+    focusComposerEnd(result.text.length);
+    void inputConnection.current?.request();
+  }, [canEditDraft, drafts, thread.id, updateDraft, focusComposerEnd]);
+  const recallPreviousQuery = useCallback(() => {
+    if (!canRecall || !recallCandidate) return;
+    updateDraft({ text: recallCandidate.text });
+    focusComposerEnd(recallCandidate.text.length);
+    void inputConnection.current?.request();
+  }, [canRecall, recallCandidate, updateDraft, focusComposerEnd]);
   const restoreOnlyAction = hasRestoreAction;
   const retryConnection = showConnectionState && connectionFailed && !compatibilityCode && !hasComposerContent && !draft.requestId && !preconnectBlocked;
   const connectionOnlyAction = !canDeliverText && !hasComposerContent && !draft.requestId && (retryConnection || connecting);
@@ -1321,6 +1373,7 @@ export default function Conversation({
             : <ConversationMessage key={key} threadId={thread.id} message={message}
               readMarker={message.id === pocketContent?.messageId ? readSentinel : undefined}
               changeLayout={progress.changeLayout}
+              onQuote={canEditDraft ? quoteIntoDraft : undefined}
               queryDisclosure={message.role === "user" ? { expanded: expandedQueries.has(message.clientMessageId || message.id),
                 toggle: (open, anchor) => toggleQuery(message, open, anchor) } : undefined}
               recentlySent={!!message.clientMessageId && (recentAccepted.get(message.clientMessageId) ?? 0) > Date.now()} />, ...failureCards];
@@ -1342,7 +1395,8 @@ export default function Conversation({
           onLayoutChange={prepareActivityLayout} onAuthorityChange={receiveRunAuthority} />}
         </div>
         {earlier.active && <div className="earlier-history-messages">
-          {earlier.messages.map(message => <EarlierHistoryMessage key={earlierMessageKey(message)} threadId={thread.id} message={message} />)}
+          {earlier.messages.map(message => <EarlierHistoryMessage key={earlierMessageKey(message)} threadId={thread.id} message={message}
+            onQuote={canEditDraft ? quoteIntoDraft : undefined} />)}
           {earlier.hasNewer && <div className="earlier-history-boundary earlier-history-newer">
             <span>{t("较新消息未显示")}</span>
             {earlier.canLoadNewer && <button type="button" disabled={!online || earlier.loading || earlier.expired}
@@ -1370,6 +1424,7 @@ export default function Conversation({
           setAttachmentRecoveryError(error ? readableRequestError(error, "附件暂未同步，请重试。") : ""); setAttachmentRecoveryNeeded(!!error);
           setNotice(error ? "待发消息已删除，附件可重新载入草稿。" : recovered ? "待发消息已删除，附件已放回草稿。" : "待发消息已删除。");
         }} />
+      <ComposerSelectionQuote messagesRef={messages} enabled={canEditDraft} onQuote={text => quoteIntoDraft(text, { fromSelection: true })} />
       <form ref={composer.ref} className={`conversation-composer${composer.compact ? " is-compact" : ""}`}
         data-composer-state={composer.compact ? "compact" : "expanded"}
         onCompositionStart={composer.onCompositionStart} onCompositionEnd={composer.onCompositionEnd}
@@ -1409,6 +1464,13 @@ export default function Conversation({
           onChange={(e) => updateDraft({ text: e.target.value })}
           onInput={(e) => updateDraft({ text: e.currentTarget.value })}
           onKeyDown={event => {
+            if (event.key === "ArrowUp" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey &&
+              !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229 && !composer.composing && canRecall &&
+              event.currentTarget.selectionStart === 0 && event.currentTarget.selectionEnd === 0) {
+              event.preventDefault();
+              recallPreviousQuery();
+              return;
+            }
             if (event.key !== "Enter" || event.shiftKey || event.altKey || event.nativeEvent.isComposing ||
               event.nativeEvent.keyCode === 229 || composer.composing || !newMessage) return;
             // When delivery is unavailable, keeping a draft in Pocket requires pressing that named action.
@@ -1461,6 +1523,16 @@ export default function Conversation({
         </small>}
         <div className="composer-actions">
           <AttachmentPicker disabled={!targetAvailable || !!draft.requestId || attachments.length >= MAX_ATTACHMENTS} onFiles={addFiles} onPickingChange={composer.setPicking} preserveFocus />
+          {canRecall && <IconButton
+            type="button"
+            className="composer-recall"
+            aria-label={t("重用上一条提问")}
+            title={t("重用上一条提问")}
+            onMouseDown={event => { if (event.button === 0 && !composer.composing) event.preventDefault(); }}
+            onClick={recallPreviousQuery}
+          >
+            <AppIcon icon={RotateCcw} kind="action" aria-hidden="true" />
+          </IconButton>}
           <button type="button" className="composer-collapse icon-button" aria-label={t("收起输入")} title={t("收起输入")}
             disabled={!composer.canCollapse} onPointerDown={event => { if (event.button === 0 && event.pointerType !== "touch") event.preventDefault(); }} onClick={composer.collapse}>
             <AppIcon icon={ChevronDown} kind="action" aria-hidden="true" />

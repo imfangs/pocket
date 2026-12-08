@@ -417,5 +417,11 @@
   "目录": "Directory",
   "权限申请": "Permission request",
   "申请权限": "Requested permissions",
-  "此请求暂时无法在 Pocket 响应": "This request cannot be handled in Pocket yet"
+  "此请求暂时无法在 Pocket 响应": "This request cannot be handled in Pocket yet",
+  "引用选中内容": "Quote selected text",
+  "引用并追问": "Quote & ask",
+  "取消引用": "Dismiss quote",
+  "引用回复": "Quote reply",
+  "重用上一条提问": "Reuse previous prompt",
+  "草稿已接近字数上限，未能插入引用。": "The draft is near the length limit, so the quote was not inserted."
 }
