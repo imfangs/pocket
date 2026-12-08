@@ -856,6 +856,7 @@ export function makeApp(options = {}) {
     clearInterval(interval);
     taskStatuses.stop();
     modernControl?.close();
+    officialQueue.close();
     lifecycle.stop();
     rename.stop();
     desktop.models.stop();

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { readBridgeConfig } from './bridge-config.mjs';
-import { runBridge } from './bridge-process.mjs';
+import { createOfficialQueueRunner } from './official-queue-worker.mjs';
 import { AppError } from './store.mjs';
 import { NativeWithdrawals } from './native-withdrawals.mjs';
 import { MAX_ATTACHMENT_BYTES, messageFingerprint } from './attachments.mjs';
@@ -29,14 +29,20 @@ function validBaseline(value) {
   return true;
 }
 
-function runOfficialQueue(payload) {
-  return runBridge(payload, { command: readBridgeConfig().python, args: [helperPath], timeoutMs: 20000 });
+function createDefaultOfficialQueueRunner() {
+  return createOfficialQueueRunner({
+    command: () => readBridgeConfig().python,
+    scriptPath: helperPath,
+    timeoutMs: 20000,
+    idleMs: 45000,
+  });
 }
 
 /** Explicit submission to Codex's queued-input API, separate from Pocket's automatic outbox. */
 export class OfficialQueue {
-  constructor(store, desktop, codexHome, { enabled = process.env.NAVIGATOR_OFFICIAL_QUEUE === '1', run = runOfficialQueue } = {}) {
-    Object.assign(this, { store, desktop, codexHome, enabled, run });
+  constructor(store, desktop, codexHome, { enabled = process.env.NAVIGATOR_OFFICIAL_QUEUE === '1', run } = {}) {
+    const runner = run ?? createDefaultOfficialQueueRunner();
+    Object.assign(this, { store, desktop, codexHome, enabled, run: runner, ownedRunner: run ? null : runner });
     this.probes = new Map();
     this.withdrawSupport = { supported:false, nextProbe:0 };
     this.checks = new Map();
@@ -81,15 +87,21 @@ export class OfficialQueue {
     // thread. Recheck it on actual withdrawal regardless of this UI cache.
     const inspectWithdrawal = Date.now() >= this.withdrawSupport.nextProbe;
     if (inspectWithdrawal) this.withdrawSupport.nextProbe = Date.now()+30000;
-    const result = this.request('probe', id, inspectWithdrawal ? {inspectWithdrawal:true} : {}).then(reply => {
+    const entry = { result: null, expires: Date.now() + 30000 };
+    entry.result = this.request('probe', id, inspectWithdrawal ? {inspectWithdrawal:true} : {}).then(reply => {
       if (inspectWithdrawal) {
         this.withdrawSupport.supported = reply?.state === 'available' && reply.canWithdrawOwnQueued === true;
         this.withdrawSupport.nextProbe = Date.now() + (reply?.state === 'available' ? 300000 : 0);
       }
-      return reply?.state === 'available';
+      const ok = reply?.state === 'available';
+      if (ok && this.probes.get(id) === entry) entry.expires = Date.now() + 120000;
+      return ok;
     });
-    this.probes.set(id, {result,expires:Date.now()+30000});
-    return result;
+    this.probes.set(id, entry);
+    return entry.result;
+  }
+  close() {
+    this.ownedRunner?.close?.();
   }
   supportsWithdrawal(id) {
     return this.enabled && this.probes.get(id)?.expires > Date.now() && this.withdrawSupport.supported;

@@ -108,21 +108,52 @@ def withdrawal_schema(requests, params, response, bundle):
             definitions.get('ThreadQueueDeleteParams') == params and definitions.get('ThreadQueueDeleteResponse') == response)
 
 
+def stat_identity(path):
+    st = os.stat(path)
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
 class OfficialQueue:
     def __init__(self, home):
         self.home = home
         self.process = None
+        self.binary = None
+        self.binary_stat = None
+        self.db_stat = None
         self.buffer = b''
         self.sequence = 0
         self.deadline = time.monotonic() + 10
 
+    def begin_request(self, timeout=10):
+        self.deadline = time.monotonic() + timeout
+
+    def is_reusable(self, home):
+        if self.process is None or self.process.poll() is not None or self.home != home or not self.binary:
+            return False
+        try:
+            no_managed_socket(self.home)
+            if stat_identity(self.binary) != self.binary_stat:
+                return False
+            db = os.stat(self.home / 'state_5.sqlite')
+            if (db.st_dev, db.st_ino) != self.db_stat:
+                return False
+            # Any unsolicited bytes left in stdout make frame alignment uncertain.
+            if self.buffer or select.select([self.process.stdout], [], [], 0)[0]:
+                return False
+            return True
+        except (OSError, Unavailable):
+            return False
+
     def __enter__(self):
         binary = self.binary = signed_cli()
+        self.binary_stat = stat_identity(binary)
         env = child_environment(self.home)
         no_managed_socket(self.home)
         db = self.home / 'state_5.sqlite'
         if not db.is_file():
             raise Unavailable()
+        db_st = os.stat(db)
+        self.db_stat = (db_st.st_dev, db_st.st_ino)
         self.process = subprocess.Popen([binary, 'app-server', '--stdio'], cwd=self.home, env=env,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
@@ -555,9 +586,93 @@ def execute(data, connect=OfficialQueue):
     return result('unknown' if uncertain else 'unavailable')
 
 
-if __name__ == '__main__':
+def serve_worker(connect=OfficialQueue, idle_timeout=45.0):
+    """Handle sequential JSONL queue requests over one verified app-server session.
+
+    Re-checks binary identity, SQLite inode and managed-socket absence before
+    each call, resets the per-request deadline, drops the session on any
+    transport error, and exits cleanly once idle.
+    """
+    session = None
+    session_home = None
+    fd = sys.stdin.fileno()
+    buf = bytearray()
+
+    def drop_session():
+        nonlocal session, session_home
+        if session is not None:
+            try:
+                session.close()
+            finally:
+                session = None
+                session_home = None
+
+    class BorrowedSession:
+        def __init__(self, home):
+            self.home = home
+            self.healthy = True
+
+        def __enter__(self):
+            nonlocal session, session_home
+            if session is None or session_home != self.home or not session.is_reusable(self.home):
+                drop_session()
+                created = connect(self.home)
+                created.__enter__()
+                session = created
+                session_home = self.home
+            session.begin_request(10)
+            return session
+
+        def __exit__(self, exc_type, exc, tb):
+            if exc_type is not None:
+                # Preserve clean frame boundaries: tear down on any unexpected
+                # transport/process error; typed RPC refusals leave stdio framed.
+                if exc_type is not RpcError or session is None or session.buffer:
+                    drop_session()
+            return False
+
     try:
-        payload = sys.stdin.buffer.read(256 * 1024 + 1)
-        print(json.dumps(execute(json.loads(payload)) if len(payload) <= 256 * 1024 else result('rejected')))
-    except (ValueError, RecursionError):
-        print(json.dumps(result('rejected')))
+        while True:
+            while b'\n' not in buf:
+                if len(buf) > 256 * 1024:
+                    sys.stdout.write(json.dumps(result('rejected')) + '\n')
+                    sys.stdout.flush()
+                    return
+                ready = select.select([fd], [], [], idle_timeout)[0]
+                if not ready:
+                    return
+                chunk = os.read(fd, 64 * 1024)
+                if not chunk:
+                    return
+                buf.extend(chunk)
+            line, _, rest = buf.partition(b'\n')
+            buf = bytearray(rest)
+            if not line.strip():
+                continue
+            if len(line) > 256 * 1024:
+                response = result('rejected')
+            else:
+                try:
+                    response = execute(json.loads(line), connect=BorrowedSession)
+                except (ValueError, RecursionError):
+                    response = result('rejected')
+            sys.stdout.write(json.dumps(response) + '\n')
+            sys.stdout.flush()
+    finally:
+        drop_session()
+
+
+if __name__ == '__main__':
+    if '--worker' in sys.argv[1:]:
+        raw_idle = os.environ.get('POCKET_QUEUE_WORKER_IDLE_SEC', '45')
+        try:
+            idle = max(1.0, min(300.0, float(raw_idle)))
+        except ValueError:
+            idle = 45.0
+        serve_worker(idle_timeout=idle)
+    else:
+        try:
+            payload = sys.stdin.buffer.read(256 * 1024 + 1)
+            print(json.dumps(execute(json.loads(payload)) if len(payload) <= 256 * 1024 else result('rejected')))
+        except (ValueError, RecursionError):
+            print(json.dumps(result('rejected')))

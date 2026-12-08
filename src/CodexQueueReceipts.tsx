@@ -35,7 +35,7 @@ export function CodexQueueReceipts({ withdrawalFor, items, messages, attachmentN
     {visible.map(item => {
       const withdraw = withdrawalFor?.(item.requestId);
       return <div key={item.requestId} className="codex-queue-receipt" data-codex-request={item.requestId}>
-      {item.text && !visibleQueueEcho(item, messages) && <p dir="auto">{item.text}</p>}
+      {item.text && item.status !== "pending" && !visibleQueueEcho(item, messages) && <p dir="auto">{item.text}</p>}
       {!!item.attachmentIds?.length && <small dir="auto">{attachmentNames.has(item.requestId)
         ? t("发送到 Codex 的附件 · {{names}}", {names:attachmentNames.get(item.requestId)!.join("、")})
         : t("发送到 Codex 的附件 · {{count}} 个", {count:item.attachmentIds.length})}</small>}
@@ -45,7 +45,7 @@ export function CodexQueueReceipts({ withdrawalFor, items, messages, attachmentN
           disabled={!online || busy.has(item.requestId)} check={() => void check(item)} />
         {needsReview.has(item.requestId) && (item.status === "accepted" || item.status === "native_queued") &&
           <button type="button" onClick={() => finishReview(item.requestId)}>{t("完成核对")}</button>}
-        {!withdraw?.receipt && item.status !== "accepted" && item.status !== "rejected" && <button type="button" disabled={!online || busy.has(item.requestId)}
+        {!withdraw?.receipt && item.status !== "pending" && item.status !== "accepted" && item.status !== "rejected" && <button type="button" disabled={!online || busy.has(item.requestId)}
           onClick={() => { void check(item); }}>{t("核对状态")}</button>}
       </div>
       {!withdraw?.receipt && item.status === "native_queued" && item.openStatus && ["unknown", "skipped", "not_attempted"].includes(item.openStatus) &&

@@ -301,6 +301,7 @@ function createQueueView(threadId: string, scope: string, trustedReadingScope?: 
         if (!validReceipt(result) || !matches(result, pending)) throw Error();
         if (!ids.length && (unsettled(result) || document.visibilityState !== "visible")) needsReview.add(requestId);
         if (!await adopt(result)) throw Error();
+        setWithdrawalRevision(result);
       } catch (error) {
         if (requestId && rows.get(requestId)?.status === "pending" && (ids.length || !signal.aborted)) {
           // The admission endpoint reserves before touching Codex. HTTP 400/403/404/409 reports an unadmitted request.

@@ -195,4 +195,76 @@ for (const engine of engines) for (const locale of ['zh-CN', 'en-US']) {
       assert.equal(await page.locator('.composer-selection-quote').count(), 0);
     },
   }));
+
+  test(`${engine} ${locale}: native queue send hides duplicate text while pending and exposes withdraw without extra list fetch`, { timeout: 30000 }, () => runScenario({
+    engine,
+    name: `${locale} native queue pending deduplication and immediate withdraw revision`,
+    create: () => createHarness(engine, { width, locale }),
+    record: () => {},
+    run: async h => {
+      h.patchHistory(ids.regular, {
+        source: 'rollout',
+        runtime: 'unavailable',
+        canSend: false,
+        canAttemptSend: false,
+        codexQueueSupported: true,
+        connection: { status: 'failed', code: 'desktop_disconnected', checkedAt: Date.now() },
+      });
+      const listCalls = [];
+      let releaseSend;
+      const sendGate = new Promise(resolve => { releaseSend = resolve; });
+      await h.route(new RegExp(`/api/(?:machines/[^/]+/)?tasks/${ids.regular}/codex-queue$`), route => {
+        listCalls.push(route.request().method());
+        return route.fulfill({
+          json: {
+            available: true,
+            canWithdrawOwnQueued: true,
+            canSendAndOpen: true,
+            canSendAttachments: true,
+            canReserveNativeAttachments: true,
+            maxNativeImageBytes: 20 * 1024 * 1024,
+            items: [],
+          },
+        });
+      });
+      await h.route(new RegExp(`/api/(?:machines/[^/]+/)?tasks/${ids.regular}/send$`), async route => {
+        const body = route.request().postDataJSON();
+        await sendGate;
+        return route.fulfill({
+          json: {
+            requestId: body.requestId,
+            text: body.text,
+            status: 'native_queued',
+            withdrawRevision: 0,
+            openStatus: 'requested',
+          },
+        });
+      });
+
+      const page = await h.open();
+      const input = page.locator('.conversation-composer textarea');
+      const primary = page.locator('.conversation-composer button.primary');
+      const text = '发送中不重复显示正文，入队后立即显示撤回';
+      await input.fill(text);
+      await primary.click();
+
+      const card = page.locator('.codex-queue-receipt').first();
+      await card.waitFor();
+      // Pending keeps original draft safe in composer without duplicating text or showing a disabled check button.
+      assert.equal(await input.inputValue(), text);
+      assert.equal(await card.locator('p').count(), 0);
+      assert.equal(await card.locator('button').count(), 0);
+
+      const listCountBeforeReply = listCalls.length;
+      releaseSend();
+      await card.locator('p').waitFor();
+      assert.equal(await input.inputValue(), '');
+      assert.equal(await card.locator('p').textContent(), text);
+      // Withdraw button appears immediately from POST /send withdrawRevision without triggering an extra GET /codex-queue.
+      const withdrawLabel = locale === 'en-US' ? 'Withdraw' : '撤回';
+      await card.getByRole('button', { name: withdrawLabel, exact: true }).waitFor();
+      await page.waitForTimeout(200);
+      assert.equal(listCalls.length, listCountBeforeReply, 'POST /send with withdrawRevision must not trigger a redundant GET /codex-queue');
+    },
+  }));
 }

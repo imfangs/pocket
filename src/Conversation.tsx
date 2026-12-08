@@ -1188,16 +1188,22 @@ export default function Conversation({
     composing: composer.composing,
     hasCandidate: !!recallCandidate,
   });
+  const pendingCaretRef = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    const pos = pendingCaretRef.current;
+    if (pos === null) return;
+    pendingCaretRef.current = null;
+    const target = composer.ref.current?.querySelector("textarea");
+    if (!target) return;
+    target.focus({ preventScroll: true });
+    const clamped = Math.min(pos, target.value.length);
+    target.setSelectionRange(clamped, clamped);
+  }, [draft.text, composer.ref]);
   const focusComposerEnd = useCallback((nextLength: number) => {
+    pendingCaretRef.current = nextLength;
     composer.expand();
     const input = composer.ref.current?.querySelector("textarea");
     if (input) input.focus({ preventScroll: true });
-    requestAnimationFrame(() => {
-      const target = composer.ref.current?.querySelector("textarea");
-      if (!target) return;
-      target.focus({ preventScroll: true });
-      target.setSelectionRange(nextLength, nextLength);
-    });
   }, [composer]);
   const quoteIntoDraft = useCallback((text: string, options?: { fromSelection?: boolean }) => {
     if (!canEditDraft) return;
