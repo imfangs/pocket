@@ -36,6 +36,16 @@ def digest(parts):
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 
+def require_legacy_publisher(home):
+    # A migrated desktop keeps an old JSON export. Its read-state broadcast
+    # and acknowledgement have not been verified against the SQLite publisher.
+    try:
+        (home / ".codex-global-state.sqlite").lstat()
+    except FileNotFoundError:
+        return
+    raise ReadStateError("read_state_writeback_unverified")
+
+
 def snapshot(codex_home, thread_id):
     home = Path(codex_home).resolve(strict=True)
     auth = json.loads((home / "auth.json").read_text())
@@ -43,14 +53,25 @@ def snapshot(codex_home, thread_id):
         raise ReadStateError("unsupported_auth_mode")
     identity_key = digest(["execution-storage", "apikey"])
     host_key = "local:" + digest(["local", "local", None])
+    require_legacy_publisher(home)
     global_state = json.loads((home / ".codex-global-state.json").read_text())
+    require_legacy_publisher(home)
     state = global_state.get("electron-thread-read-state-v1")
     if not isinstance(state, dict) or state.get("version") != 1 or not isinstance(state.get("unreadByIdentity"), dict):
         raise ReadStateError("read_state_unavailable")
-    identity = state["unreadByIdentity"].get(identity_key, {})
+    identity = state["unreadByIdentity"].get(identity_key)
     if not isinstance(identity, dict):
         raise ReadStateError("read_state_unavailable")
-    unread = identity.get(host_key, [])
+    migration = state.get("legacyMigration")
+    if migration is not None and (not isinstance(migration, dict) or not isinstance(migration.get("identityKey"), str)):
+        raise ReadStateError("read_state_unavailable")
+    if migration and migration["identityKey"] == identity_key:
+        legacy_hosts = migration.get("unreadThreadIdsByHostId")
+        adopted = migration.get("adoptedHostIds")
+        if not isinstance(legacy_hosts, dict) or ("local" in legacy_hosts and
+                (not isinstance(adopted, dict) or adopted.get("local") != host_key)):
+            raise ReadStateError("read_state_unavailable")
+    unread = identity.get(host_key)
     if not isinstance(unread, list) or any(not isinstance(value, str) or not value for value in unread):
         raise ReadStateError("read_state_unavailable")
     with closing(sqlite3.connect((home / "state_5.sqlite").as_uri() + "?mode=ro", uri=True, timeout=2)) as db:

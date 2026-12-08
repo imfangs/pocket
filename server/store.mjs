@@ -152,13 +152,21 @@ export class NavigatorStore {
         upsert.run(t.id, JSON.stringify(included));
       }
       for (const row of previousRows) {
-        if (!seen.has(row.id))
-          upsert.run(
-            row.id,
-            JSON.stringify({ ...JSON.parse(row.data),
-              ...(excludedStates.has(row.id) ? { archived: excludedStates.get(row.id) } : {}),
-              ...(excluded.has(row.id) ? { sourceExcluded: true } : { missing: true }) }),
-          );
+        if (seen.has(row.id)) continue;
+        const retained = JSON.parse(row.data);
+        if (excluded.has(row.id)) {
+          retained.sourceExcluded = true;
+          if (excludedStates.has(row.id)) retained.archived = excludedStates.get(row.id);
+        } else {
+          retained.missing = true;
+          // Keep local annotations and priority, but a missing source no longer supplies a Codex pin.
+          if (retained.pinned) {
+            retained.pinned = false;
+            retained.pinnedOrder = -1;
+            pinsChanged = true;
+          }
+        }
+        upsert.run(row.id, JSON.stringify(retained));
       }
       if (!this.setting("seeded")) {
         const insert = this.db.prepare(

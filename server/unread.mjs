@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync, openSync, closeSync, readSync, fstatSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync, openSync, closeSync, readSync, fstatSync } from 'node:fs';
+import { readDesktopSettings, unreadSettingKeys } from './desktop-settings.mjs';
 import { join, isAbsolute, sep } from 'node:path';
 
 const hash = parts => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
@@ -14,14 +15,14 @@ export function readUnreadState(global, authMode) {
   if (Object.hasOwn(global, 'electron-thread-read-state-v1')) {
     const state = global['electron-thread-read-state-v1'];
     if (!record(state) || state.version !== 1 || !record(state.unreadByIdentity)) return unknown();
-    const identity = state.unreadByIdentity[hash(['execution-storage', authMode])];
-    if (identity !== undefined && !record(identity)) return unknown();
-    const current = identity?.['local:' + hash(['local', 'local', null])];
-    const value = current === undefined ? [] : current;
-    if (!ids(value)) return unknown();
-    // An absent namespace can mean an empty initial baseline, but is not
-    // positive evidence for importing desktop reading into Pocket.
-    return { available: true, source: 'desktop-v1', ids: new Set(value), explicit: ids(current) };
+    const identityKey = hash(['execution-storage', authMode]), hostKey = 'local:' + hash(['local', 'local', null]);
+    const identity = state.unreadByIdentity[identityKey];
+    if (!record(identity) || !ids(identity[hostKey])) return unknown();
+    const migration = state.legacyMigration;
+    if (migration != null && (!record(migration) || typeof migration.identityKey !== 'string')) return unknown();
+    if (migration?.identityKey === identityKey && (!record(migration.unreadThreadIdsByHostId) ||
+        Object.hasOwn(migration.unreadThreadIdsByHostId, 'local') && migration.adoptedHostIds?.local !== hostKey)) return unknown();
+    return { available: true, source: 'desktop-v1', ids: new Set(identity[hostKey]), explicit: true };
   }
   const value = global['electron-persisted-atom-state']?.['unread-thread-ids-by-host-v1']?.local;
   return ids(value) ? { available: true, source: 'legacy', ids: new Set(value) } : unknown();
@@ -32,9 +33,16 @@ export function readLocalUnreadState(global, codexHome) {
 }
 export function readLocalReadStateSnapshot(codexHome, threadId) {
   const authMode = JSON.parse(readFileSync(join(codexHome, 'auth.json'), 'utf8')).auth_mode;
-  const global = JSON.parse(readFileSync(join(codexHome, '.codex-global-state.json'), 'utf8'));
-  const state = readUnreadState(global, authMode);
-  if (!state.available || state.source !== 'desktop-v1') throw new Error('read_state_unavailable');
+  // The native mark-read broadcast and its acknowledgement are verified only
+  // for a desktop still publishing to JSON. Catalog reads support both stores.
+  const ensureLegacyPublisher = () => {
+    if (lstatSync(join(codexHome, '.codex-global-state.sqlite'), { throwIfNoEntry: false }))
+      throw new Error('read_state_writeback_unverified');
+  };
+  ensureLegacyPublisher();
+  const state = readUnreadState(readDesktopSettings(codexHome, unreadSettingKeys), authMode);
+  ensureLegacyPublisher();
+  if (!state.available || state.source !== 'desktop-v1' || !state.explicit) throw new Error('read_state_unavailable');
   return { identityKey: hash(['execution-storage', authMode]),
     executionHostKey: 'local:' + hash(['local', 'local', null]), unread: state.ids.has(threadId) };
 }

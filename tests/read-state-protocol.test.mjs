@@ -4,7 +4,7 @@ import net from 'node:net';
 import { once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, appendFileSync, chmodSync, rmSync, renameSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { writeNativeReadState } from '../server/read-state.mjs';
 import { readHistorySourceVersion } from '../server/history.mjs';
@@ -116,6 +116,40 @@ test('incomplete native state publication after the broadcast stays unknown with
   finishGlobalWrite();
   assert.equal(readLocalReadStateSnapshot(home, id).unread, false);
   assert.deepEqual(readFileSync(rollout), before);
+});
+
+test('a migrated settings database cannot use the legacy JSON mark-read broadcast', async t => {
+  const f=await fixture(t);
+  const db=new DatabaseSync(join(f.home,'.codex-global-state.sqlite'));
+  db.exec('CREATE TABLE settings(scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope,key))'); db.close();
+  assert.throws(()=>readLocalReadStateSnapshot(f.home,id),/read_state_writeback_unverified/);
+  const result=await f.run();
+  assert.equal(result.status,'unavailable');assert.equal(result.code,'read_state_writeback_unverified');assert.equal(f.calls.length,0);
+});
+
+test('a publisher migration after dispatch cannot settle a legacy receipt from the former JSON file', async t => {
+  const { home, run, calls } = await fixture(t, { onRead: ({ rollout }) => {
+    const migrated = new DatabaseSync(join(dirname(dirname(rollout)), '.codex-global-state.sqlite'));
+    migrated.close();
+  } });
+  const result = await run();
+  assert.equal(result.status, 'unknown');
+  assert.equal(result.code, 'read_outcome_unknown');
+  assert.deepEqual(calls.map(call => call.method), ['initialize', 'thread-read-state-changed']);
+  assert.throws(() => readLocalReadStateSnapshot(home, id), /read_state_writeback_unverified/);
+});
+
+test('a migration during preflight prevents dispatch and an absent JSON host cannot confirm read', async t => {
+  const f=await fixture(t,{onInitialize:({rollout})=>{
+    const migrated=new DatabaseSync(join(dirname(dirname(rollout)),'.codex-global-state.sqlite'));migrated.close();
+  }});
+  const result=await f.run();
+  assert.equal(result.status,'unavailable');assert.equal(result.code,'read_state_writeback_unverified');
+  assert.deepEqual(f.calls.map(call=>call.method),['initialize']);
+  const sparse=await fixture(t);
+  writeFileSync(join(sparse.home,'.codex-global-state.json'),JSON.stringify({'electron-thread-read-state-v1':{version:1,unreadByIdentity:{}}}));
+  assert.throws(()=>readLocalReadStateSnapshot(sparse.home,id),/read_state_unavailable/);
+  assert.equal((await sparse.run()).status,'unavailable');assert.equal(sparse.calls.length,0);
 });
 
 test('unsupported auth and stale host identities are refused before any native write', async t => {

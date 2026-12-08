@@ -13,11 +13,25 @@ test('desktop unread namespace is selected exactly, without mixing accounts, hos
  const global=state(['current']);global['electron-thread-read-state-v1'].unreadByIdentity.other={elsewhere:['foreign']};global['electron-thread-read-state-v1'].unreadByIdentity[identity].other=['other-host'];
  global['electron-persisted-atom-state']={'unread-thread-ids-by-host-v1':{local:['old']}};
  assert.deepEqual([...readUnreadState(global,'apikey').ids],['current']);assert.equal(readUnreadState(global,'chatgpt').available,false);
- global['electron-thread-read-state-v1'].unreadByIdentity={};assert.deepEqual([...readUnreadState(global,'apikey').ids],[]);assert.equal(readUnreadState(global,'apikey').available,true);
+ global['electron-thread-read-state-v1'].unreadByIdentity={};assert.equal(readUnreadState(global,'apikey').available,false);
  global['electron-thread-read-state-v1'].version=2;assert.equal(readUnreadState(global,'apikey').available,false);
  delete global['electron-thread-read-state-v1'];assert.deepEqual([...readUnreadState(global,'apikey').ids],['old']);
  assert.equal(readUnreadState(state(null),'apikey').available,false);
 });
+test('only an explicitly published local unread namespace can report an empty set across migration', () => {
+ const empty=state([]), current=empty['electron-thread-read-state-v1'];
+ assert.equal(readUnreadState(empty,'apikey').explicit,true);
+ current.legacyMigration={identityKey:identity,unreadThreadIdsByHostId:{local:['old']},adoptedHostIds:{}};
+ for(const migrated of [undefined,true,'another-host']){
+  current.legacyMigration.adoptedHostIds.local=migrated;
+  assert.equal(readUnreadState(empty,'apikey').available,false);
+ }
+ current.legacyMigration.adoptedHostIds.local=host;
+ assert.deepEqual([...readUnreadState(empty,'apikey').ids],[]);
+ delete current.unreadByIdentity[identity][host]; current.unreadByIdentity[identity].elsewhere=[];
+ assert.equal(readUnreadState(empty,'apikey').available,false);
+});
+
 test('ended unread work is distinguished from started, unknown, compaction and late events from an older turn',()=>{
  assert.equal(parseRecordedTurnState(lines([event('task_started'),event('task_complete')])),'ended');
  assert.equal(parseRecordedTurnState(lines([event('task_complete','old'),event('task_started','new')])),'unconfirmed');

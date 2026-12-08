@@ -262,3 +262,90 @@ test("pin-bit databases without sections retain explicit desktop lists and suppo
   writeFileSync(f.globalPath, JSON.stringify({ "pinned-thread-ids": null }));
   assert.throws(read, /置顶列表/);
 });
+
+function desktopSettingsDatabase(f, t) {
+  const db = new DatabaseSync(join(f.home, ".codex-global-state.sqlite"));
+  db.exec("CREATE TABLE settings(scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(scope,key)) WITHOUT ROWID");
+  t.after(() => db.close());
+  const insert = db.prepare("INSERT OR REPLACE INTO settings VALUES(?, ?, ?)");
+  return { db, set(key, value, scope = "global") { insert.run(scope, key, JSON.stringify(value)); } };
+}
+
+test("the current desktop settings drive project labels, order, membership, unassigned rows, and native ID mapping together", t => {
+  const project = (id, name, path) => ({ id, name, rootPaths: [path] });
+  const f = fixture(t, { global: {
+    "local-projects": { old: project("old", "Old", "/old"), renamed: project("renamed", "Old name", "/old-path") },
+    "project-order": ["old", "renamed"],
+    "thread-project-assignments": { moved: { projectKind: "local", projectId: "old" } },
+    "projectless-thread-ids": ["assigned"],
+  } });
+  addSections(f); // The stale JSON pin array is irrelevant on this desktop.
+  f.add("moved", { project_id: "native-old" });
+  f.add("assigned", { project_id: "native-current" });
+  f.add("cleared", { project_id: "native-current" });
+  f.add("unassigned");
+  const settings = desktopSettingsDatabase(f, t);
+  settings.set("local-projects", { renamed: project("renamed", "New name", "/new-root"), current: project("current", "Current", "/current") });
+  settings.set("project-order", ["current", "renamed"]);
+  settings.set("thread-project-assignments", { moved: { projectKind: "local", projectId: "current" } });
+  settings.set("projectless-thread-ids", ["cleared"]);
+  settings.set("app-server-project-id-by-legacy-project-id-by-host", { ["local:" + f.home]: { renamed:"native-current" } });
+  // Neither an identically named setting in another scope nor an unrelated broken setting participates.
+  settings.set("thread-project-assignments", { unassigned: { projectKind: "local", projectId: "old" } }, "other-host");
+  settings.db.prepare("INSERT INTO settings VALUES('global', ?, 'broken json')").run("other-setting");
+  const result = f.read();
+  assert.deepEqual(result.projects.map(({ id, name, paths }) => ({ id, name, paths })), [
+    { id: "current", name: "Current", paths: ["/current"] }, { id: "renamed", name: "New name", paths: ["/new-root"] },
+  ]);
+  assert.deepEqual(Object.fromEntries(result.threads.map(row => [row.id, row.projectId])),
+    { moved:"current", assigned:"renamed", cleared:null, unassigned:null });
+  settings.db.exec("DELETE FROM settings WHERE scope='global' AND key='thread-project-assignments'");
+  assert.notEqual(f.read().threads.find(row => row.id === "moved").projectId, "old");
+  settings.set("local-projects", {});
+  assert.deepEqual(f.read().projects, []);
+  rmSync(f.globalPath);
+  assert.deepEqual(f.read().projects, [], "a SQLite-only desktop can sync");
+});
+
+test("invalid optional unread JSON cannot hide a healthy catalog or use the old unread list", t => {
+  const f = fixture(t);
+  addSections(f);
+  f.add("ordinary", { thread_section_id: pinnedSection, section_position: 1, project_id: "p" });
+  writeFileSync(join(f.home, "auth.json"), JSON.stringify({ auth_mode: "apikey" }));
+  const settings = desktopSettingsDatabase(f, t);
+  settings.set("local-projects", { p: { id: "p", name: "Active", rootPaths: [] } });
+  settings.set("unread-thread-ids-by-host-v1", { local: ["ordinary"] }, "atom");
+  settings.db.prepare("INSERT INTO settings VALUES('global', 'electron-thread-read-state-v1', 'invalid json')").run();
+  const catalog = f.read();
+  assert.deepEqual(catalog.projects.map(project => project.id), ["p"]);
+  assert.equal(catalog.threads[0].pinned, true);
+  assert.equal(catalog.sourceInfo.unread.available, false);
+  assert.equal(catalog.threads[0].hasUnreadTurn, null);
+});
+
+test("an explicit assignment outside local projects cannot resurrect the former local membership", t => {
+  const f = fixture(t);
+  addSections(f);
+  f.add("moved", { project_id: "native-local" });
+  const settings = desktopSettingsDatabase(f, t);
+  settings.set("local-projects", { local: { id: "local", name: "Previous", rootPaths: [] } });
+  settings.set("app-server-project-id-by-legacy-project-id-by-host", { ["local:" + f.home]: { local: "native-local" } });
+  assert.equal(f.read().threads[0].projectId, "local");
+  settings.set("thread-project-assignments", { moved: { projectKind: "remote", projectId: "remote-project" } });
+  assert.equal(f.read().threads[0].projectId, null);
+});
+
+test("a broken authoritative desktop settings database cannot resurrect a stale JSON catalog", t => {
+  const f = fixture(t);
+  addSections(f);
+  f.add("ordinary");
+  const settings = desktopSettingsDatabase(f, t);
+  settings.db.prepare("INSERT INTO settings VALUES('global', 'local-projects', 'broken json')").run();
+  assert.throws(f.read, /Codex 桌面设置/);
+  for (const wrong of [null, 42, [], { p: { id: "p", rootPaths: "/sample" } }]) {
+    settings.set("local-projects", wrong);
+    assert.throws(f.read, /Codex 桌面设置/, "a malformed project list or root list cannot become a healthy empty catalog");
+  }
+  settings.db.exec("DROP TABLE settings");
+  assert.throws(f.read, /settings/);
+});

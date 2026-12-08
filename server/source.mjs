@@ -1,10 +1,11 @@
 import { DatabaseSync } from "node:sqlite";
-import { readFileSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { join } from "node:path";
 import { readLocalUnreadState, readRecordedTurnState } from "./unread.mjs";
 import { readMessageActivity } from "./message-time.mjs";
 import { readSourceScope } from "./source-scope.mjs";
 import { readCodexPinOrder } from "./codex-pins.mjs";
+import { projectSettingKeys, unreadSettingKeys, readDesktopSettings } from "./desktop-settings.mjs";
 import { POCKET_CONTENT, DESKTOP_READ } from "./pocket-content.mjs";
 
 const separator = (s) => /^[-—–_\s]{3,}$/.test(s);
@@ -18,9 +19,6 @@ function savedModelSettings(row) {
 }
 export function readCodexSource(codexHome) {
   const file = join(codexHome, "state_5.sqlite");
-  const globalFile = join(codexHome, ".codex-global-state.json");
-  const global = JSON.parse(readFileSync(globalFile, "utf8"));
-  const unread = readLocalUnreadState(global, codexHome);
   const db = new DatabaseSync(file, { readOnly: true });
   try {
     db.exec("PRAGMA query_only = ON; PRAGMA busy_timeout = 2000");
@@ -43,11 +41,19 @@ export function readCodexSource(codexHome) {
       if (!columns.has(field))
         throw new Error(`Codex 数据结构已变化，缺少 ${field}`);
     }
+    const settingsKeys = [...projectSettingKeys, ...unreadSettingKeys];
+    if (!columns.has("thread_section_id")) settingsKeys.push("pinned-thread-ids");
+    const global = readDesktopSettings(codexHome, settingsKeys);
+    const unread = readLocalUnreadState(global, codexHome);
     const optional = (f, fallback = "NULL") =>
       columns.has(f) ? `"${f}"` : `${fallback} AS "${f}"`;
+    // Check the JS Date range in SQLite, before node:sqlite converts a possibly oversized integer.
+    const createdAtMs = columns.has("created_at_ms")
+      ? "CASE WHEN typeof(created_at_ms) = 'integer' AND created_at_ms BETWEEN 1 AND 8640000000000000 THEN created_at_ms END"
+      : "NULL";
     const rows = db
       .prepare(
-        `SELECT id, title, cwd, archived, created_at, updated_at, source,
+        `SELECT id, title, cwd, archived, created_at, ${createdAtMs} AS created_at_ms, updated_at, source,
       ${["name", "thread_source", "agent_path", "project_id", "updated_at_ms", "git_branch", "rollout_path", "model", "reasoning_effort"].map((f) => optional(f)).join(", ")}
       FROM threads`,
       )
@@ -77,10 +83,9 @@ export function readCodexSource(codexHome) {
     const threads = scope.visibleRows
       .map((r) => {
         const a = assignment[r.id];
-        const legacyId = a?.projectKind === "local" ? a.projectId : null;
         const nativeId = reverseMigration[r.project_id] || r.project_id;
-        const projectId =
-          legacyId || (projectless.has(r.id) ? null : nativeId) || null;
+        const projectId = a ? (a.projectKind === "local" ? a.projectId : null)
+          : projectless.has(r.id) ? null : nativeId || null;
         const project = projects.find((p) => p.id === projectId);
         const title = String(r.name || r.title || "未命名会话")
           .split("\n")[0]
@@ -102,7 +107,7 @@ export function readCodexSource(codexHome) {
           pinnedOrder: pinOrder.get(r.id) ?? -1,
           separator: separator(title),
           source: r.source,
-          createdAt: r.created_at * 1000,
+          createdAt: r.created_at_ms ?? r.created_at * 1000,
           // Keep native metadata time for compatibility; it is not message activity.
           updatedAt: r.updated_at_ms || r.updated_at * 1000,
           ...activity,
@@ -117,7 +122,7 @@ export function readCodexSource(codexHome) {
     // selected namespace after the scan instead of pairing an old false with
     // content that arrived during it. Private evidence is never serialized.
     let after;
-    try { after = readLocalUnreadState(JSON.parse(readFileSync(globalFile, "utf8")), codexHome); }
+    try { after = readLocalUnreadState(readDesktopSettings(codexHome, unreadSettingKeys), codexHome); }
     catch { /* An unavailable namespace cannot acknowledge any content. */ }
     if (unread.explicit && after?.explicit && unread.source === "desktop-v1" && after.source === "desktop-v1") {
       for (const thread of threads) {

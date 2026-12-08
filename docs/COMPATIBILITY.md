@@ -34,6 +34,8 @@ Pocket reports an unavailable desktop connection and preserves the original requ
 
 ## Known product limits
 
+Pocket reads project assignments and native unread hints from the desktop’s current settings database when present. Earlier installations use their JSON settings file. Clearing an assignment in the current store takes precedence over an older export. Where the desktop has no explicit assignment, Pocket can use the project recorded on the native thread. Some managed worktrees appear unassigned in the desktop sidebar even though the native thread still names a project.
+
 **Pinned** shows the selected Mac’s active Codex pins. If you hide some of those chats in Pocket, the sidebar counts the visible ones and the Pinned view reports how many are hidden. You can find them in **Hidden**.
 
 When the live connection is unavailable, Pocket can show an asynchronous question and its options from the saved Codex conversation, including on earlier history pages. A submitted answer appears at its original place in the conversation. Answering requires a current request from the original desktop.

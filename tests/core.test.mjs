@@ -172,6 +172,26 @@ test("source accepts either optional model column independently on older schemas
     assert.deepEqual(readCodexSource(home).threads[0].savedModelSettings, expected);
   }
 });
+test("native creation milliseconds order same-second chats and older or invalid values fall back to seconds", async t => {
+  const { filterThreads } = await import("../src/model.ts");
+  const home = temp(t), db = new DatabaseSync(join(home, "state_5.sqlite"));
+  t.after(() => db.close());
+  db.exec("CREATE TABLE threads(id TEXT PRIMARY KEY, title TEXT, cwd TEXT, archived INTEGER, created_at INTEGER, updated_at INTEGER, source TEXT)");
+  const add = db.prepare("INSERT INTO threads VALUES(?, 'Task', '/sample', 1, 10, 20, 'app')");
+  add.run(id1); add.run(id2);
+  writeFileSync(join(home, ".codex-global-state.json"), JSON.stringify({ "pinned-thread-ids": [] }));
+  const read = () => readCodexSource(home).threads;
+  assert.ok(read().every(row => row.createdAt === 10000));
+  db.exec("ALTER TABLE threads ADD COLUMN created_at_ms INTEGER");
+  const stamp = db.prepare("UPDATE threads SET created_at_ms = ? WHERE id = ?");
+  stamp.run(10123, id1); stamp.run(10789, id2);
+  const rows = filterThreads(read(), "archived", "", "", "created");
+  assert.deepEqual(rows.map(row => [row.id, row.createdAt]), [[id2, 10789], [id1, 10123]]);
+  for (const value of [null, 0, -1, 10400.5, "not a time", 8640000000000001n, 9007199254740992n]) {
+    stamp.run(value, id1);
+    assert.equal(read().find(row => row.id === id1).createdAt, 10000);
+  }
+});
 test("native update metadata remains available separately from message time", t => {
   const home=temp(t), db=new DatabaseSync(join(home,'state_5.sqlite'));
   t.after(()=>db.close());

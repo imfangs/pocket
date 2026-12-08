@@ -48,16 +48,18 @@ export async function doctor(path) {
     const bundle=await exec(bridge.python,['-c','import sys; sys.path.insert(0,sys.argv[1]); from bundled_cli import desktop_app,bundled_cli; app=desktop_app(sys.argv[2]); bundled_cli(app["path"]); print("ok")',fileURLToPath(new URL('.',import.meta.url)),bridge.appPath],{timeout:10000}); desktopOK=bundle.stdout.trim()==='ok';
   } catch { /* Paths and interpreter diagnostics do not expose credential values. */ }
   report.checks={...report.checks,python:pythonOK,bridgeModules:modulesOK,desktopApp:desktopOK,
-    codexMetadata:existsSync(join(value.codexHome,'state_5.sqlite')) && existsSync(join(value.codexHome,'.codex-global-state.json')),
+    codexMetadata:existsSync(join(value.codexHome,'state_5.sqlite')) &&
+      ['.codex-global-state.sqlite','.codex-global-state.json'].some(name=>existsSync(join(value.codexHome,name))),
     dataDirectory:existsSync(value.dataDir),builtFrontend:existsSync(fileURLToPath(new URL('../dist/index.html',import.meta.url)))};
   let sourceSchema=false;
   if (report.runtime.supportedNode && report.checks.codexMetadata) {
     const { DatabaseSync }=await import('node:sqlite'); let db;
     try {
-      const global=JSON.parse(readFileSync(join(value.codexHome,'.codex-global-state.json'),'utf8'));
+      const { readDesktopSettings, projectSettingKeys }=await import('../server/desktop-settings.mjs');
       db=new DatabaseSync(join(value.codexHome,'state_5.sqlite'),{readOnly:true});
       const columns=new Set(db.prepare('PRAGMA table_info(threads)').all().map(row=>row.name));
       if (['id','title','cwd','archived','created_at','updated_at','source'].every(field=>columns.has(field))) {
+        const global=readDesktopSettings(value.codexHome,columns.has('thread_section_id') ? projectSettingKeys : [...projectSettingKeys, 'pinned-thread-ids']);
         readCodexPinOrder(db,columns,global);
         sourceSchema=true;
       }

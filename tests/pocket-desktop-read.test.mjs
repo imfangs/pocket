@@ -41,6 +41,37 @@ function fixture(t) {
     append: (...rows) => fs.appendFileSync(file, lines(rows)) };
 }
 
+test('only a settled, explicit read state from the active SQLite account and host can advance a Pocket watermark', t => {
+  const f = fixture(t);
+  // A stale export deliberately disagrees with SQLite.
+  f.native([]);
+  const db = new DatabaseSync(join(f.home, '.codex-global-state.sqlite'));
+  t.after(() => db.close());
+  db.exec("CREATE TABLE settings(scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(scope,key))");
+  db.prepare("INSERT INTO settings VALUES('global','pinned-thread-ids','[]')").run();
+  const write = data => db.prepare("INSERT OR REPLACE INTO settings VALUES('global','electron-thread-read-state-v1',?)")
+    .run(JSON.stringify(data));
+  const v1 = (values, migration) => ({ version: 1, unreadByIdentity: { [identity]: values }, ...(migration && { legacyMigration: migration }) });
+  write(v1({ [host]: [id] }));
+  assert.equal(f.scan().hasUnreadTurn, true);
+  for (const invalid of [v1({}), v1({ other: [] }), { version: 1, unreadByIdentity: { other: { [host]: [] } } },
+    v1({ [host]: [] }, { identityKey: identity, unreadThreadIdsByHostId: { local: [id] }, adoptedHostIds: {} })]) {
+    write(invalid); f.advance();
+    assert.equal(f.scan().hasUnreadTurn, null);
+    f.advance(); assert.equal(f.scan().desktopReadContent, undefined);
+  }
+  db.exec("DELETE FROM settings WHERE key='electron-thread-read-state-v1'");
+  assert.equal(f.scan().hasUnreadTurn, null, 'a missing current row cannot use the JSON export');
+  write(v1({ [host]: [] }));
+  assert.equal(f.scan().desktopReadContent, undefined);
+  f.advance();
+  const confirmed=f.scan();
+  assert.deepEqual(confirmed.desktopReadContent, confirmed.pocketContent);
+  fs.writeFileSync(join(f.home, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt' }));
+  f.advance(); assert.equal(f.scan().hasUnreadTurn, null);
+  f.advance(); assert.equal(f.scan().desktopReadContent, undefined);
+});
+
 test('desktop-read reconciliation needs two settled observations and emits only the exact content version', t => {
   const f = fixture(t);
   const first = f.scan();

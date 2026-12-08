@@ -189,6 +189,26 @@ test("source pin changes advance the revision once even under Pocket overrides; 
   assert.deepEqual(store.catalog(), before);
 });
 
+test("a completed source refresh removes a vanished native pin while retaining Pocket preferences", t => {
+  const { store } = fixture(t);
+  store.setPriority(one, { priority: true });
+  const revision = store.thread(one).pinRevision;
+  const next = source();
+  next.threads = next.threads.filter(thread => thread.id !== one);
+  store.sync(next);
+  const missing = store.thread(one);
+  assert.equal(missing.missing, true);
+  assert.equal(missing.codexPinned, false);
+  assert.equal(missing.pocketPriority, true);
+  assert.equal(missing.pinRevision, revision + 1);
+  store.sync(next);
+  assert.equal(store.thread(one).pinRevision, missing.pinRevision);
+  store.sync(source());
+  assert.equal(store.thread(one).codexPinned, true);
+  assert.equal(store.thread(one).pocketPriority, true);
+  assert.equal(store.thread(one).pinRevision, missing.pinRevision + 1);
+});
+
 test("pin metadata survives missing sources and does not alter archive state", t => {
   const { store } = fixture(t);
   store.setPin(two, { pinned: true });
