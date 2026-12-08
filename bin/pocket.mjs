@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { defaultConfigPath, readPocketConfig, setupPocket } from './pocket-config.mjs';
 import { openDesktop } from './desktop-open.mjs';
 import { readBridgeConfig } from '../server/bridge-config.mjs';
+import { readCodexPinOrder } from '../server/codex-pins.mjs';
 import { normalizeDeploymentConfig } from '../server/deployment-config.mjs';
 import { acquireDataLock } from './pocket-lock.mjs';
 import { createServer } from 'node:net';
@@ -56,7 +57,10 @@ export async function doctor(path) {
       const global=JSON.parse(readFileSync(join(value.codexHome,'.codex-global-state.json'),'utf8'));
       db=new DatabaseSync(join(value.codexHome,'state_5.sqlite'),{readOnly:true});
       const columns=new Set(db.prepare('PRAGMA table_info(threads)').all().map(row=>row.name));
-      sourceSchema=Array.isArray(global['pinned-thread-ids']) && ['id','title','cwd','archived','created_at','updated_at','source'].every(field=>columns.has(field));
+      if (['id','title','cwd','archived','created_at','updated_at','source'].every(field=>columns.has(field))) {
+        readCodexPinOrder(db,columns,global);
+        sourceSchema=true;
+      }
     } catch { /* Report a capability gap rather than guessing a future schema. */ } finally { db?.close(); }
   }
   report.checks.sourceSchema=sourceSchema;

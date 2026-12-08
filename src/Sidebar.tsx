@@ -6,10 +6,11 @@ import { Archive, EyeOff, Folder, Layers3, Pin, Settings2, Star, X } from "lucid
 import { useState, useEffect, useMemo, useRef } from "react";
 import type { Catalog, View } from "./types";
 import { projectNavigationItems } from "./projectNavigation";
-import { sidebarNavigationCounts } from "./navigationModel";
+import type { sidebarNavigationCounts } from "./navigationModel";
 import "./project-navigation.css";
 interface Props {
   catalog: Catalog;
+  counts: ReturnType<typeof sidebarNavigationCounts>;
   view: View;
   project?: string;
   mobileOpen: boolean;
@@ -45,7 +46,7 @@ export default function Sidebar(p: Props) {
     wasOpen.current = isOpen;
   }, [narrow, p.mobileOpen]);
   const projects = useMemo(() => projectNavigationItems(p.catalog.projects || [], p.catalog.threads), [p.catalog.projects, p.catalog.threads]);
-  const counts = useMemo(() => sidebarNavigationCounts(p.catalog.threads), [p.catalog.threads]);
+  const { counts } = p;
   const projectScopedView = p.view === "all" || p.view === "unread" || p.view === "running" || p.view === "created";
   const allSelected = !p.project && projectScopedView;
   return (

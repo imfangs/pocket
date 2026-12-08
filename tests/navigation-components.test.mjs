@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer } from 'vite';
 import { fileURLToPath } from 'node:url';
 import { isMacBrowser } from '../src/browserPlatform.ts';
+import { sidebarNavigationCounts } from '../src/navigationModel.ts';
 
 const vite = await createServer({ configFile: false, root: fileURLToPath(new URL('..', import.meta.url)), esbuild: { jsx: 'automatic' }, optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false }, appType: 'custom' });
 const [{ default: TaskList }, { default: Inspector }, { Modal }, { default: Sidebar }] = await Promise.all([
@@ -13,6 +14,9 @@ const [{ default: TaskList }, { default: Inspector }, { Modal }, { default: Side
 after(() => vite.close());
 const thread = { id: 'aaaaaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaaa', title: 'A conversation', archived: false, separator: false, missing: false, pinned: false, intent: 'none', groupIds: [], updatedAt: 1, createdAt: 1, revision: 0, note: '', reviewAt: null, projectName: 'Project', cwd: '/synthetic' };
 const noop = () => {};
+const renderSidebar = props => renderToStaticMarkup(createElement(Sidebar, {
+  ...props, counts: sidebarNavigationCounts(props.catalog.threads),
+}));
 const listProps = { threads: [], selected: null, view: 'all', onSelect: noop, onOpen: noop, busy: false, query: '', onClearQuery: noop };
 
 test('the information panel Mac shortcut distinguishes desktop Macs from phones, tablets and other systems', () => {
@@ -68,7 +72,7 @@ test('navigation shows concise independent shortcuts and counts while keeping ar
   const previous = globalThis.matchMedia;
   globalThis.matchMedia = () => ({ matches: false });
   try {
-    const html = renderToStaticMarkup(createElement(Sidebar, { catalog: { threads: [thread], groups: [{ id: 'old-group', name: 'Old group', parentId: null }] }, view: 'all', onView: noop, onClose: noop, onSettings: noop, mobileOpen: false }));
+    const html = renderSidebar({ catalog: { threads: [thread], groups: [{ id: 'old-group', name: 'Old group', parentId: null }] }, view: 'all', onView: noop, onClose: noop, onSettings: noop, mobileOpen: false });
     assert.doesNotMatch(html, /我的分组|我的安排|未分组|正在推进|稍后继续|留作参考|Old group|data-view="group"/);
     assert.doesNotMatch(html, /data-view="(?:pinned|recent|unread)"/);
     assert.deepEqual([...html.matchAll(/data-view="([^"]+)"/g)].map(match => match[1]), ['all', 'priority', 'codex-pinned', 'hidden', 'archived']);
@@ -89,10 +93,10 @@ test('project menu counts preserve distinct names and suffixes and show zero for
   try {
     const name = 'A long project name that must remain accessible';
     const projects = ['one', 'two', 'empty'].map((id, order) => ({ id, name, paths: [`/workspace/${id}/app`], order, separator: false }));
-    const html = renderToStaticMarkup(createElement(Sidebar, {
+    const html = renderSidebar({
       catalog: { threads: [{ ...thread, projectId: 'one' }, { ...thread, id: 'second', projectId: null }, { ...thread, id: 'archived', archived: true, projectId: 'two' }], projects, groups: [] },
       view: 'running', project: '', onView: noop, onProject: noop, onClose: noop, onSettings: noop, mobileOpen: false,
-    }));
+    });
     const buttons = [...html.matchAll(/<button\b[^>]*>[\s\S]*?<\/button>/g)].map(match => match[0]);
     for (const [id, count] of [['one', 1], ['two', 0], ['empty', 0], ['__unassigned__', 1]]) {
       const button = buttons.find(value => value.includes(`data-project-id="${id}"`));
@@ -111,10 +115,10 @@ test('each independent shortcut is the only selected menu item even with a stale
   globalThis.matchMedia = () => ({ matches: false });
   try {
     for (const view of ['priority', 'codex-pinned']) {
-      const html = renderToStaticMarkup(createElement(Sidebar, {
+      const html = renderSidebar({
         catalog: { threads: [{ ...thread, projectId: 'project-a' }], projects: [{ id: 'project-a', name: 'Project', paths: ['/synthetic'], order: 0, separator: false }], groups: [] },
         view, project: 'project-a', onView: noop, onProject: noop, onClose: noop, onSettings: noop, mobileOpen: false,
-      }));
+      });
       const current = [...html.matchAll(/<button\b[^>]*aria-current="page"[^>]*>/g)].map(match => match[0]);
       assert.equal(current.length, 1, view);
       assert.match(current[0], new RegExp(`data-view="${view}"`));
@@ -126,10 +130,10 @@ test('recent creation uses the existing all-conversations or project navigation 
   globalThis.matchMedia = () => ({ matches: false });
   try {
     for (const project of ['', 'project-a']) {
-      const html = renderToStaticMarkup(createElement(Sidebar, {
+      const html = renderSidebar({
         catalog: { threads: [{ ...thread, projectId: 'project-a' }], projects: [{ id: 'project-a', name: 'Project', paths: ['/synthetic'], order: 0, separator: false }], groups: [] },
         view: 'created', project, onView: noop, onProject: noop, onClose: noop, onSettings: noop, mobileOpen: false,
-      }));
+      });
       const current = [...html.matchAll(/<button\b[^>]*aria-current="page"[^>]*>/g)].map(match => match[0]);
       assert.equal(current.length, 1);
       assert.match(current[0], project ? /data-project-id="project-a"/ : /data-view="all"/);

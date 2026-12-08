@@ -84,6 +84,43 @@ for (const engine of engines) for (const locale of ['zh-CN', 'en-US']) {
     name: `${locale}: ${name}`, create: () => createHarness(engine, { width: 320, locale, ...options }), run,
     record: result => results.push(result) }));
 
+  flow('native pins reconcile with hidden chats without revealing their titles or counting Pocket priorities', { width: 390 }, async h => {
+    const page = await h.open(null), template = h.metadata(ids.regular);
+    const pin = (index, extra = {}) => ({ ...template,
+      id: 'a7100000-0000-4000-8000-' + String(index).padStart(12, '0'),
+      title: 'Native pin sample ' + String(index).padStart(2, '0'),
+      pinned: true, codexPinned: true, pocketPriority: false, pocketHidden: false, ...extra });
+    const pins = Array.from({ length: 22 }, (_, i) => pin(i + 1, { pocketHidden: [0, 11, 19].includes(i) }));
+    const priorityOnly = pin(23, { codexPinned: false, pocketPriority: true });
+    const rows = [...pins, priorityOnly, pin(24, { archived: true }), pin(25, { sourceExcluded: true })];
+    const requests = await directory(page, h, rows);
+    const summary = page.locator('.pinned-hidden-summary');
+    await navigation(page, '[data-view="codex-pinned"]'); await waitCount(page, 19);
+    await summary.waitFor();
+    assert.match(await summary.textContent(), /22/); assert.match(await summary.textContent(), /3/);
+    const actual = () => page.locator('.task-select[data-thread-id]').evaluateAll(elements => elements.map(el => el.dataset.threadId).sort());
+    assert.deepEqual(await actual(), pins.filter(item => !item.pocketHidden).map(item => item.id).sort());
+    await page.locator('.search-toggle').click();
+    const search = page.locator('.search-box input'); await search.fill(pins[5].title);
+    await waitCount(page, 1);
+    assert.deepEqual(await actual(), [pins[5].id]);
+    assert.match(await summary.textContent(), /22/);
+    await search.fill('');
+    // Swap a native pin without changing the total, like a desktop unpin followed by another pin.
+    pins[5].codexPinned = false; priorityOnly.codexPinned = true;
+    for (const item of rows) item.pinRevision = (item.pinRevision ?? 0) + 1;
+    await refresh(page);
+    await row(page, priorityOnly.id).waitFor(); await row(page, pins[5].id).waitFor({ state: 'detached' });
+    await waitCount(page, 19);
+    await navigation(page, '[data-view="hidden"]');
+    await summary.waitFor({ state: 'detached' });
+    assert.deepEqual(await actual(), pins.filter(item => item.pocketHidden).map(item => item.id).sort());
+    for (const item of pins.filter(item => item.pocketHidden)) { item.codexPinned = false; item.pinRevision++; }
+    await refresh(page); await navigation(page, '[data-view="codex-pinned"]'); await waitCount(page, 19);
+    assert.equal(await summary.count(), 0);
+    readonlyCalls(h, requests);
+  });
+
   flow('running filter keeps explicitly unconfirmed conversations reachable within project and search', { width: 390 }, async h => {
     const page = await h.open(null);
     h.seedThread(ids.regular, { title: 'Pocket status review' });

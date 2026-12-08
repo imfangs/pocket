@@ -11,7 +11,7 @@ This is a support and evidence boundary for experimental source. An unverified i
 | Node.js | **26.x**, including built-in SQLite | Required by the Pocket startup CLI; other major versions are not supported |
 | Python | **3.11+**, standard library | Uses `tomllib`; current development checks use Python 3.14; interpreter paths are machine-owned |
 | Desktop | Official signed Codex desktop, distributed as Codex.app or ChatGPT.app. Set a private `appPath` for a custom location. | Opening a thread requires the official bundle identity and thread links. Live control also requires a connection to the original executor. |
-| Source | `state_5.sqlite` thread columns and compatible `.codex-global-state.json`/pinned fields | Read-only schema checks and synthetic fixtures; future database names/layouts are not guessed |
+| Source | `state_5.sqlite` thread metadata and the built-in Pinned section, with legacy pin metadata for earlier versions | The catalog and the installation check use the same read-only pin lookup |
 | Architecture | Apple Silicon is the current native evidence base | Intel needs independent native verification |
 | Browser | Current Chromium and WebKit; responsive PWA | Synthetic interaction/layout evidence; actual mobile browser and PWA behavior require device checks |
 | Remote access | Your trusted same-origin HTTPS proxy or private network entry | Host/Origin/CSRF/authentication must pass on the actual route; local doctor does not test that route |
@@ -33,6 +33,8 @@ If a turn needs immediate attention and Pocket shows only queued delivery, you c
 Pocket reports an unavailable desktop connection and preserves the original requests. It does not replace the executor, redirect an existing conversation to another socket, or silently substitute a control interface with different prompt, permission or receipt semantics. Compatibility is determined by the actual capability and identity checks rather than desktop version-list membership.
 
 ## Known product limits
+
+**Pinned** shows the selected Mac’s active Codex pins. If you hide some of those chats in Pocket, the sidebar counts the visible ones and the Pinned view reports how many are hidden. You can find them in **Hidden**.
 
 When the live connection is unavailable, Pocket can show an asynchronous question and its options from the saved Codex conversation, including on earlier history pages. A submitted answer appears at its original place in the conversation. Answering requires a current request from the original desktop.
 

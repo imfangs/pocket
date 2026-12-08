@@ -1,4 +1,5 @@
 {
+  "Codex 共置顶 {{total}} 个，{{hidden}} 个已在 Pocket 隐藏": "{{total}} pinned in Codex, {{hidden}} hidden in Pocket",
   "已离线，联网后自动恢复。": "Offline. Reconnecting when you're back online.",
   "连接暂未恢复，请重试。": "Still unable to connect. Try again.",
   "正在同步列表…": "Syncing conversations…",

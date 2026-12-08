@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { readLocalUnreadState, readRecordedTurnState } from "./unread.mjs";
 import { readMessageActivity } from "./message-time.mjs";
 import { readSourceScope } from "./source-scope.mjs";
+import { readCodexPinOrder } from "./codex-pins.mjs";
 import { POCKET_CONTENT, DESKTOP_READ } from "./pocket-content.mjs";
 
 const separator = (s) => /^[-—–_\s]{3,}$/.test(s);
@@ -71,9 +72,7 @@ export function readCodexSource(codexHome) {
       Object.entries(migration).map(([a, b]) => [b, a]),
     );
     const assignment = global["thread-project-assignments"] || {};
-    const pinned = global["pinned-thread-ids"];
-    if (!Array.isArray(pinned))
-      throw new Error("未能读取桌面置顶列表，请检查客户端版本");
+    const pinOrder = readCodexPinOrder(db, columns, global);
     const projectless = new Set(global["projectless-thread-ids"] || []);
     const threads = scope.visibleRows
       .map((r) => {
@@ -99,8 +98,8 @@ export function readCodexSource(codexHome) {
           projectId,
           projectName: project?.name || "无项目",
           archived: !!r.archived,
-          pinned: pinned.includes(r.id),
-          pinnedOrder: pinned.indexOf(r.id),
+          pinned: pinOrder.has(r.id),
+          pinnedOrder: pinOrder.get(r.id) ?? -1,
           separator: separator(title),
           source: r.source,
           createdAt: r.created_at * 1000,

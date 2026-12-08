@@ -6,6 +6,13 @@
 .task-list-surface .row-status-slot > .task-state-badge { padding:0; border-radius:0; background:none; line-height:inherit; }
 .task-list-surface .row-secondary-states { display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap; }
 .task-list-surface [data-list-moving] { will-change:transform; }
+.pinned-hidden-summary {
+  margin:0;
+  padding:8px var(--page-gutter) 0;
+  color:var(--muted);
+  font-size:var(--font-size-caption);
+  line-height:1.5;
+}
 .task-list-heading {
   margin:0;
   padding:14px var(--page-gutter) 4px;

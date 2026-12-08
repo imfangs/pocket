@@ -13,6 +13,19 @@ const base = { id: 'thread', title: '会话', cwd: '/synthetic', projectId: 'pro
 const catalog = threads => ({ threads, groups: [], projects: [], sourceInfo: null, sourceError: null });
 const select = (rows, view) => filterThreads(rows, view, '', '', 'smart', new Map(rows.map(row => [row.id, 'running'])));
 
+test('the pinned overview counts hidden active Codex pins independently from visible results and Pocket priorities', () => {
+  const rows = [base, { ...base, id: 'hidden', pocketHidden: true },
+    { ...base, id: 'archived', archived: true, pocketHidden: true },
+    { ...base, id: 'excluded', sourceExcluded: true, pocketHidden: true },
+    { ...base, id: 'local-priority', codexPinned: false, pocketHidden: true }];
+  const counts = sidebarNavigationCounts(rows);
+  assert.equal(counts.codexPinned, 1);
+  assert.equal(counts.hiddenCodexPinned, 1);
+  assert.equal(counts.hidden, 3);
+  assert.deepEqual(select(rows, 'codex-pinned').map(row => row.id), [base.id]);
+  assert.equal(sidebarNavigationCounts([base]).hiddenCodexPinned, 0);
+});
+
 test('hidden conversations appear only in their collection, including hidden archives', () => {
   const rows = [base, { ...base, id: 'hidden', pocketHidden: true }, { ...base, id: 'archive', archived: true },
     { ...base, id: 'hidden-archive', pocketHidden: true, archived: true }, { ...base, id: 'excluded', sourceExcluded: true, pocketHidden: true }];

@@ -75,7 +75,7 @@ import { clearNotificationTarget, markNotificationSelection, readInitialNotifica
 import { createReadingCache, readingCatalogScope, type ReadingCache } from "./readingCache";
 import useTranscriptPrefetch from "./useTranscriptPrefetch";
 import type { TranscriptReader } from "./transcriptReader";
-import { changeNavigation, navigationActivityCounts, navigationTitle, normalizeNavigationPrefs, type NavigationChange } from "./navigationModel";
+import { changeNavigation, navigationActivityCounts, navigationTitle, normalizeNavigationPrefs, sidebarNavigationCounts, type NavigationChange } from "./navigationModel";
 import "./task-operations.css";
 function readPrefs() {
   try {
@@ -586,6 +586,7 @@ export default function App({
   const currentOperation = current ? taskOperations.operations.find(operation => operation.threadId === current.id && operation.operation !== "create" && activeOperation(operation))
     || taskOperations.operations.find(operation => operation.threadId === current.id && operation.operation !== "create") : undefined;
   const title = navigationTitle(navigation, catalog.projects);
+  const navigationCounts = useMemo(() => sidebarNavigationCounts(catalog.threads), [catalog.threads]);
   const unreadKnown = catalog.sourceInfo?.pocketRead?.available === true || catalog.sourceInfo?.unread?.available === true;
   const hasCatalog = catalogLoaded || catalog.threads.length > 0;
   const catalogReadError = catalogReading ? "" : readError || (catalog.sourceError ? "暂时无法更新，请稍后重试。" : "");
@@ -762,6 +763,7 @@ export default function App({
     <div className="app-shell">
       <Sidebar
         catalog={displayCatalog}
+        counts={navigationCounts}
         view={scope}
         mobileOpen={mobile}
         onClose={() => setMobile(false)}
@@ -906,6 +908,11 @@ export default function App({
               error={catalogReadError} stale={taskStatuses.listRuntimeStale}
               cachedStatus={taskStatuses.listRuntimeCached} cachedList={catalogFromDisk}
               retry={() => { void syncTasks().catch(() => {}); void taskStatuses.refresh(); }} />}>
+              {scope === "codex-pinned" && navigationCounts.hiddenCodexPinned > 0 && catalog.sourceInfo && !catalogFromDisk && !catalog.sourceError && (
+                <p className="pinned-hidden-summary">{tr("Codex 共置顶 {{total}} 个，{{hidden}} 个已在 Pocket 隐藏", {
+                  total: navigationCounts.codexPinned + navigationCounts.hiddenCodexPinned, hidden: navigationCounts.hiddenCodexPinned,
+                })}</p>
+              )}
               {retainedInputThreads.length > 0 && <section className="retained-inputs" aria-label={tr("保留的输入")}>
                 <p>{tr("保留的输入")}</p>
                 {retainedInputThreads.map(thread => <button key={thread.id} aria-label={tr("继续输入：{{title}}", { title: thread.title })}

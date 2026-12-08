@@ -9,10 +9,14 @@ import type { TaskStatus } from "./taskStatuses";
 // Match each menu destination's full scope, independent of search/activity
 // filters. Source failures retain the supplied catalog rather than inventing 0.
 export function sidebarNavigationCounts(threads: readonly Thread[]) {
-  const counts = { all: 0, priority: 0, codexPinned: 0, hidden: 0, projects: new Map<string, number>() };
+  const counts = { all: 0, priority: 0, codexPinned: 0, hiddenCodexPinned: 0, hidden: 0, projects: new Map<string, number>() };
   for (const thread of threads) {
     if (thread.sourceExcluded) continue;
-    if (pocketHidden(thread)) { counts.hidden++; continue; }
+    if (pocketHidden(thread)) {
+      counts.hidden++;
+      if (!thread.archived && codexPinned(thread)) counts.hiddenCodexPinned++;
+      continue;
+    }
     if (thread.archived) continue;
     counts.all++;
     if (pocketPriority(thread)) counts.priority++;

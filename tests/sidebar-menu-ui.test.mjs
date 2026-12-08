@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer } from 'vite';
 import { fileURLToPath } from 'node:url';
 import { parseFragment } from 'parse5';
+import { sidebarNavigationCounts } from '../src/navigationModel.ts';
 
 const vite = await createServer({ configFile: false, root: fileURLToPath(new URL('..', import.meta.url)),
   esbuild: { jsx: 'automatic' }, optimizeDeps: { noDiscovery: true, include: [] },
@@ -33,7 +34,7 @@ function render({ language, narrow = false, view = 'all', project = '' }) {
   setLanguagePreference(language);
   try {
     return parseFragment(renderToStaticMarkup(createElement(Sidebar, {
-      catalog, view, project, mobileOpen: narrow, onView: noop, onProject: noop, onClose: noop, onSettings: noop,
+      catalog, counts: sidebarNavigationCounts(catalog.threads), view, project, mobileOpen: narrow, onView: noop, onProject: noop, onClose: noop, onSettings: noop,
     })));
   } finally { globalThis.matchMedia = previous; }
 }

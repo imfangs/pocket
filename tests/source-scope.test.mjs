@@ -189,8 +189,76 @@ test("unreadable source metadata yields no result or partial exclusion list", t 
   const f = fixture(t);
   f.add("root");
   f.add("background", { source: "exec" });
+  for (const state of [{ "pinned-thread-ids": null }, {}]) {
+    writeFileSync(f.globalPath, JSON.stringify(state));
+    let result;
+    assert.throws(() => { result = f.read(); }, /置顶列表/);
+    assert.equal(result, undefined);
+  }
+});
+
+const pinnedSection = "01984de2-8f74-7c91-a3b2-5c5e937cf318";
+function addSections(f, { ordered = true } = {}) {
+  f.db.exec(`CREATE TABLE thread_sections(id TEXT PRIMARY KEY, name TEXT);
+    ALTER TABLE threads ADD COLUMN thread_section_id TEXT;
+    ALTER TABLE threads ADD COLUMN recency_at_ms INTEGER DEFAULT 0;
+    ALTER TABLE threads ADD COLUMN is_pinned INTEGER DEFAULT 0;`);
+  if (ordered) f.db.exec("ALTER TABLE threads ADD COLUMN section_position INTEGER");
+  const insert = f.db.prepare("INSERT INTO thread_sections VALUES(?, ?)");
+  insert.run(pinnedSection, "Pinned"); insert.run("custom-section", "Pinned");
+}
+
+test("Codex pins follow built-in section membership and positions, retaining the ordinary catalog scope", t => {
+  const f = fixture(t, { global: { "pinned-thread-ids": ["legacy"] } });
+  addSections(f);
+  f.add("later", { thread_section_id: pinnedSection, section_position: 20 });
+  f.add("tie-b", { thread_section_id: pinnedSection, section_position: 10 });
+  f.add("tie-a", { thread_section_id: pinnedSection, section_position: 10 });
+  f.add("legacy", { is_pinned: 1 });
+  f.add("same-label", { thread_section_id: "custom-section" });
+  f.add("archived", { archived: 1, thread_section_id: pinnedSection, section_position: 1 });
+  f.add("background", { source: "exec", thread_section_id: pinnedSection, section_position: 90 });
+  f.add("child", { thread_source: "subagent", thread_section_id: pinnedSection, section_position: 91 });
+  const before = f.hashes();
+  const result = f.read();
+  assert.deepEqual(result.threads.filter(row => row.pinned).sort((a,b) => a.pinnedOrder - b.pinnedOrder)
+    .map(row => [row.id, row.pinnedOrder]), [["tie-a",0],["tie-b",1],["later",2]]);
+  assert.deepEqual(new Set(result.excludedThreadIds), new Set(["background", "child"]));
+  assert.deepEqual(f.hashes(), before);
+});
+
+test("clearing the last native pin overrides a stale global pin and requires no legacy pin array", t => {
+  const f = fixture(t, { global: { "pinned-thread-ids": ["only"] } });
+  addSections(f); f.add("only", { thread_section_id: pinnedSection, section_position: 3 });
+  assert.equal(f.read().threads[0].pinned, true);
+  f.db.exec("UPDATE threads SET thread_section_id = NULL");
+  assert.equal(f.read().threads[0].pinnedOrder, -1);
+  writeFileSync(f.globalPath, "{}");
+  assert.equal(f.read().threads[0].pinned, false);
+  f.db.prepare("DELETE FROM thread_sections WHERE id = ?").run(pinnedSection);
+  assert.throws(f.read, /置顶列表/);
+});
+
+test("a native section predating explicit positions follows recency and thread ID", t => {
+  const f = fixture(t);
+  addSections(f, { ordered: false });
+  for (const [id, at] of [["a",3],["b",3],["old",1]]) f.add(id, { thread_section_id:pinnedSection, recency_at_ms:at });
+  assert.deepEqual(f.read().threads.sort((a,b) => a.pinnedOrder - b.pinnedOrder).map(row => row.id), ["b","a","old"]);
+});
+
+test("pin-bit databases without sections retain explicit desktop lists and support native pins when the JSON key is absent", t => {
+  const f = fixture(t, { global: { "pinned-thread-ids": ["legacy"] } });
+  f.db.exec("ALTER TABLE threads ADD COLUMN is_pinned INTEGER DEFAULT 0; ALTER TABLE threads ADD COLUMN recency_at_ms INTEGER DEFAULT 0");
+  f.add("legacy");
+  f.add("older", { is_pinned: 1, recency_at_ms: 10 });
+  f.add("newer", { is_pinned: 1, recency_at_ms: 20 });
+  f.add("archived", { is_pinned: 1, recency_at_ms: 25, archived: 1 });
+  const read = () => f.read().threads.filter(row => row.pinned).sort((a,b) => a.pinnedOrder - b.pinnedOrder).map(row => row.id);
+  assert.deepEqual(read(), ["legacy"]);
+  writeFileSync(f.globalPath, JSON.stringify({ "pinned-thread-ids": [] }));
+  assert.deepEqual(read(), []);
+  writeFileSync(f.globalPath, "{}");
+  assert.deepEqual(read(), ["newer", "older"]);
   writeFileSync(f.globalPath, JSON.stringify({ "pinned-thread-ids": null }));
-  let result;
-  assert.throws(() => { result = f.read(); }, /置顶列表/);
-  assert.equal(result, undefined);
+  assert.throws(read, /置顶列表/);
 });
