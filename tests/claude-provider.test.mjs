@@ -223,6 +223,7 @@ test('makeApp(provider=claude) serves catalog, live statuses, history, paginatio
     claude: {
       desktopRoots: [f.desktopRoot],
       claudeBin: '/fake/claude',
+      baseUrl: 'http://127.0.0.1:3425',
       runner: async ({ cwd, args, onSpawn }) => {
         runnerCalls.push({ cwd, args });
         const prompt = args.at(-1);
@@ -307,6 +308,11 @@ test('makeApp(provider=claude) serves catalog, live statuses, history, paginatio
   assert.equal(sent.status, 'accepted');
   assert.equal(sent.turnId, 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee');
   assert.equal(runnerCalls.length, 1);
+  const settingsIdx = runnerCalls[0].args.indexOf('--settings');
+  assert.ok(settingsIdx !== -1, 'Configured baseUrl must be passed via --settings override');
+  assert.deepEqual(JSON.parse(runnerCalls[0].args[settingsIdx + 1]), {
+    env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425', ANTHROPIC_AUTH_TOKEN: '' },
+  });
 
   const replay = await fetch(`${base}/api/tasks/${SID_IDLE}/messages`, {
     method: 'POST',

@@ -302,6 +302,16 @@ export class ClaudeDesktopService {
     const resolvedModel = model || this.defaultModel;
     if (resolvedModel) args.push("--model", resolvedModel);
     if (this.permissionMode) args.push("--permission-mode", this.permissionMode);
+    if (this.baseUrl) {
+      // Claude Code's ~/.claude/settings.json env block overrides parent process.env.
+      // Pass an inline --settings override so the configured gateway (e.g. 127.0.0.1:3425)
+      // takes precedence while keeping the user's other settings, skills and hooks intact.
+      const envOverride = {
+        ANTHROPIC_BASE_URL: this.baseUrl,
+        ANTHROPIC_AUTH_TOKEN: this.apiKey || "",
+      };
+      args.push("--settings", JSON.stringify({ env: envOverride }));
+    }
     if (this.mcpConfig && existsSync(this.mcpConfig)) {
       args.push("--strict-mcp-config", "--mcp-config", this.mcpConfig);
     }
