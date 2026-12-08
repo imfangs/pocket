@@ -7,6 +7,10 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { pipeline } from "node:stream/promises";
 import { NavigatorStore, AppError } from "./store.mjs";
 import { readCodexSource } from "./source.mjs";
+import { readClaudeSource } from "./claude-source.mjs";
+import { ClaudeHistoryPageReader } from "./claude-history.mjs";
+import { createClaudeTaskStatusReader } from "./claude-runtime.mjs";
+import { ClaudeAutomations, ClaudeDesktopService, ClaudeLifecycleService, ClaudeRenameService } from "./claude-desktop.mjs";
 import { AccessControl, readConnection } from "./auth.mjs";
 import { DesktopService } from "./desktop.mjs";
 import { OfficialQueue } from "./official-queue.mjs";
@@ -74,31 +78,45 @@ export function makeApp(options = {}) {
       process.env.NAVIGATOR_DATA_DIR ||
       join(homedir(), "Library/Application Support/CodexNavigator"),
   );
+  const provider = options.provider || process.env.NAVIGATOR_PROVIDER || "codex";
+  if (!["codex", "claude"].includes(provider)) throw new Error(`Unsupported Pocket provider: ${provider}`);
+  const isClaude = provider === "claude";
   const codexHome =
     options.codexHome ||
     process.env.NAVIGATOR_CODEX_HOME ||
     join(homedir(), ".codex");
+  const claudeHome =
+    options.claudeHome ||
+    process.env.NAVIGATOR_CLAUDE_HOME ||
+    join(homedir(), ".claude");
+  const sourceHome = isClaude ? claudeHome : codexHome;
   const auth = new AccessControl(store.directory, store.db, { minimumPassphraseLength: deployment.minimumPassphraseLength });
   const openThread = options.openThread || (id => openDesktop({ threadId:id }));
-  const historyPages = options.historyPages || new HistoryPageReader(options.historyPageOptions);
-  const desktop = new DesktopService(
-    store,
-    codexHome,
-    options.desktopRequest,
-    options.readHistory,
-    { openThread, connectionTimeoutMs: options.connectionTimeoutMs, connectionPollMs: options.connectionPollMs,
-      attachmentOptions: options.attachments, readCompressedHistory: (home, id) => historyPages.recent(home, id) },
-  );
+  const historyPages = options.historyPages || (isClaude ? new ClaudeHistoryPageReader(claudeHome) : new HistoryPageReader(options.historyPageOptions));
+  const desktop = isClaude
+    ? new ClaudeDesktopService(store, claudeHome, {
+        ...(options.claude || {}),
+        attachmentOptions: options.attachments,
+        onSync: () => { try { sync(); } catch { /* ignore */ } },
+      })
+    : new DesktopService(
+        store,
+        codexHome,
+        options.desktopRequest,
+        options.readHistory,
+        { openThread, connectionTimeoutMs: options.connectionTimeoutMs, connectionPollMs: options.connectionPollMs,
+          attachmentOptions: options.attachments, readCompressedHistory: (home, id) => historyPages.recent(home, id) },
+      );
   const modernControl = desktop.modernControl;
-  const officialQueue = new OfficialQueue(store, desktop, codexHome, options.officialQueue);
+  const officialQueue = new OfficialQueue(store, desktop, codexHome, isClaude ? { enabled: false } : options.officialQueue);
   desktop.officialQueue = officialQueue;
   const unsupportedCoreControl = async () => ({ ok: false, sent: false, status: 'unavailable', code: 'core_operation_unsupported' });
-  const readState = new ReadStateService(store, codexHome, { ...options.readState,
-    ...(modernControl ? { write: unsupportedCoreControl } : {}) });
-  const pocketContent = new PocketContentService(store, codexHome, options.pocketContent);
+  const readState = new ReadStateService(store, sourceHome, { ...options.readState,
+    ...(modernControl || isClaude ? { write: unsupportedCoreControl } : {}) });
+  const pocketContent = new PocketContentService(store, sourceHome, options.pocketContent);
   const feedback = createPocketFeedback({ store, desktop, machineId, config: options.feedbackConfig,
     ...(options.feedbackOptions || {}) });
-  const automations = new ThreadAutomations(codexHome, options.automations);
+  const automations = isClaude ? new ClaudeAutomations() : new ThreadAutomations(codexHome, options.automations);
   const catalog = () => automations.enrich(pocketContent.catalog(store.catalog()));
   const notifications = new Notifications(store, desktop, { ...options.notifications, machineId });
   const images = new MessageImages();
@@ -118,16 +136,23 @@ export function makeApp(options = {}) {
     try { notifications.followSubmission(id, turnId); }
     catch { /* Notification bookkeeping must not change an accepted send receipt. */ }
   };
-  const readSource = options.readSource || (() => readCodexSource(codexHome));
-  const lifecycle = new LifecycleService(store, desktop, codexHome, sync, { ...options.lifecycle, officialQueue });
-  const rename = new RenameService(store, codexHome, sync, {
-    ...options.rename, lifecycleBlocked: id => lifecycle.blocked.has(id) || desktop.models.pending(id),
-  });
+  const readSource = options.readSource || (isClaude
+    ? () => readClaudeSource({ claudeHome, ...(options.claudeSource || {}) })
+    : () => readCodexSource(codexHome));
+  const lifecycle = isClaude
+    ? new ClaudeLifecycleService(store, desktop, sync)
+    : new LifecycleService(store, desktop, codexHome, sync, { ...options.lifecycle, officialQueue });
+  const rename = isClaude
+    ? new ClaudeRenameService()
+    : new RenameService(store, codexHome, sync, {
+        ...options.rename, lifecycleBlocked: id => lifecycle.blocked.has(id) || desktop.models.pending(id),
+      });
   desktop.renamePending = id => !!rename.active(id);
   lifecycle.renamePending = id => !!rename.active(id);
   lifecycle.modelPending = id => desktop.models.pending(id);
   desktop.onModelChanged = () => { try { sync(); } catch { /* Keep the last source snapshot on a read failure. */ } };
-  const taskStatuses = new TaskStatusService({ codexHome, threads: () => store.catalog().threads,
+  const taskStatuses = new TaskStatusService({ codexHome: sourceHome, threads: () => store.catalog().threads,
+    ...(isClaude ? { read: createClaudeTaskStatusReader({ claudeHome, isDispatching: id => desktop.isDispatching(id), ...(options.claudeRuntime || {}) }), cacheMs: 2500 } : {}),
     ...(modernControl ? { read: modernControl.readStatuses } : {}),
     excluded: () => lifecycle.blocked, ...options.taskStatuses });
   lifecycle.onBlockedChange = () => taskStatuses.invalidate();
@@ -279,6 +304,7 @@ export function makeApp(options = {}) {
           ok: true,
           app: "codex-navigator",
           machineId,
+          ...(isClaude ? { provider: "claude" } : {}),
         });
       const localBearerAllowed =
         ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) &&
@@ -583,7 +609,7 @@ export function makeApp(options = {}) {
           }
         });
         if (!observed) return;
-        const current = currentRecordedHistory(codexHome, transcript[1], observed);
+        const current = isClaude ? observed : currentRecordedHistory(codexHome, transcript[1], observed);
         const data = files.attach(thread, images.attach(thread, current));
         res.setHeader("Server-Timing", `transcript;dur=${(performance.now() - start).toFixed(1)}`);
         return sendCatalog(res, data, req.headers["accept-encoding"], { path, method, machineId, headers: req.headers });
@@ -856,6 +882,7 @@ export function makeApp(options = {}) {
     clearInterval(interval);
     taskStatuses.stop();
     modernControl?.close();
+    desktop.close?.();
     officialQueue.close();
     lifecycle.stop();
     rename.stop();
