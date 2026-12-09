@@ -16,6 +16,7 @@ export type RenameSource = {
   nameFingerprint: string;
   canRename: boolean;
   code?: string;
+  reason?: string | null;
   operation?: RenameOperation;
 };
 
@@ -55,5 +56,6 @@ export function renameSourceHint(source: RenameSource): string {
   if (["missing", "thread_missing", "not_found", "thread_not_found"].includes(source.code || "")) return "会话暂不可用，请刷新后再试。";
   if (source.code === "lifecycle_pending") return "此会话有未完成的管理操作，请先核对。";
   if (["app_version_changed", "cli_version_changed"].includes(source.code || "")) return "桌面版本已变化，重命名需更新兼容支持。";
+  if (typeof source.reason === "string" && source.reason.trim()) return source.reason.trim();
   return "暂时无法重命名，请重新读取后再试。";
 }

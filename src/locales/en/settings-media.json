@@ -466,5 +466,7 @@
   "原图已移动或无法读取，请刷新会话后重试。": "The original image was moved or is unavailable. Refresh the conversation and try again.",
   "原图已更新，请刷新会话后重试。": "The original image has changed. Refresh the conversation and try again.",
   "图片超过20 MB，请在电脑上下载。": "This image is over 20 MB. Download it on your computer.",
-  "已下载当前图片格式。": "Downloaded the current image format."
+  "已下载当前图片格式。": "Downloaded the current image format.",
+  "名称": "Name",
+  "重命名、归档与模型调整请在 Claude 桌面端操作。": "Rename, archive, and model settings are managed in Claude desktop."
 }

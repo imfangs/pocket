@@ -6,7 +6,7 @@
   --syntax-function: #236b9b;
   --syntax-tag: #a33e58;
 }
-[data-theme="dark"] .code-block {
+html[data-theme="dark"] .code-block, .radix-themes.dark .code-block {
   --syntax-comment: #96a2af;
   --syntax-keyword: #c6a4ef;
   --syntax-string: #91cca6;

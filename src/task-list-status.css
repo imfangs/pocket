@@ -1,11 +1,12 @@
 /* Activity and time share one trailing slot without wrapping the title row. */
 .task-list-surface .row-first { flex-wrap:nowrap; align-items:baseline; }
 .task-list-surface .row-first > strong { flex:1; min-width:0; }
-.task-list-surface .row-status-slot { display:inline-flex; align-items:center; justify-content:flex-end; flex:0 0 var(--row-status-width, 5.5em); width:var(--row-status-width, 5.5em); min-height:1.5em; margin-left:auto; font-size:var(--font-size-caption); line-height:1.5; white-space:nowrap; }
+.task-list-surface .row-status-slot { display:inline-flex; align-items:center; justify-content:flex-end; flex:0 0 auto; min-width:var(--row-status-width, 5.5em); width:auto; min-height:1.5em; margin-left:auto; font-size:var(--font-size-caption); line-height:1.5; white-space:nowrap; font-variant-numeric:tabular-nums; }
 .task-list-surface .row-first .row-status-slot > time { width:auto; margin:0; order:0; font-size:inherit; }
 .task-list-surface .row-status-slot > .task-state-badge { padding:0; border-radius:0; background:none; line-height:inherit; }
 .task-list-surface .row-secondary-states { display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap; }
 .task-list-surface [data-list-moving] { will-change:transform; }
+@media (prefers-reduced-motion:reduce) { .task-list-surface [data-list-moving] { will-change:auto; } }
 .pinned-hidden-summary {
   margin:0;
   padding:8px var(--page-gutter) 0;
@@ -44,6 +45,7 @@
   background:var(--row-state-color);
   pointer-events:none;
 }
+.task-list-surface .task-row.is-selected .task-select[data-row-state]::before { display:none; }
 .task-list-surface .priority-icon {
   flex-shrink:0;
   color:var(--pin-highlight);

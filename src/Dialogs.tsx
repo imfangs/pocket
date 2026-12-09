@@ -3,7 +3,8 @@ import { t, useLocale } from "./i18n";
 import { IconButton } from "./ui/IconButton";
 import { Button } from "./ui/Button";
 import { ChevronDown, X } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ProviderContext } from "./ConversationMessage";
 import LanguageSettings from "./LanguageSettings";
 import NotificationSettings from "./NotificationSettings";
 import MachinePicker from "./MachinePicker";
@@ -214,6 +215,7 @@ export function SettingsDialog(p: {
   onClose: () => void;
 }) {
   useLocale();
+  const provider = useContext(ProviderContext);
   return (
     <Modal title={t("设置")} className="settings-dialog" onClose={p.onClose} initialFocus="title">
       <div className="settings-content">
@@ -230,7 +232,7 @@ export function SettingsDialog(p: {
             <summary><span>{t("其他")}</span><AppIcon icon={ChevronDown} kind="auxiliary" aria-hidden="true" /></summary>
             <div className="settings-other-options">
               <ReadingCacheSettings />
-              <SendingSettings />
+              {provider !== "claude" && <SendingSettings />}
             </div>
           </AnimatedDetails>
         </section>

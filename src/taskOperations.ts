@@ -89,8 +89,9 @@ export function mergeOperation(current: TaskOperation | undefined, incoming: Tas
   }
   return { ...current, ...incoming };
 }
-export function operationText(operation: TaskOperation) {
+export function operationText(operation: TaskOperation, provider: "codex" | "claude" = "codex") {
   const action = operation.operation === "create" ? "新建" : operation.operation === "restore" ? "取消归档" : "归档";
+  const providerName = provider === "claude" ? "Claude" : "Codex";
   if (operation.operation === "create" && operation.creationStatus === "created" && operation.initialMessage && operation.status !== "cancelled") {
     const status = operation.initialMessage.status;
     const { route, nativeStatus } = operation.initialMessage;
@@ -107,7 +108,7 @@ export function operationText(operation: TaskOperation) {
     if (status === "unknown") return "会话已创建，首条消息结果待确认，请打开核对。";
     return "会话已创建，首条消息尚未入队，请核对。";
   }
-  if (operation.status === "waiting") return `Codex 仍占用会话，释放后继续${action}。`;
+  if (operation.status === "waiting") return `${providerName} 仍占用会话，释放后继续${action}。`;
   if (operation.status === "pending") return `正在${action}会话…`;
   if (operation.status === "unknown") return `${action}结果待确认，请核对。`;
   if (operation.status === "succeeded") return `会话已${operation.operation === "create" ? "创建" : action}。`;
@@ -118,8 +119,8 @@ export function operationText(operation: TaskOperation) {
     ? "请求还未送达 Mac，连接恢复后可再次创建。"
     : "请求还未送达 Mac，连接恢复后可重试。";
   if (operation.code === "outbox_not_empty") return "还有待发消息，请先处理再归档。";
-  if (operation.code === "restore_scope_conflict") return "这个会话有关联子会话，请在 Codex 中取消归档。";
-  if (operation.code === "restore_scope_unconfirmed") return "暂时无法确认恢复范围，请在 Codex 中取消归档。";
+  if (operation.code === "restore_scope_conflict") return `这个会话有关联子会话，请在 ${providerName} 中取消归档。`;
+  if (operation.code === "restore_scope_unconfirmed") return `暂时无法确认恢复范围，请在 ${providerName} 中取消归档。`;
   if (operation.code === "active_or_unknown_thread") return "会话尚未确认结束，请先核对状态。";
   if (["thread_active", "thread_running", "active_turn"].includes(operation.code || "")) return "会话正在运行，请先停止或等本轮结束再归档。";
   if (["dispatch_unknown", "pending_dispatch", "unresolved_dispatch", "unresolved_send"].includes(operation.code || "")) return "发送结果尚未确认，请先核对。";

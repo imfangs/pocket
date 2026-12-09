@@ -1,7 +1,7 @@
 import { earlierMessageKey } from "./earlierHistory";
 import { AppIcon } from "./ui/AppIcon";
 import { t, useLocale } from "./i18n";
-import { Check, Quote } from "lucide-react";
+import { Check, CornerUpLeft } from "lucide-react";
 import CopyButton from "./CopyButton";
 import { IconButton } from "./ui/IconButton";
 import { selectedTextInside } from "./ComposerSelectionQuote";
@@ -136,7 +136,7 @@ export default function ConversationMessage({ message, threadId, recentlySent = 
             }
           }}
         >
-          <AppIcon icon={Quote} kind="action" aria-hidden="true" />
+          <AppIcon icon={CornerUpLeft} kind="action" aria-hidden="true" />
         </IconButton>}
         {copyable && <CopyButton text={presentation.copyText} label={notification ? t("复制子任务结果") : kind === "user" ? t("复制这条消息") : t("复制回复")} />}
       </footer>}

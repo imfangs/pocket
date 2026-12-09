@@ -3,9 +3,10 @@ import { t, useLocale, formatDate } from "./i18n";
 import { IconButton } from "./ui/IconButton";
 import { Button } from "./ui/Button";
 import { Archive, ArchiveRestore, ArrowUpRight, ChevronDown, ChevronLeft, Clipboard, GitBranch, Pencil, X } from "lucide-react";
-import { useCallback, useEffect, useState, useRef, useLayoutEffect } from "react";
+import { useCallback, useContext, useEffect, useState, useRef, useLayoutEffect } from "react";
 import type { Thread } from "./types";
 import Conversation from "./Conversation";
+import { ProviderContext } from "./ConversationMessage";
 import type { QueryDraft } from "./queryDraft";
 import { bindInspectorViewport } from "./mobileInspector";
 import { bindInspectorMotion } from "./inspectorMotion";
@@ -57,6 +58,8 @@ interface Props {
 }
 export default function Inspector(p: Props) {
   useLocale();
+  const provider = useContext(ProviderContext);
+  const isClaude = provider === "claude";
   const panel = useRef<HTMLElement>(null);
   const close = useRef(p.onClose), overlayOpen = useRef(false), actionPending = useRef(false);
   const navigation = useRef<ReturnType<typeof bindInspectorMotion> | null>(null);
@@ -114,7 +117,7 @@ export default function Inspector(p: Props) {
           readingCache={p.readingCache} readingScope={p.readingScope} trustedReceiptScope={p.trustedReceiptScope} readTranscript={p.readTranscript} holdPrefetch={p.holdPrefetch}
           recordedActivity={p.recordedActivity} onNativeListObservation={p.onNativeListObservation}
           onMacOpenCapability={reportMacOpen}
-          managementHint={managementBlocked && p.operation ? operationText(p.operation) : undefined}
+          managementHint={managementBlocked && p.operation ? operationText(p.operation, provider) : undefined}
           onConnect={options => p.onOpen(p.thread, options)} onRestore={() => p.onArchive(p.thread, false)} />
       </div>
       {infoOpen && <Modal title={t("会话信息")} onClose={() => setInfoOpen(false)} busy={actionBusy || modelBusy} initialFocus="title">
@@ -122,22 +125,26 @@ export default function Inspector(p: Props) {
           <p className="conversation-info-title">{p.thread.title}</p>
           <ThreadModelSettings thread={p.thread} disabled={actionBusy || managementBlocked}
             onConnect={() => p.onOpen(p.thread, { quiet: true })} onActivity={p.onActivity} onBusyChange={setModelBusy} />
-          <div className="thread-management-actions">
-            <Button variant="soft" color="gray" type="button" className="secondary" disabled={actionBusy || modelBusy || p.thread.missing || p.thread.archived || managementBlocked}
-              onClick={() => setRenaming(true)}><AppIcon icon={Pencil} kind="auxiliary" aria-hidden="true" />{t("重命名")}</Button>
-            <Button variant="soft" color="gray" type="button" className="secondary" disabled={actionBusy || modelBusy || p.thread.missing || managementBlocked}
-              onClick={() => void runAction(() => p.onArchive(p.thread, !p.thread.archived))}>
-              {p.thread.archived ? <AppIcon icon={ArchiveRestore} kind="auxiliary" aria-hidden="true" /> : <AppIcon icon={Archive} kind="auxiliary" aria-hidden="true" />}{p.thread.archived ? t("取消归档") : t("归档会话")}
-            </Button>
-            {showMacOpen && <Button variant="soft" color="gray" type="button" className="secondary" disabled={actionBusy || modelBusy || p.thread.missing || managementBlocked}
-              onClick={() => void runAction(async () => { await p.onOpen(p.thread, openOnly ? {intent:"open-only"} : undefined); setInfoOpen(false); })}>{t("在 Mac 打开")}<AppIcon icon={ArrowUpRight} kind="auxiliary" aria-hidden="true" /></Button>}
-          </div>
+          {isClaude ? (
+            <p className="field-help">{t("重命名、归档与模型调整请在 Claude 桌面端操作。")}</p>
+          ) : (
+            <div className="thread-management-actions">
+              <Button variant="soft" color="gray" type="button" className="secondary" disabled={actionBusy || modelBusy || p.thread.missing || p.thread.archived || managementBlocked}
+                onClick={() => setRenaming(true)}><AppIcon icon={Pencil} kind="auxiliary" aria-hidden="true" />{t("重命名")}</Button>
+              <Button variant="soft" color="gray" type="button" className="secondary" disabled={actionBusy || modelBusy || p.thread.missing || managementBlocked}
+                onClick={() => void runAction(() => p.onArchive(p.thread, !p.thread.archived))}>
+                {p.thread.archived ? <AppIcon icon={ArchiveRestore} kind="auxiliary" aria-hidden="true" /> : <AppIcon icon={Archive} kind="auxiliary" aria-hidden="true" />}{p.thread.archived ? t("取消归档") : t("归档会话")}
+              </Button>
+              {showMacOpen && <Button variant="soft" color="gray" type="button" className="secondary" disabled={actionBusy || modelBusy || p.thread.missing || managementBlocked}
+                onClick={() => void runAction(async () => { await p.onOpen(p.thread, openOnly ? {intent:"open-only"} : undefined); setInfoOpen(false); })}>{t("在 Mac 打开")}<AppIcon icon={ArrowUpRight} kind="auxiliary" aria-hidden="true" /></Button>}
+            </div>
+          )}
           {p.thread.missing ? <p className="field-help">{t("会话暂不可用，请刷新。")}</p>
-            : p.thread.archived ? <p className="field-help">{t("取消归档后可继续对话或重命名。")}</p> : null}
+            : !isClaude && p.thread.archived ? <p className="field-help">{t("取消归档后可继续对话或重命名。")}</p> : null}
           {operationStatus}
           {p.operation?.code === "outbox_not_empty" && <button type="button" className="text-button" onClick={() => setInfoOpen(false)}>{t("查看待发消息")}</button>}
           {error && <p className="inline-error" role="alert">{t(error)}</p>}
-          <ThreadAutomations thread={p.thread} />
+          {!isClaude && <ThreadAutomations thread={p.thread} />}
           <UsageFeedback threadId={p.thread.id} pending={p.feedback && !p.feedback.ready}
             onStart={p.feedback?.enabled ? () => { setInfoOpen(false); void p.feedback!.open(p.thread.id); } : undefined} />
           <dl className="conversation-info-details">
@@ -153,7 +160,7 @@ export default function Inspector(p: Props) {
           }}><AppIcon icon={Clipboard} kind="auxiliary" aria-hidden="true" /><span aria-live="polite">{copied ? t("链接已复制") : t("复制会话链接")}</span></button>
         </div>
       </Modal>}
-      {renaming && <RenameThreadDialog thread={p.thread} onClose={() => setRenaming(false)}
+      {renaming && !isClaude && <RenameThreadDialog thread={p.thread} onClose={() => setRenaming(false)}
         onSaved={thread => { p.onRenamed(thread); setRenaming(false); }} />}
     </aside></ImagePreviewProvider>
   );

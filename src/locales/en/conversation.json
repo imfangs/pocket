@@ -445,5 +445,8 @@
   "Claude 连接暂不支持远程压缩": "Remote compaction is not supported for Claude connections yet.",
   "找不到压缩记录": "Compaction record not found.",
   "Claude 连接未使用 Pocket 待发队列": "Claude connections do not use the Pocket message queue.",
-  "Claude 会话记录过大，超出读取上限": "This Claude conversation log exceeds the reading size limit."
+  "Claude 会话记录过大，超出读取上限": "This Claude conversation log exceeds the reading size limit.",
+  "会话工作目录不可用，无法发送消息": "Working directory is unavailable; message cannot be sent.",
+  "本轮仍在运行，完成后可继续发送。": "This turn is still running. You can send again once it finishes.",
+  "Claude 想确认": "Claude needs confirmation"
 }

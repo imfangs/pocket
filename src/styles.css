@@ -761,6 +761,7 @@ hr {
 .message-markdown pre {
   max-width: 100%;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
   white-space: pre;
   overflow-wrap: normal;
   padding: 12px;
@@ -776,15 +777,24 @@ hr {
   overscroll-behavior-x: contain;
 }
 .markdown-table table {
-  width: 100%;
+  width: max-content;
+  min-width: 100%;
   border-collapse: collapse;
 }
 .markdown-table th,
 .markdown-table td {
-  min-width: 90px;
+  min-width: 0;
   padding: 8px 10px;
   text-align: left;
   vertical-align: top;
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+.markdown-table th {
+  white-space: nowrap;
+}
+.markdown-table code {
+  white-space: nowrap;
 }
 .message-markdown hr {
   margin: 1.2em 0;
@@ -801,7 +811,7 @@ hr {
   gap: 8px;
 }
 .message-markdown :is(pre, .markdown-table):focus-visible {
-  outline: 2px solid var(--muted);
+  outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 .history-boundary,
@@ -929,7 +939,7 @@ hr {
 .context-compact { padding: 8px 10px; }
 .context-compact:disabled { opacity: .45; cursor: default; }
 .context-operation { margin: 0; }
-@media (pointer: coarse) { .context-compact { min-height: 44px; } .context-status summary { min-height: 36px; } }
+@media (pointer: coarse) { .context-compact { min-height: 44px; } .context-status summary { min-height: 44px; } }
 
 .request-actions { flex-shrink: 1; min-height: 80px; max-height: 48%; overflow: auto; overscroll-behavior: contain; padding: 8px 0; }
 .approval-card { margin-top: 8px; padding: 12px; }

@@ -1,7 +1,8 @@
 import { t, useLocale } from "./i18n";
 import { Button } from "./ui/Button";
-import { useEffect, useId, useRef, useState } from "react";
+import { useContext, useEffect, useId, useRef, useState } from "react";
 import { api } from "./api";
+import { ProviderContext } from "./ConversationMessage";
 import type { Thread } from "./types";
 import type { OpenThreadResult } from "./threadConnection";
 import { useReloadGuard } from "./updateSafety";
@@ -33,6 +34,7 @@ export default function ThreadModelSettings(props: Props) {
 type CachedModelSummary = { summary: ModelSettingsSummary; savedFingerprint: string };
 function ModelSettingsSession({ thread, disabled = false, onConnect, onActivity, onBusyChange }: Props) {
   useLocale();
+  const provider = useContext(ProviderContext);
   const cacheKey: ThreadInfoKey = { machine: requireMachine(), hostId: thread.hostId, threadId: thread.id, kind: "models" };
   const savedFingerprint = JSON.stringify([thread.savedModelSettings?.model ?? null, thread.savedModelSettings?.effort ?? null]);
   const [initialSummary] = useState(() => {
@@ -286,11 +288,12 @@ function ModelSettingsSession({ thread, disabled = false, onConnect, onActivity,
   const displayModels = source?.source === "desktop" ? models : summary?.models;
   const modelLabel = !presentation.value || !presentation.value.model && !presentation.value.effort ? t("暂未读取")
     : `${presentation.value.model ? modelName(presentation.value.model, displayModels) : t("模型未提供")}${presentation.value.effort ? ` · ${effortName(presentation.value.effort)}` : ""}`;
+  const canEditTrigger = provider !== "claude" && !(source && !source.canChange && !modelCanConnect(source));
   return <section className="thread-model-settings" aria-label={t("模型设置")}>
     <div className="thread-model-summary">
       <span className="thread-model-label">{t("模型")}</span>
       <div className="thread-model-value"><span>{modelLabel}</span>{presentation.saved && <small>{t("已保存")}</small>}</div>
-      {!editing && !unresolved && <Button type="button" className="text-button thread-model-edit" variant="ghost" color="gray" size="2" aria-expanded={false} aria-controls={editorId}
+      {!editing && !unresolved && canEditTrigger && <Button type="button" className="text-button thread-model-edit" variant="ghost" color="gray" size="2" aria-expanded={false} aria-controls={editorId}
         disabled={disabled || loading || thread.archived || thread.missing} onClick={() => void beginEdit()}>{t("修改")}</Button>}
     </div>
     {editing && <form id={editorId} className="thread-model-editor" onSubmit={event => void submit(event)}>

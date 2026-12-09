@@ -67,6 +67,16 @@ export function modelName(id: string | null | undefined, models: Pick<ThreadMode
     const [, version, suffix = ""] = /^gpt-(\d+(?:\.\d+)?)(.*)$/i.exec(name)!;
     return `GPT-${version}${suffix.replace(/-([a-z]+)/gi, (_, word: string) => ` ${word[0].toUpperCase()}${word.slice(1).toLowerCase()}`)}`;
   }
+  const claudeFamily = /^claude-(opus|sonnet|haiku)-(\d{1,2})(?:-(\d{1,2}))?(?:-\d{8})?$/i.exec(name);
+  if (claudeFamily) {
+    const [, family, major, minor] = claudeFamily;
+    return `Claude ${family[0].toUpperCase()}${family.slice(1).toLowerCase()} ${minor ? `${major}.${minor}` : major}`;
+  }
+  const claudeLegacy = /^claude-(\d{1,2})(?:-(\d{1,2}))?-(opus|sonnet|haiku)(?:-\d{8})?$/i.exec(name);
+  if (claudeLegacy) {
+    const [, major, minor, family] = claudeLegacy;
+    return `Claude ${minor ? `${major}.${minor}` : major} ${family[0].toUpperCase()}${family.slice(1).toLowerCase()}`;
+  }
   return name;
 }
 

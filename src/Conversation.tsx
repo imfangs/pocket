@@ -8,7 +8,7 @@ import RequestActions from "./RequestActions";
 import StopExecution from "./StopExecution";
 import TurnDuration from "./TurnDuration";
 import QuestionPrompts from "./QuestionPrompts";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ArchiveRestore, ArrowDown, ChevronDown, CornerLeftUp, ListPlus, RefreshCw, RotateCcw, Send, LoaderCircle } from "lucide-react";
 import ComposerSelectionQuote from "./ComposerSelectionQuote";
 import { appendQuoteToDraft, canRecallPreviousQuery, findLastRecallableUserQuery, MAX_QUOTE_MESSAGE_LENGTH, MAX_QUOTE_SELECTION_LENGTH } from "./composerInputAssist";
@@ -29,7 +29,7 @@ import "./conversation-recovery.css";
 import "./message-region-focus.css";
 import { bindMessageRegionFocus } from "./messageRegionFocus";
 import type { Thread } from "./types";
-import ConversationMessage from "./ConversationMessage";
+import ConversationMessage, { ProviderContext } from "./ConversationMessage";
 import ConversationActivity from "./ConversationActivity";
 import { conversationIsWorking } from "./conversationWorking";
 import { observeConversationRuntime, conversationRuntimeFeedback, conversationRuntimeIsCurrent, runtimeObservationFreshMs, type RuntimeObservation } from "./conversationRuntimeActivity";
@@ -138,6 +138,8 @@ export default function Conversation({
   managementHint?: string;
 }) {
   useLocale();
+  const provider = useContext(ProviderContext);
+  const isClaude = provider === "claude";
   const nativeListObserver = useRef(onNativeListObservation); nativeListObserver.current = onNativeListObservation;
   const [localSubmissions] = useState(createSubmittedQueryStore);
   const submissions = providedSubmissions ?? localSubmissions;
@@ -506,7 +508,7 @@ export default function Conversation({
     recover(); window.addEventListener("online", recover);
     return () => { active = false; window.removeEventListener("online", recover); };
   }, [recoverAttachments, targetAvailable]);
-  const canQueue = targetAvailable && history?.canQueue !== false;
+  const canQueue = !isClaude && targetAvailable && history?.canQueue !== false;
   const connectionFailureCode = observedConnection.status === "failed" ? observedConnection.code : undefined;
   const compatibilityCode = isConnectionCompatibilityFailure(history?.readOnlyReason) ? history?.readOnlyReason
     : isConnectionCompatibilityFailure(connectionFailureCode) ? connectionFailureCode : undefined;
@@ -516,8 +518,6 @@ export default function Conversation({
     (history?.source !== "desktop" || connecting || observedConnection.status === "failed" || !!connectionError);
   const desktopHint = desktopComposerHint(history);
   const hasRestoreAction = thread.archived && !!onRestore && !draft.requestId;
-  const connectionHint = managementHint || (thread.archived ? hasRestoreAction ? undefined : "已归档，取消归档后可继续对话。"
-    : !targetAvailable ? "会话暂不可用" : history?.source === "desktop" ? desktopHint : undefined);
   const connectionFailed = !!connectionError || staleConnection || observedConnection.status === "failed";
   const freshDesktop = () => online && activityObserved && !showingDiskPreview && !connecting && !connectionFailed &&
     !compatibilityCode && !historyError && history?.source === "desktop" && history.canSend &&
@@ -536,8 +536,8 @@ export default function Conversation({
   const waitingForUploads = nativePrimary && !filesReady && !codexQueue.canReserveNativeAttachments;
   const imageBytesExceeded = nativePrimary && attachments.reduce((bytes, file) => bytes +
     (file.attachment?.kind === "image" ? file.attachment.size : 0), 0) > codexQueue.maxNativeImageBytes;
-  const discoveringDelivery = useDeliveryQueue && !nativePrimary && codexQueue.discovery === "checking";
-  const pocketOnly = useDeliveryQueue && !nativePrimary && !discoveringDelivery;
+  const discoveringDelivery = !isClaude && useDeliveryQueue && !nativePrimary && codexQueue.discovery === "checking";
+  const pocketOnly = !isClaude && useDeliveryQueue && !nativePrimary && !discoveringDelivery;
   const draftText = draft.text.trim();
   const knownReceipt = newMessage && ((!selectedIds.length && !!pendingPin(submitted, runScope, draftText)) ||
     codexQueue.items.some(row => (!!row.text || !!row.attachmentIds?.length) && row.text === draftText && sameQueueFiles(row.attachmentIds, selectedIds) &&
@@ -549,6 +549,12 @@ export default function Conversation({
     online, available: targetAvailable && !compatibilityCode && !showingDiskPreview && !earlier.active,
     connectionPending: connecting || connectionFailed, readFailed: !!historyError,
     recordedTiming: transcript?.turnTiming });
+  const claudeBusyHint = isClaude && history?.source === "desktop" && !history.canSend &&
+    (history.runtime === "active" || working) && !desktopHint
+    ? "本轮仍在运行，完成后可继续发送。"
+    : undefined;
+  const connectionHint = managementHint || (thread.archived ? hasRestoreAction ? undefined : "已归档，取消归档后可继续对话。"
+    : !targetAvailable ? "会话暂不可用" : history?.source === "desktop" ? (desktopHint || claudeBusyHint) : undefined);
   const observedRun = runObservation?.scope === runScope ? runObservation : null;
   const activityTurn = observedRun?.turnId ?? (working ? history?.activeTurnId : null);
   const activityKey = `${runScope}:${activityTurn ?? ""}`;
@@ -1299,12 +1305,12 @@ export default function Conversation({
     if (managementBlocked) return { label: t("暂不可发送"), icon: Send };
     if (receiptMatch === "checking") return { label: t("核对后发送"), icon: RefreshCw };
     if (discoveringDelivery) return { label: t("正在检查发送方式…"), icon: Send };
-    if (pocketOnly) return { label: t("留在 Pocket 待发"), icon: ListPlus };
+    if (pocketOnly && !isClaude) return { label: t("留在 Pocket 待发"), icon: ListPlus };
     if (newMessage && visibleTurnMismatch) return { label: t("核对本轮"), icon: RefreshCw };
     if (newMessage && visibleTurn) return { label: t("引导本轮"), icon: CornerLeftUp };
     if (nativePrimary && canRecheckOriginalTurn) return { label: t("核对后发送"), icon: Send };
     if (!hasComposerContent && (canDeliverText || sendAndConnect)) return { label: t("发送"), icon: Send };
-    if (nativePrimary || enqueue) return { label: t("排队"), icon: ListPlus };
+    if ((nativePrimary || enqueue) && !isClaude) return { label: t("排队"), icon: ListPlus };
     return { label: t("发送"), icon: Send };
   })();
   return (
@@ -1355,6 +1361,7 @@ export default function Conversation({
         )}
         {emptyReadRecovery && <div className="history-empty conversation-empty conversation-read-recovery" role="status">
           <h3>{t("暂时无法读取会话")}</h3>
+          {recoveryMessage && <p>{t(recoveryMessage)}</p>}
           <Button type="button" variant="soft" color="gray" disabled={retryingHistory}
             onClick={() => void recoverConnection()}>
             <AppIcon icon={RefreshCw} kind="auxiliary" aria-hidden="true" />
@@ -1468,7 +1475,7 @@ export default function Conversation({
           id="user-query"
           aria-label={t("发送消息")}
           rows={composer.compact ? 1 : 2}
-          placeholder={thread.archived ? t("取消归档后可继续对话…") : composer.compact ? t("继续对话…") : enqueue ? t("写下下一步，稍后依次发送…") : t("写下想法，继续这段对话…")}
+          placeholder={thread.archived ? t("取消归档后可继续对话…") : composer.compact ? t("继续对话…") : !isClaude && enqueue ? t("写下下一步，稍后依次发送…") : t("写下想法，继续这段对话…")}
           value={draft.text}
           maxLength={16000}
           onFocus={() => usage.focus(thread.id)}
@@ -1491,6 +1498,7 @@ export default function Conversation({
             if (!event.repeat) event.currentTarget.form?.requestSubmit();
           }}
           onPaste={event => {
+            if (isClaude) return;
             const files = [...event.clipboardData.items].filter(item => item.kind === "file" && item.type.startsWith("image/")).flatMap(item => { const file = item.getAsFile(); return file ? [file] : []; });
             if (files.length) { event.preventDefault(); if (targetAvailable && !draft.requestId) addFiles(files); }
           }}
@@ -1534,7 +1542,7 @@ export default function Conversation({
             codexQueue.canSendAndOpen ? t("可能在所选 Mac 打开此会话。忙时排队，本轮完成后自动进入下一轮。") : t("通过 Codex 队列发送。原会话忙时，本轮完成后自动续发。")}
         </small>}
         <div className="composer-actions">
-          <AttachmentPicker disabled={!targetAvailable || !!draft.requestId || attachments.length >= MAX_ATTACHMENTS} onFiles={addFiles} onPickingChange={composer.setPicking} preserveFocus />
+          {!isClaude && <AttachmentPicker disabled={!targetAvailable || !!draft.requestId || attachments.length >= MAX_ATTACHMENTS} onFiles={addFiles} onPickingChange={composer.setPicking} preserveFocus />}
           {canRecall && <IconButton
             type="button"
             className="composer-recall"
@@ -1549,15 +1557,15 @@ export default function Conversation({
             disabled={!composer.canCollapse} onPointerDown={event => { if (event.button === 0 && event.pointerType !== "touch") event.preventDefault(); }} onClick={composer.collapse}>
             <AppIcon icon={ChevronDown} kind="action" aria-hidden="true" />
           </button>
-          <ContextStatus threadId={thread.id} history={compatibilityCode && history ? { ...history, canCompact: false, canAttemptCompact: false } : history}
-            compact={composer.compact} disabled={!online || thread.archived || thread.missing || managementBlocked} refresh={load} onInteractionChange={setContextInteraction} />
-          {pocketOnly && codexQueue.discovery !== "unsupported" && <Button type="button" variant="soft"
+          {(!isClaude || !!history?.contextUsage || !!history?.compaction) && <ContextStatus threadId={thread.id} history={compatibilityCode && history ? { ...history, canCompact: false, canAttemptCompact: false } : history}
+            compact={composer.compact} disabled={!online || thread.archived || thread.missing || managementBlocked} refresh={load} onInteractionChange={setContextInteraction} />}
+          {!isClaude && pocketOnly && codexQueue.discovery !== "unsupported" && <Button type="button" variant="soft"
             disabled={!online || sending || restoring || codexQueue.preparing}
             onMouseDown={event => { if (event.button === 0 && !composer.composing) event.preventDefault(); }}
             className="composer-retry-delivery" onClick={codexQueue.refresh}>{t("重试发送连接")}</Button>}
           <Button
             className="primary"
-            type={restoreOnlyAction || connectionOnlyAction || pocketOnly && !uncertainSameText ? "button" : "submit"}
+            type={restoreOnlyAction || connectionOnlyAction || (!isClaude && pocketOnly && !uncertainSameText) ? "button" : "submit"}
             onMouseDown={event => {
               // Keep an active editor through the tap's synthetic mouse phase.
               // Cancelling touch pointerdown instead would swallow WebKit clicks.
@@ -1566,7 +1574,7 @@ export default function Conversation({
                   input && document.activeElement === input) event.preventDefault();
             }}
             onClick={restoreOnlyAction ? () => { void restore(); } : connectionOnlyAction && retryConnection ? () => { void connect(); }
-              : pocketOnly && !uncertainSameText ? event => { void submit(event, true); } : undefined}
+              : (!isClaude && pocketOnly && !uncertainSameText) ? event => { void submit(event, true); } : undefined}
             disabled={
               restoreOnlyAction ? !online || thread.missing || managementBlocked || restoring || sending : connectionOnlyAction ? !online || connecting || preconnectBlocked : sending || restoring || codexQueue.preparing || !uncertainSameText && (discoveringDelivery || waitingForUploads || imageBytesExceeded) || composer.composing ||
               !online ||

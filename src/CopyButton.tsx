@@ -31,7 +31,7 @@ export default function CopyButton({
       className="copy-button"
       data-copied={copied || undefined}
       aria-label={copied ? t("已复制") : t(label)}
-      title={t(label)}
+      title={copied ? t("已复制") : t(label)}
       onClick={async () => {
         try {
           await navigator.clipboard.writeText(text);

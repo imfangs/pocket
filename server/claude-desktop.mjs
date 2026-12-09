@@ -944,5 +944,5 @@ export class ClaudeRenameService {
 
 export class ClaudeAutomations {
   enrich(catalog) { return catalog; }
-  details() { return { automations: [] }; }
+  details() { return { available: true, stale: false, timeZone: "", automations: [] }; }
 }

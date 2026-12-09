@@ -26,18 +26,29 @@ import { clearFeedbackDrafts } from "./feedbackClient";
 import { createAccessCheck } from "./accessCheck";
 import { holdReload, useReloadGuard } from "./updateSafety";
 import { SettingsDialog } from "./Dialogs";
+import { ProviderContext } from "./ConversationMessage";
 import { bindMachineUnloadGuard, changeMachine, currentMachineId, needsPublicMachine } from "./machineScope";
 import { authorizeImageReadCache } from "./imageReadCache";
 import { withAppLoadDeadline } from "./appLoadDeadline";
 
-function AccessSettings() {
+function AccessSettings({ open, onOpen, onClose, provider = "codex" }: {
+  open?: boolean; onOpen?: () => void; onClose?: () => void; provider?: "codex" | "claude";
+} = {}) {
   useLocale();
-  const [open, setOpen] = useState(false);
+  const [localOpen, setLocalOpen] = useState(false);
+  const controlled = open !== undefined;
+  const isOpen = controlled ? open : localOpen;
+  const handleOpen = onOpen ?? (() => setLocalOpen(true));
+  const handleClose = onClose ?? (() => setLocalOpen(false));
   return <div className="access-settings">
-    <IconButton type="button" className="icon-button" aria-label={t("设置")} title={t("设置")} onClick={() => setOpen(true)}>
+    <IconButton type="button" className="icon-button" aria-label={t("设置")} title={t("设置")} onClick={handleOpen}>
       <AppIcon icon={Settings2} kind="action" aria-hidden="true" />
     </IconButton>
-    {open && <SettingsDialog notificationsAvailable={false} onClose={() => setOpen(false)} />}
+    {isOpen && (
+      <ProviderContext.Provider value={provider}>
+        <SettingsDialog notificationsAvailable={false} onClose={handleClose} />
+      </ProviderContext.Provider>
+    )}
   </div>;
 }
 
@@ -57,9 +68,12 @@ function AppLoadFailure() {
 // Recover only a failed first import. An already loaded App keeps ownership
 // of its drafts, and no network or version event triggers a reload here.
 const App = lazy(() => withAppLoadDeadline(() => import("./App")).catch(() => ({ default: AppLoadFailure })));
-export default function AccessGate() {
+export default function AccessGate(p: { onSettings?: () => void } = {}) {
   useLocale();
   const machine = currentMachineId();
+  const provider: "codex" | "claude" = machine?.endsWith("-claude") ? "claude" : "codex";
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const openSettings = p.onSettings ?? (() => setSettingsOpen(true));
   const [state, setState] = useState<
       "loading" | "locked" | "authenticated" | "offline" | "select"
     >("loading"),
@@ -212,13 +226,21 @@ export default function AccessGate() {
   return (
     <main className="access-screen">
       <section className="access-card">
-        <AccessSettings />
+        <AccessSettings open={settingsOpen} onOpen={openSettings} onClose={() => setSettingsOpen(false)} provider={provider} />
         <div className="access-brand">
           <PocketLogo />
           <span>Pocket</span>
         </div>
-        <h1>{t(machine?.endsWith("-claude") ? "连接 Claude" : "连接 Codex")}</h1>
-        {state === "select" ? <p className="access-intro" role={error ? "alert" : undefined}>{error ? t(error) : t("请在设置中选择电脑。")}</p> : state === "offline" ? (
+        <h1>{t(state === "select" ? "选择电脑" : provider === "claude" ? "连接 Claude" : "连接 Codex")}</h1>
+        {state === "select" ? (
+          <>
+            <p className="access-intro" role={error ? "alert" : undefined}>{error ? t(error) : t("请在设置中选择电脑。")}</p>
+            <Button type="button" className="primary access-submit" onClick={openSettings}>
+              {t("打开设置")}
+              <AppIcon icon={ArrowRight} kind="auxiliary" aria-hidden="true" />
+            </Button>
+          </>
+        ) : state === "offline" ? (
           <div className="access-offline">
             <AppIcon icon={WifiOff} kind="illustration" size={24} />
             <p>{t("暂时无法连接。")}</p>

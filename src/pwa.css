@@ -145,11 +145,11 @@ a[role="button"],
   dialog textarea,
   dialog select { font-size:16px; }
   .pwa-install {
-    min-height: 38px;
+    min-height: 44px;
   }
   .row-open {
-    min-width: 32px;
-    min-height: 36px;
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 @media (max-width: 760px) {

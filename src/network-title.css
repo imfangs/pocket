@@ -1,10 +1,10 @@
 .network-title {
-  --network-title-sheen-edge:#535353;
-  --network-title-glint:#707070;
+  --network-title-sheen-edge:color-mix(in srgb, currentColor 76%, var(--surface));
+  --network-title-glint:color-mix(in srgb, currentColor 58%, var(--surface));
 }
 html[data-theme="dark"] .network-title, .radix-themes.dark .network-title {
-  --network-title-sheen-edge:#a0a0a0;
-  --network-title-glint:#ffffff;
+  --network-title-sheen-edge:color-mix(in srgb, currentColor 72%, var(--surface));
+  --network-title-glint:color-mix(in srgb, currentColor 52%, var(--surface));
 }
 .network-title[data-network-active] {
   text-decoration-line:underline;

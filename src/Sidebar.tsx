@@ -3,8 +3,9 @@ import { t as tr, useLocale } from "./i18n";
 import { IconButton } from "./ui/IconButton";
 import PocketLogo from "./PocketLogo";
 import { Archive, EyeOff, Folder, Layers3, Pin, Settings2, Star, X } from "lucide-react";
-import { useState, useEffect, useMemo, useRef } from "react";
+import { useContext, useState, useEffect, useMemo, useRef } from "react";
 import type { Catalog, View } from "./types";
+import { ProviderContext } from "./ConversationMessage";
 import { projectNavigationItems } from "./projectNavigation";
 import type { sidebarNavigationCounts } from "./navigationModel";
 import "./project-navigation.css";
@@ -21,6 +22,7 @@ interface Props {
 }
 export default function Sidebar(p: Props) {
   useLocale();
+  const provider = useContext(ProviderContext);
   const [narrow, setNarrow] = useState(
     () => matchMedia("(max-width:760px)").matches,
   );
@@ -134,7 +136,7 @@ export default function Sidebar(p: Props) {
               <span>{tr("关注")}</span>
               <small className="sidebar-nav-count" aria-hidden="true">{counts.priority}</small>
             </button>
-            <button
+            {provider !== "claude" && <button
               data-view="codex-pinned"
               aria-label={tr("{{label}}，{{count}} 个会话", { label: tr("置顶"), count: counts.codexPinned })}
               aria-current={p.view === "codex-pinned" ? "page" : undefined}
@@ -144,7 +146,7 @@ export default function Sidebar(p: Props) {
               <AppIcon icon={Pin} kind="navigation" aria-hidden="true" />
               <span>{tr("置顶")}</span>
               <small className="sidebar-nav-count" aria-hidden="true">{counts.codexPinned}</small>
-            </button>
+            </button>}
             <button
               data-view="hidden"
               aria-label={tr("{{label}}，{{count}} 个会话", { label: tr("隐藏"), count: counts.hidden })}

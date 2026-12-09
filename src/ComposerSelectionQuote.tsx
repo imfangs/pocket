@@ -226,7 +226,7 @@ export default function ComposerSelectionQuote({
           if (fromKeyboard) messagesRef.current?.focus({ preventScroll: true });
         }}
       >
-        <AppIcon icon={X} kind="auxiliary" aria-hidden="true" />
+        <AppIcon icon={X} kind="action" aria-hidden="true" />
       </button>
     </div>
   );

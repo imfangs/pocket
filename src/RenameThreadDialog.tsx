@@ -2,10 +2,11 @@ import { AppIcon } from "./ui/AppIcon";
 import { t as tr, useLocale } from "./i18n";
 import { Button } from "./ui/Button";
 import { IconButton } from "./ui/IconButton";
-import { useEffect, useId, useRef, useState } from "react";
+import { useContext, useEffect, useId, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { Modal } from "./Dialogs";
 import { api } from "./api";
+import { ProviderContext } from "./ConversationMessage";
 import type { Thread } from "./types";
 import { useReloadGuard } from "./updateSafety";
 import { mergeRenameOperation, renameNameError, renameOperationText, renameRequest, renameSourceHint, renameUnresolved } from "./threadRename";
@@ -15,6 +16,8 @@ export default function RenameThreadDialog({ thread, onClose, onSaved }: {
   thread: Thread; onClose: () => void; onSaved: (thread: Thread) => void;
 }) {
   useLocale();
+  const provider = useContext(ProviderContext);
+  const isClaude = provider === "claude";
   const [source, setSource] = useState<RenameSource | null>(null);
   const [name, setName] = useState(thread.title), [baseline, setBaseline] = useState(thread.title);
   const [operation, setOperation] = useState<RenameOperation>();
@@ -140,7 +143,7 @@ export default function RenameThreadDialog({ thread, onClose, onSaved }: {
     }
   };
 
-  const statusText = loading ? tr("正在读取原标题…") : operation ? tr(renameOperationText(operation)) : source && !source.canRename ? tr(renameSourceHint(source)) : tr("名称会同步到 Codex。");
+  const statusText = loading ? tr("正在读取原标题…") : operation ? tr(renameOperationText(operation)) : source && !source.canRename ? tr(renameSourceHint(source)) : tr(isClaude ? "名称会同步到 Claude。" : "名称会同步到 Codex。");
   const errorText = error ? tr(error) : "";
   const duplicateStatus = !!errorText && statusText === errorText;
   return <Modal title={tr("重命名会话")} className="rename-thread-dialog" onClose={onClose} busy={submitting} dirty={dirty}>

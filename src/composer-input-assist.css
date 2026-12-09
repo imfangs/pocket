@@ -43,10 +43,6 @@
   -webkit-user-select: none;
 }
 
-.app-shell[data-provider="claude"] .sidebar [data-view="codex-pinned"] {
-  display: none;
-}
-
 .composer-selection-quote-action > svg {
   flex: none;
   color: var(--accent);
@@ -98,6 +94,14 @@
   min-width: 44px;
   min-height: 44px;
   color: var(--muted);
+}
+
+.composer-actions:not(:has(.attachment-picker, .composer-recall)) {
+  justify-content: flex-end;
+}
+
+.composer-actions:not(:has(.attachment-picker, .composer-recall)) > .composer-collapse {
+  margin-right: auto;
 }
 
 .conversation:has(.outbox textarea) .composer-actions > .composer-recall,

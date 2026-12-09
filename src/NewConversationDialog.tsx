@@ -2,9 +2,10 @@ import { AppIcon } from "./ui/AppIcon";
 import { t as tr, useLocale } from "./i18n";
 import { IconButton } from "./ui/IconButton";
 import { Button } from "./ui/Button";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { ClipboardPaste, Search, X } from "lucide-react";
 import { Modal } from "./Dialogs";
+import { ProviderContext } from "./ConversationMessage";
 import { api } from "./api";
 import { activeOperation, type CreateLocation, type TaskOperation } from "./taskOperations";
 import TaskOperationStatus from "./TaskOperationStatus";
@@ -35,6 +36,8 @@ export default function NewConversationDialog({ preferredCwd, initialQuery, init
   closeRequested?: boolean;
 }) {
   useLocale();
+  const provider = useContext(ProviderContext);
+  const isClaude = provider === "claude";
   const [locations, setLocations] = useState<CreateLocation[]>([]), [directoryCwd, setDirectoryCwd] = useState("");
   const [projectLocationId, setProjectLocationId] = useState("");
   const [directoryQuery, setDirectoryQuery] = useState(""), [selectionTouched, setSelectionTouched] = useState(false);
@@ -80,7 +83,7 @@ export default function NewConversationDialog({ preferredCwd, initialQuery, init
     ? choice.label.replace(/^不归入项目(?=（| ·|$)/, tr("不归入项目"))
     : !choice.location.projectName?.trim() && !choice.location.label.trim() ? choice.label.replace(/^未命名项目(?=（| ·|$)/, tr("未命名项目")) : choice.label;
   const locked = busy || activeOperation(operation) || operation?.status === "succeeded";
-  const dirty = !activeOperation(operation) && operation?.status !== "succeeded" && (!!name || selectionTouched || !!query || !!attachments.length);
+  const dirty = !activeOperation(operation) && operation?.status !== "succeeded" && ((!isClaude && !!name) || selectionTouched || !!query || !!attachments.length);
   const addFiles = (files: File[]) => {
     if (locked || !supportsAttachments) return;
     try {
@@ -199,6 +202,11 @@ export default function NewConversationDialog({ preferredCwd, initialQuery, init
         (directory ? projectSelect.current : directorySelect.current)?.focus();
         return;
       }
+      if (isClaude && !query.trim()) {
+        setError("新建 Claude 会话请填写第一句消息");
+        queryBox.current?.querySelector("textarea")?.focus();
+        return;
+      }
       clipboardReader.current?.cancel();
       setQueryDraft(draft => editCreationQuery(draft, draft.text));
       submitting.current = true; setBusy(true); setError("");
@@ -208,7 +216,7 @@ export default function NewConversationDialog({ preferredCwd, initialQuery, init
         if (attachments.length && !supportsAttachments) throw new Error(tr("附件暂不可用，请稍后重试。"));
         const files = attachments.length ? { initialAttachmentUploads: attachments.map(({ id, name, size, mime, sourceSha256 }) =>
           ({ id, name, size, mime, ...(sourceSha256 ? { sourceSha256 } : {}) })) } : {};
-        await onCreate({ locationId: selectedLocation.id, ...(name.trim() ? { name: name.trim() } : {}), ...message,
+        await onCreate({ locationId: selectedLocation.id, ...(!isClaude && name.trim() ? { name: name.trim() } : {}), ...message,
           ...files, ...(message.initialQuery || attachments.length ? { autoDirect: readAutoDirectPreference() } : {}) }, selectedLocation, attachments);
       }
       catch (failure) { setError((failure as Error).message); }
@@ -223,7 +231,12 @@ export default function NewConversationDialog({ preferredCwd, initialQuery, init
               const files = [...event.clipboardData.files];
               if (files.length && supportsAttachments && !locked) { event.preventDefault(); addFiles(files); }
             }}
-            onChange={event => { const text = event.target.value; clipboardReader.current?.cancel(); setQueryDraft(draft => editCreationQuery(draft, text)); }} />
+            onChange={event => {
+              const text = event.target.value;
+              clipboardReader.current?.cancel();
+              setQueryDraft(draft => editCreationQuery(draft, text));
+              if (error === "新建 Claude 会话请填写第一句消息" && text.trim()) setError("");
+            }} />
           {query.length > 0 && <IconButton type="button" size="2" className="icon-button quick-create-clear" title={tr("清空输入")} aria-label={tr("清空输入")} disabled={locked} onClick={() => {
             clipboardReader.current?.cancel();
             setQueryDraft(draft => editCreationQuery(draft, ""));
@@ -253,23 +266,23 @@ export default function NewConversationDialog({ preferredCwd, initialQuery, init
         {queryTooLong && <p className="inline-error" role="alert">{tr("首条消息超过16000字，请缩短后再创建并发送。")}</p>}
       </div>
       {locationRequired && locationFields}
-      <AnimatedDetails ref={settings} className="new-conversation-settings">
+      {(!isClaude || !locationRequired) && <AnimatedDetails ref={settings} className="new-conversation-settings">
         <summary>{tr("更多设置")}</summary>
         <div className="new-conversation-settings-body">
           {!locationRequired && locationFields}
-          <div className="new-conversation-field new-conversation-title">
+          {!isClaude && <div className="new-conversation-field new-conversation-title">
             <label className="field-label" htmlFor="new-conversation-name">{tr("标题")} <small>{tr("可选")}</small></label>
             <input id="new-conversation-name" value={name} disabled={locked} maxLength={220} placeholder={tr("留空自动命名")}
               onChange={event => setName(event.target.value)} />
-          </div>
+          </div>}
         </div>
-      </AnimatedDetails>
+      </AnimatedDetails>}
       {operation && <TaskOperationStatus operation={operation} error={operationError} onCheck={onCheck} onCancel={onCancelOperation} />}
       {(error || optionsError) && <p className="inline-error" role="alert">{tr(error || optionsError)}</p>}
       <footer>
         {optionsError && <Button type="button" className="secondary" variant="soft" color="gray" disabled={loading || locked} onClick={() => { setError(""); void optionsReader.current?.read(); }}>{loading ? tr("正在读取…") : tr("重新读取目录")}</Button>}
         {activeOperation(operation) && <Button type="button" className="secondary" variant="soft" color="gray" disabled={busy} onClick={onClose}>{tr("返回列表")}</Button>}
-        <Button type="submit" className="primary" disabled={loading || !available || locked || queryTooLong || !!attachments.length && !supportsAttachments}>{busy || operation?.status === "pending" ? tr("正在创建…") : loading ? tr("正在准备…") : query.trim() || attachments.length ? tr("创建并发送") : tr("创建会话")}</Button>
+        <Button type="submit" className="primary" disabled={loading || !available || locked || queryTooLong || (isClaude && !query.trim()) || !!attachments.length && !supportsAttachments}>{busy || operation?.status === "pending" ? tr("正在创建…") : loading ? tr("正在准备…") : isClaude || query.trim() || attachments.length ? tr("创建并发送") : tr("创建会话")}</Button>
       </footer>
     </form>
   </Modal>;
