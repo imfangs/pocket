@@ -1,7 +1,5 @@
 # Pocket
 
-Keep the original Mac execution while choosing either the Cloudflare relay or your own Linux server gateway. The [self-hosting guide](docs/SELF_HOSTING.md#self-hosted-linux-gateway) covers public static assets, private per-Mac loopback targets, verified SSH/frp transport and parallel HTTPS entry aliases.
-
 [简体中文](README.md) · English
 
 > **Your Codex, in your pocket.**
@@ -16,7 +14,7 @@ Continue your Mac's Codex work from a phone or browser: follow progress, read re
 
 You already use Codex on your Mac for code, research and documents. Pocket keeps that work within reach when you leave your desk.
 
-- **Continue existing conversations:** retain the model, working directory and permissions while keeping your desktop routine.
+- **Continue existing conversations:** retain the model, working directory and permissions while keeping your desktop routine. Alongside Codex Desktop, Pocket also supports **Claude Code** via an isolated connection mode (`NAVIGATOR_PROVIDER=claude`) with separate conversation lists, live runtime activity, context usage, interactive question cards, attachment uploads and initial-attachment thread creation, native pin sync, and read-only scheduled task display.
 - **Read and act on your phone:** long replies, code, diagrams and file previews; protected drafts, attachments, questions and approvals.
 - **Own your entry:** self-host the browser/PWA service, manage its storage and adapt the interface source.
 
@@ -57,7 +55,9 @@ npm start
 
 On your Mac, open [127.0.0.1:4397](http://127.0.0.1:4397) and sign in using the passphrase file identified by the startup output.
 
-Connect your phone through your own HTTPS proxy or Tailnet entry. See [installation and background service setup](docs/SELF_HOSTING.md), or [give setup to an Agent](docs/SELF_HOSTING.md#set-up-with-an-agent). For an existing installation, follow the [upgrade guide](docs/UPGRADING.md).
+Connect your phone through your own HTTPS proxy or Tailnet entry, or keep the original Mac execution while choosing either the Cloudflare relay or your own Linux server gateway. The [self-hosting guide](docs/SELF_HOSTING.md#self-hosted-linux-gateway) covers public static assets, private per-Mac loopback targets, verified SSH/frp transport and parallel HTTPS entry aliases. See [installation and background service setup](docs/SELF_HOSTING.md), or [give setup to an Agent](docs/SELF_HOSTING.md#set-up-with-an-agent). For an existing installation, follow the [upgrade guide](docs/UPGRADING.md).
+
+For self-hosted releases and verification, use the built-in CLI scripts: `npm run release:local` for immutable local multi-service releases, `npm run deploy:relay` for self-hosted relay deployments with `SIGHUP` zero-downtime static hot reload, and `npm run verify:public` for independent public endpoint checks.
 
 ## Documentation
 
