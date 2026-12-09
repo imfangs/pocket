@@ -9,8 +9,16 @@ export async function main(args = process.argv.slice(2)) {
   if (!['validate', 'start'].includes(command) || args.length !== 2 || args[0] !== '--config') throw Error('Invalid relay CLI arguments');
   const config = readRelayConfig(resolve(args[1]));
   const relay = makeRelay(config);
-  if (command === 'validate') { console.log(JSON.stringify({ ok: true, provider: 'self-hosted', machines: config.client.machines.length, nativeExecutor: false })); return; }
-  relay.server.listen(config.port, '127.0.0.1', () => console.log(JSON.stringify({ ok: true, provider: 'self-hosted', publicOrigin: config.client.publicOrigin, port: config.port })));
+  if (command === 'validate') { console.log(JSON.stringify({ ok: true, provider: 'self-hosted', machines: config.client.machines.length, buildId: relay.buildId, nativeExecutor: false })); return; }
+  relay.server.listen(config.port, '127.0.0.1', () => console.log(JSON.stringify({ ok: true, provider: 'self-hosted', publicOrigin: config.client.publicOrigin, port: config.port, buildId: relay.buildId })));
+  process.on('SIGHUP', () => {
+    try {
+      const next = relay.reload();
+      console.log(JSON.stringify({ ok: true, reloaded: true, buildId: next.buildId }));
+    } catch {
+      console.error(JSON.stringify({ ok: false, reloaded: false, error: 'Pocket relay static reload failed' }));
+    }
+  });
   for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => { relay.stop(); });
 }
 if (isMain(import.meta.url)) main().catch(() => { console.error(JSON.stringify({ ok: false, error: 'Pocket relay configuration or startup failed' })); process.exitCode = 1; });

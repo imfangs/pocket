@@ -29,5 +29,5 @@ export function readRelayConfig(path) {
   let value; try { value = JSON.parse(bytes.toString()); } catch { fail(); }
   const config = normalizeRelayConfig(value), dist = realpathSync(config.dist);
   if (!statSync(dist).isDirectory()) fail();
-  return { ...config, dist };
+  return { ...config, dist, distLink: config.dist };
 }

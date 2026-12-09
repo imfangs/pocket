@@ -1,4 +1,4 @@
-import { createReadStream, lstatSync, realpathSync } from 'node:fs';
+import { createReadStream, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { extname, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { readPublicBuildAssetPolicy } from '../bin/prepare-pages.mjs';
@@ -13,7 +13,8 @@ const types = { '.html': 'text/html; charset=utf-8', '.js': 'application/javascr
   '.ttf': 'font/ttf', '.otf': 'font/otf', '.bcmap': 'application/octet-stream', '.pfb': 'application/octet-stream' };
 
 export function createPublicStatic(config) {
-  const root = realpathSync(config.dist), policy = readPublicBuildAssetPolicy(root), paths = new Set(policy.paths);
+  const root = realpathSync(config.distLink || config.dist), policy = readPublicBuildAssetPolicy(root), paths = new Set(policy.paths);
+  const buildId = JSON.parse(readFileSync(resolve(root, 'pocket-version.json'), 'utf8')).id;
   const publicClient = Buffer.from(serializeClientConfig(config.client));
   async function fetchAsset(request) {
     const url = new URL(request.url), path = url.pathname;
@@ -43,7 +44,7 @@ export function createPublicStatic(config) {
     if (path === '/sw.js') headers.set('Service-Worker-Allowed', '/');
     return new Response(request.method === 'HEAD' ? null : bytes || stream(), { status: 200, headers });
   }
-  return { policy, async response(request) {
+  return { policy, root, buildId, async response(request) {
     const url = new URL(request.url), listed = paths.has(url.pathname);
     const internal = listed ? publicAssetRequest(request, paths) : { request, eligible: false };
     const response = await fetchAsset(internal.request);

@@ -18,7 +18,10 @@
     "package:source": "node bin/package-source.mjs",
     "privacy:check": "node bin/privacy-check.mjs",
     "licenses:check": "node bin/dependency-notices.mjs --check",
-    "licenses:update": "node bin/dependency-notices.mjs --update"
+    "licenses:update": "node bin/dependency-notices.mjs --update",
+    "verify:public": "node bin/verify-public.mjs",
+    "release:local": "node bin/release-local.mjs",
+    "deploy:relay": "node bin/deploy-relay.mjs"
   },
   "dependencies": {
     "@annotorious/annotorious": "3.9.5",

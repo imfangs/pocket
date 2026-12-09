@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "publicOrigin": "https://pocket.example.com",
+  "remote": {
+    "baseDir": "/opt/pocket-relay",
+    "serviceName": "pocket-relay.service",
+    "serviceUser": "pocket-relay",
+    "nodeBinary": "/opt/pocket-relay/runtime/node-v26/bin/node",
+    "loopbackPort": 8086,
+    "keepReleases": 5,
+    "mode": "direct",
+    "helperCommand": [
+      "sudo",
+      "-n",
+      "/opt/pocket-relay/bin/pocket-relay-deploy"
+    ]
+  },
+  "transport": {
+    "type": "ssh",
+    "host": "relay.example.com",
+    "port": 22,
+    "user": "deploy-user",
+    "identityFile": "/absolute/path/to/id_ed25519",
+    "askpass": "/absolute/path/to/askpass.py",
+    "env": {}
+  },
+  "verify": {
+    "requireMachines": [
+      {
+        "id": "primary",
+        "provider": "codex"
+      }
+    ],
+    "optionalMachines": [
+      "secondary"
+    ]
+  }
+}

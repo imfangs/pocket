@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "releasesDir": "/absolute/path/to/.local/releases",
+  "backupsDir": "/absolute/path/to/.local/backups/releases",
+  "keepReleases": 6,
+  "services": [
+    {
+      "id": "codex",
+      "name": "pocket-codex",
+      "serviceConfigPath": "/absolute/path/to/config/local-service.json",
+      "port": 4397,
+      "healthPath": "/api/health",
+      "healthTimeoutMs": 20000,
+      "dataDir": "/absolute/path/to/PocketData",
+      "expectedMachineId": "my-mac",
+      "expectedProvider": "codex",
+      "restartCommand": [
+        "node",
+        "/absolute/path/to/restart-helper.mjs",
+        "--config",
+        "{serviceConfigPath}"
+      ]
+    },
+    {
+      "id": "claude",
+      "name": "pocket-claude",
+      "serviceConfigPath": "/absolute/path/to/config/local-service-claude.json",
+      "port": 4399,
+      "healthPath": "/api/health",
+      "healthTimeoutMs": 20000,
+      "dataDir": "/absolute/path/to/PocketClaudeData",
+      "expectedMachineId": "my-mac",
+      "expectedProvider": "claude",
+      "restartCommand": [
+        "node",
+        "/absolute/path/to/restart-helper.mjs",
+        "--config",
+        "{serviceConfigPath}"
+      ]
+    }
+  ]
+}

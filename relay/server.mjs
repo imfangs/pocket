@@ -15,8 +15,21 @@ const sanitizedResponseHeaders = headers => {
 };
 
 export function makeRelay(options, { deadlineMs = relayTimeoutMs } = {}) {
-  const config = normalizeRelayConfig(options), files = createPublicStatic(config), origin = new URL(config.client.publicOrigin);
+  const rawDistLink = options && typeof options === 'object' ? options.distLink : undefined;
+  const normalizedInput = options && typeof options === 'object' && Object.hasOwn(options, 'distLink')
+    ? (({ distLink: _ignored, ...rest }) => rest)(options)
+    : options;
+  const config = normalizeRelayConfig(normalizedInput);
+  const distLink = typeof rawDistLink === 'string' && rawDistLink.startsWith('/') && !/[\0\r\n]/.test(rawDistLink) ? rawDistLink : config.dist;
+  const staticConfig = { ...config, distLink };
+  let files = createPublicStatic(staticConfig);
+  const origin = new URL(config.client.publicOrigin);
   const active = new Set();
+  const reload = () => {
+    const next = createPublicStatic(staticConfig);
+    files = next;
+    return { buildId: next.buildId, root: next.root };
+  };
   const server = http.createServer(async (request, response) => {
     const error = (status, message, machine = 'invalid', code = 'relay_not_forwarded') => {
       if (response.destroyed || response.headersSent) return;
@@ -92,5 +105,5 @@ export function makeRelay(options, { deadlineMs = relayTimeoutMs } = {}) {
       if (read) upstream.end(); else request.pipe(upstream);
     } catch { error(503, '中继暂时不可用'); }
   });
-  return { server, config, stop() { for (const upstream of active) upstream.destroy(); server.close(); } };
+  return { server, config, reload, get buildId() { return files.buildId; }, stop() { for (const upstream of active) upstream.destroy(); server.close(); } };
 }

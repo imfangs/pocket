@@ -12,7 +12,7 @@ import { makeApp } from '../server/index.mjs';
 import { normalizeDeploymentConfig } from '../server/deployment-config.mjs';
 import { setupPocket, readPocketConfig } from '../bin/pocket-config.mjs';
 import { archiveRelayPackage, packageRelay } from '../bin/package-relay.mjs';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { buildWorkerSource } from '../bin/prepare-pages.mjs';
 
 const primary = 'https://primary.example.com', secondary = 'https://pocket.example.com';
@@ -278,4 +278,85 @@ test('a dependency-free gateway package validates without exposing Pages Worker 
   unlinkSync(join(out, 'private.key')); writeFileSync(manifestPath, savedManifest);
   writeFileSync(join(out, '._unwanted'), 'synthetic metadata');
   assert.throws(() => archiveRelayPackage(out, join(directory, 'bad.tar.gz')), /unsupported metadata/);
+});
+
+test('relay hot-reloads symlinked public build via reload() and SIGHUP while keeping old build on broken target', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pocket-relay-reload-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const makeDist = (name, idChar, assetName) => {
+    const dir = join(root, name);
+    mkdirSync(join(dir, 'assets'), { recursive: true });
+    const id = idChar.repeat(64);
+    writeFileSync(join(dir, 'index.html'), `<meta name="pocket-build" content="${id}"><h1>${name}</h1>`);
+    writeFileSync(join(dir, 'pocket-version.json'), JSON.stringify({ id, assets: [`/assets/${assetName}`] }));
+    writeFileSync(join(dir, '_headers'), readFileSync(new URL('../public/_headers', import.meta.url)));
+    writeFileSync(join(dir, 'assets', assetName), `export const build="${name}";`);
+    return { dir, id };
+  };
+  const v1 = makeDist('v1', 'a', 'app-11111111.js');
+  const v2 = makeDist('v2', 'b', 'app-22222222.js');
+  const broken = join(root, 'broken');
+  mkdirSync(broken, { recursive: true });
+  writeFileSync(join(broken, 'index.html'), '<h1>missing manifest</h1>');
+  const currentLink = join(root, 'current');
+  symlinkSync(v1.dir, currentLink);
+  const configFile = join(root, 'relay.json');
+  const portProbe = http.createServer();
+  portProbe.listen(0, '127.0.0.1');
+  await once(portProbe, 'listening');
+  const freePort = portProbe.address().port;
+  await new Promise(done => portProbe.close(done));
+  writeFileSync(configFile, JSON.stringify({
+    schemaVersion: 1,
+    port: freePort,
+    dist: currentLink,
+    client: { schemaVersion: 1, defaultMachine: 'one', machines: [{ id: 'one', label: 'One' }], publicOrigin: secondary },
+    upstreams: { one: 'http://127.0.0.1:24001' },
+  }));
+
+  const child = spawn(process.execPath, [new URL('../bin/pocket-relay.mjs', import.meta.url).pathname, 'start', '--config', configFile], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => { if (child.exitCode === null) child.kill('SIGTERM'); });
+  let stdoutBuf = '', stderrBuf = '';
+  child.stdout.on('data', chunk => { stdoutBuf += chunk; });
+  child.stderr.on('data', chunk => { stderrBuf += chunk; });
+
+  const waitForLine = (getBuf, pattern) => new Promise((resolve, reject) => {
+    const deadline = Date.now() + 5000;
+    const poll = () => {
+      if (pattern.test(getBuf())) return resolve();
+      if (Date.now() > deadline) return reject(new Error(`Timeout waiting for ${pattern}: stdout=${stdoutBuf} stderr=${stderrBuf}`));
+      setTimeout(poll, 25);
+    };
+    poll();
+  });
+  await waitForLine(() => stdoutBuf, new RegExp(v1.id));
+
+  const fetchJson = path => new Promise((resolve, reject) => {
+    const req = http.get({ hostname: '127.0.0.1', port: freePort, path, headers: { Host: 'pocket.example.com', 'X-Forwarded-Proto': 'https' } }, res => {
+      let data = ''; res.on('data', b => { data += b; }); res.on('end', () => resolve({ status: res.statusCode, data }));
+    });
+    req.on('error', reject);
+  });
+
+  assert.equal(JSON.parse((await fetchJson('/pocket-version.json')).data).id, v1.id);
+
+  // Switch symlink to v2 and send SIGHUP for zero-downtime static reload
+  const { renameSync } = await import('node:fs');
+  const swap1 = join(root, '.swap-v2');
+  symlinkSync(v2.dir, swap1);
+  renameSync(swap1, currentLink);
+  child.kill('SIGHUP');
+  await waitForLine(() => stdoutBuf, new RegExp(`"reloaded":true.*"buildId":"${v2.id}"`));
+  assert.equal(JSON.parse((await fetchJson('/pocket-version.json')).data).id, v2.id);
+  assert.equal((await fetchJson('/assets/app-22222222.js')).status, 200);
+
+  // Point symlink at broken build and send SIGHUP: server stays alive serving v2
+  const swapBroken = join(root, '.swap-broken');
+  symlinkSync(broken, swapBroken);
+  renameSync(swapBroken, currentLink);
+  child.kill('SIGHUP');
+  await waitForLine(() => stderrBuf, /"reloaded":false/);
+  assert.equal(JSON.parse((await fetchJson('/pocket-version.json')).data).id, v2.id);
 });
