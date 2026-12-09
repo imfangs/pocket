@@ -1334,6 +1334,28 @@ export async function rollbackRelease({
   return result;
 }
 
+function makeWritableForRemoval(dirPath) {
+  const stack = [dirPath];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let info;
+    try {
+      info = lstatSync(current);
+    } catch {
+      continue;
+    }
+    if (info.isSymbolicLink() || !info.isDirectory()) continue;
+    if ((info.mode & 0o700) !== 0o700) {
+      chmodSync(current, (info.mode & 0o777) | 0o700);
+    }
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      if (entry.isDirectory() && !entry.isSymbolicLink()) {
+        stack.push(join(current, entry.name));
+      }
+    }
+  }
+}
+
 export function pruneReleases({
   config,
   configPath = null,
@@ -1421,6 +1443,7 @@ export function pruneReleases({
       if (dirname(canonCandidate) !== canonReleasesDir) {
         throw new Error(`Refusing to remove path outside releasesDir: ${candidate.path}`);
       }
+      makeWritableForRemoval(candidate.path);
       rmSync(candidate.path, { recursive: true, force: true });
       removed.push(candidate);
     }
