@@ -715,3 +715,207 @@ setTimeout(() => {
   assert.equal(service.isDispatching(SID_BUSY), false);
   assert.equal(existsSync(doneMarker), true);
 });
+
+test('parseClaudeJsonl extracts AskUserQuestion and wrap_up questions/options, deduplicates calls, orders wrap_up after final reply, and tracks answered state', () => {
+  const sid = '55555555-5555-4555-8555-555555555555';
+  const lines = [
+    // Turn 1: AskUserQuestion (duplicate tool_use line + answered tool_result) followed by wrap_up
+    JSON.stringify({ type: 'user', uuid: 'u1', promptId: 'turn-1', timestamp: '2026-12-09T01:00:00.000Z', message: { role: 'user', content: '准备发布' } }),
+    JSON.stringify({
+      type: 'assistant', uuid: 'a1-q-dup', timestamp: '2026-12-09T01:00:02.000Z',
+      message: {
+        id: 'm-q1', role: 'assistant',
+        content: [{
+          type: 'tool_use', id: 'call_ask_1', name: 'AskUserQuestion',
+          input: {
+            questions: [
+              {
+                header: '发布方式',
+                question: '希望用哪种方式发布？',
+                multiSelect: false,
+                options: [
+                  { label: '预约预览', description: '先预约两周后公开，方便手机审片' },
+                  { label: '立即发布', description: '现在直接公开' },
+                ],
+              },
+            ],
+          },
+        }],
+      },
+    }),
+    // Duplicate streaming chunk with same tool_use id must be ignored
+    JSON.stringify({
+      type: 'assistant', uuid: 'a1-q-dup2', timestamp: '2026-12-09T01:00:03.000Z',
+      message: {
+        id: 'm-q1', role: 'assistant',
+        content: [{
+          type: 'tool_use', id: 'call_ask_1', name: 'AskUserQuestion',
+          input: {
+            questions: [{ header: '发布方式', question: '希望用哪种方式发布？', options: [{ label: '预约预览' }] }],
+          },
+        }],
+      },
+    }),
+    JSON.stringify({
+      type: 'user', uuid: 'u1-ans', timestamp: '2026-12-09T01:00:10.000Z',
+      message: {
+        role: 'user',
+        content: [{
+          type: 'tool_result', tool_use_id: 'call_ask_1',
+          content: 'Your questions have been answered: "希望用哪种方式发布？"="预约预览". You can now continue with these answers in mind.',
+        }],
+      },
+    }),
+    // wrap_up called BEFORE closing text (matching real Claude Desktop transcript order)
+    JSON.stringify({
+      type: 'assistant', uuid: 'a1-wrap', timestamp: '2026-12-09T01:00:15.000Z',
+      message: {
+        id: 'm-w1', role: 'assistant',
+        content: [{
+          type: 'tool_use', id: 'call_wrap_1', name: 'mcp__ccd_turn__wrap_up',
+          input: {
+            ask: '下一步要直接提交代码还是先看预览？',
+            actions: [{ action: 'commit' }, { label: '先看预览' }],
+            recap: '已完成预约准备。',
+          },
+        }],
+      },
+    }),
+    JSON.stringify({
+      type: 'user', uuid: 'u1-wrap-res', timestamp: '2026-12-09T01:00:16.000Z',
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_wrap_1', content: 'Shown in the next-step box.' }] },
+    }),
+    JSON.stringify({
+      type: 'assistant', uuid: 'a1-final', timestamp: '2026-12-09T01:00:18.000Z',
+      message: { id: 'm-final1', role: 'assistant', content: [{ type: 'text', text: '已按预约预览完成准备，请确认下一步。' }] },
+    }),
+  ].join('\n');
+
+  const parsed = parseClaudeJsonl(lines, { sessionId: sid });
+  // Only 1 question message for call_ask_1 (deduped), followed by projected user answer, then final reply, then deferred wrap_up
+  assert.equal(parsed.messages.filter(m => m.id === 'q:call_ask_1').length, 1);
+  assert.equal(parsed.messages.find(m => m.id === 'q:call_ask_1').isQuestion, true);
+  assert.match(parsed.messages.find(m => m.id === 'q:call_ask_1').text, /先预约两周后公开/);
+  assert.equal(parsed.messages.find(m => m.id === 'u1-ans:ans:call_ask_1')?.text, '预约预览');
+  // Final closing prose stays final_answer and comes BEFORE deferred wrap_up question
+  const finalIdx = parsed.messages.findIndex(m => m.id === 'a1-final');
+  const wrapIdx = parsed.messages.findIndex(m => m.id === 'q:call_wrap_1');
+  assert.ok(finalIdx >= 0 && wrapIdx > finalIdx, 'wrap_up question must appear after closing assistant reply');
+  assert.equal(parsed.messages[finalIdx].phase, 'final_answer');
+  assert.equal(parsed.turnTiming.status, 'completed');
+
+  // Answered AskUserQuestion is excluded from asyncQuestions; unanswered latest wrap_up is included with mapped action label
+  assert.equal(parsed.asyncQuestions.length, 1);
+  assert.equal(parsed.asyncQuestions[0].sourceMessageId, 'q:call_wrap_1');
+  assert.equal(parsed.asyncQuestions[0].title, '下一步要直接提交代码还是先看预览？');
+  assert.deepEqual(parsed.asyncQuestions[0].options, ['提交代码', '先看预览']);
+  assert.match(parsed.asyncQuestions[0].key, /^[a-f0-9]{64}$/);
+  assert.equal(parsed.hasPendingQuestions, true);
+
+  // Once the user sends a follow-up in turn-2, turn-1's wrap_up leaves asyncQuestions
+  const turn2 = lines + '\n' + JSON.stringify({
+    type: 'user', uuid: 'u2', promptId: 'turn-2', timestamp: '2026-12-09T01:01:00.000Z',
+    message: { role: 'user', content: '先看预览' },
+  });
+  const afterReply = parseClaudeJsonl(turn2, { sessionId: sid });
+  assert.equal(afterReply.asyncQuestions.length, 0);
+  assert.equal(afterReply.hasPendingQuestions, false);
+});
+
+test('makeApp(provider=claude) exposes asyncQuestions and handles POST /questions/:key/answer idempotently', async t => {
+  const f = buildFixture(t);
+  const SID_Q = '66666666-6666-4666-8666-666666666666';
+  const jsonlPath = join(f.claudeHome, 'projects/proj-a', `${SID_Q}.jsonl`);
+  writeFileSync(jsonlPath, [
+    JSON.stringify({ type: 'user', uuid: 'qu1', promptId: 'qturn-1', timestamp: '2026-12-09T02:00:00.000Z', cwd: f.projA, message: { role: 'user', content: '帮我看下两个选项' } }),
+    JSON.stringify({
+      type: 'assistant', uuid: 'qa1', timestamp: '2026-12-09T02:00:02.000Z',
+      message: {
+        id: 'qm1', role: 'assistant',
+        content: [{
+          type: 'tool_use', id: 'call_multi_1', name: 'AskUserQuestion',
+          input: {
+            questions: [
+              { header: '方案', question: '选择哪种实现方案？', options: [{ label: '方案 A', description: '最小改动' }, { label: '方案 B', description: '完整重构' }] },
+              { header: '范围', question: '是否顺手发布？', options: [{ label: '一起发布' }, { label: '先只提交' }] },
+            ],
+          },
+        }],
+      },
+    }),
+  ].join('\n') + '\n');
+
+  const dispatchedPrompts = [];
+  const app = makeApp({
+    provider: 'claude',
+    dataDir: f.dataDir,
+    claudeHome: f.claudeHome,
+    machineId: 'ged-claude',
+    claudeSource: { desktopRoots: [f.desktopRoot], checkPid: () => true },
+    claude: {
+      desktopRoots: [f.desktopRoot],
+      checkPid: () => true,
+      claudeBin: '/fake/claude',
+      runner: async ({ args, onStarted }) => {
+        dispatchedPrompts.push(args.at(-1));
+        onStarted?.({ turnId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' });
+        return { ok: true, sessionId: SID_Q, turnId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', resultText: '收到选择' };
+      },
+    },
+  });
+  await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    app.server.closeAllConnections();
+    await new Promise(resolve => app.server.close(resolve));
+  });
+  const base = `http://127.0.0.1:${app.server.address().port}`;
+  const auth = { Authorization: `Bearer ${app.auth.localToken}` };
+  const catalog = await fetch(`${base}/api/catalog`, { headers: auth }).then(r => r.json());
+  const writes = { ...auth, Origin: base, 'Content-Type': 'application/json', 'X-Navigator-Token': catalog.csrfToken };
+
+  const qThread = catalog.threads.find(item => item.id === SID_Q);
+  assert.ok(qThread);
+  assert.equal(qThread.needsInput, true);
+
+  const hist = await fetch(`${base}/api/tasks/${SID_Q}/history`, { headers: auth }).then(r => r.json());
+  assert.equal(hist.asyncQuestions.length, 2);
+  assert.equal(hist.asyncQuestions[0].title, '选择哪种实现方案？');
+  assert.deepEqual(hist.asyncQuestions[0].options, ['方案 A', '方案 B']);
+  assert.equal(hist.asyncQuestions[0].response, null);
+
+  // Unknown question key is rejected cleanly
+  const staleRes = await fetch(`${base}/api/tasks/${SID_Q}/questions/${'0'.repeat(64)}/answer`, {
+    method: 'POST', headers: writes, body: JSON.stringify({ requestId: randomUUID(), text: '方案 A' }),
+  }).then(r => r.json());
+  assert.equal(staleRes.status, 'rejected');
+  assert.equal(staleRes.code, 'question_changed');
+
+  // Submit answer to question 0
+  const ansReqId = randomUUID();
+  const ansRes = await fetch(`${base}/api/tasks/${SID_Q}/questions/${hist.asyncQuestions[0].key}/answer`, {
+    method: 'POST', headers: writes, body: JSON.stringify({ requestId: ansReqId, text: '方案 A' }),
+  }).then(r => r.json());
+  assert.equal(ansRes.status, 'accepted');
+  assert.equal(ansRes.requestId, ansReqId);
+  assert.equal(dispatchedPrompts[0], '关于「方案」：方案 A');
+
+  // Idempotent replay with same requestId returns existing receipt without second dispatch
+  const replayRes = await fetch(`${base}/api/tasks/${SID_Q}/questions/${hist.asyncQuestions[0].key}/answer`, {
+    method: 'POST', headers: writes, body: JSON.stringify({ requestId: ansReqId, text: '方案 A' }),
+  }).then(r => r.json());
+  assert.equal(replayRes.status, 'accepted');
+  assert.equal(dispatchedPrompts.length, 1);
+
+  // Duplicate answer to same questionKey with a new requestId is blocked (409)
+  const dupRes = await fetch(`${base}/api/tasks/${SID_Q}/questions/${hist.asyncQuestions[0].key}/answer`, {
+    method: 'POST', headers: writes, body: JSON.stringify({ requestId: randomUUID(), text: '方案 B' }),
+  });
+  assert.equal(dupRes.status, 409);
+
+  // Receipt endpoint reflects accepted answer, and history attaches response to question 0
+  const receipt = await fetch(`${base}/api/tasks/${SID_Q}/messages/${ansReqId}`, { headers: auth }).then(r => r.json());
+  assert.equal(receipt.status, 'accepted');
+  const histAfter = await fetch(`${base}/api/tasks/${SID_Q}/history`, { headers: auth }).then(r => r.json());
+  assert.deepEqual(histAfter.asyncQuestions[0].response, { requestId: ansReqId, status: 'accepted' });
+});
+

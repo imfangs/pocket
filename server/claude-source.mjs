@@ -149,7 +149,7 @@ function readJsonlMetadata(jsonl) {
   const cached = getCachedSourceMeta(version);
   if (cached) return { ...cached, stat: jsonl.stat };
   const { raw, stat } = readClaudeJsonlFile(jsonl.path, SOURCE_MAX_JSONL_BYTES);
-  const parsed = parseClaudeJsonl(raw, { limit: 1 });
+  const parsed = parseClaudeJsonl(raw, { limit: 1, sessionId: jsonl.sessionId });
   const visibleIncludesLatest = Boolean(
     parsed.latestAssistant && parsed.messages.some(m => m.id === parsed.latestAssistant.id),
   );
@@ -169,6 +169,7 @@ function readJsonlMetadata(jsonl) {
     latestAssistant: parsed.latestAssistant,
     visibleIncludesLatest,
     turnStatus: parsed.turnTiming?.status || "completed",
+    hasPendingQuestions: parsed.hasPendingQuestions,
   };
   setCachedSourceMeta(contentFileVersion(stat), entry);
   return { ...entry, stat };
@@ -257,7 +258,7 @@ export function readClaudeSource({
       lastMessageAt,
       branch: parsed?.gitBranch || null,
       hasUnreadTurn: Boolean(hasUnreadTurn),
-      needsInput: desktop?.needsAction === true,
+      needsInput: desktop?.needsAction === true || Boolean(parsed?.hasPendingQuestions),
       savedModelSettings: modelSettings,
       source: live?.entrypoint || (desktop ? "claude-desktop" : "claude-cli"),
       [POCKET_CONTENT]: pocketContent,

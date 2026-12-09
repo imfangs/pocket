@@ -96,6 +96,155 @@ function extractUserText(content) {
   return "";
 }
 
+const WRAP_UP_ACTION_LABELS = {
+  commit: "提交代码",
+  create_pr: "创建 PR",
+  merge: "合并 PR",
+  fix_ci: "修复 CI",
+  address_comments: "处理评审意见",
+  resolve_conflicts: "解决冲突",
+  verify: "验证",
+  archive: "归档会话",
+  new_session: "开启新会话",
+};
+
+const MAX_QUESTIONS_PER_CALL = 10;
+const MAX_OPTIONS_PER_QUESTION = 20;
+
+function extractAssistantQuestions(content) {
+  if (!Array.isArray(content)) return [];
+  const results = [];
+  for (const block of content) {
+    if (!block || typeof block !== "object" || block.type !== "tool_use") continue;
+    const toolUseId = typeof block.id === "string" && block.id.trim() ? block.id.trim() : null;
+    const input = block.input && typeof block.input === "object" ? block.input : null;
+    if (!toolUseId || !input) continue;
+
+    if (block.name === "AskUserQuestion" && Array.isArray(input.questions)) {
+      const items = [];
+      for (const q of input.questions.slice(0, MAX_QUESTIONS_PER_CALL)) {
+        if (!q || typeof q !== "object") continue;
+        const title = typeof q.question === "string" ? q.question.trim().slice(0, 8000) : "";
+        if (!title) continue;
+        const header = typeof q.header === "string" && q.header.trim() ? q.header.trim().slice(0, 120) : null;
+        const rawOptions = Array.isArray(q.options) ? q.options : [];
+        const options = [];
+        const seenLabels = new Set();
+        for (const opt of rawOptions.slice(0, MAX_OPTIONS_PER_QUESTION)) {
+          const label = typeof opt === "string"
+            ? opt.trim()
+            : (opt && typeof opt === "object" && typeof opt.label === "string" ? opt.label.trim() : "");
+          if (!label || seenLabels.has(label)) continue;
+          seenLabels.add(label);
+          const description = opt && typeof opt === "object" && typeof opt.description === "string"
+            ? opt.description.trim().slice(0, 1000)
+            : "";
+          options.push({ label: label.slice(0, 2000), description });
+        }
+        items.push({ title, header, options, multiSelect: Boolean(q.multiSelect) });
+      }
+      if (items.length) {
+        results.push({ kind: "ask_user_question", toolUseId, items });
+      }
+    } else if (block.name === "mcp__ccd_turn__wrap_up" && input.stop !== true) {
+      const ask = typeof input.ask === "string" ? input.ask.trim().slice(0, 8000) : "";
+      if (!ask) continue;
+      const rawActions = Array.isArray(input.actions) ? input.actions : [];
+      const options = [];
+      const seenLabels = new Set();
+      for (const act of rawActions.slice(0, MAX_OPTIONS_PER_QUESTION)) {
+        if (!act || typeof act !== "object") continue;
+        let label = "";
+        if (typeof act.action === "string" && Object.hasOwn(WRAP_UP_ACTION_LABELS, act.action)) {
+          label = WRAP_UP_ACTION_LABELS[act.action];
+        } else if (typeof act.label === "string") {
+          label = act.label.trim();
+        }
+        if (!label || seenLabels.has(label)) continue;
+        seenLabels.add(label);
+        options.push({ label: label.slice(0, 2000), description: "" });
+      }
+      results.push({
+        kind: "wrap_up",
+        toolUseId,
+        items: [{ title: ask, header: null, options, multiSelect: false }],
+      });
+    }
+  }
+  return results;
+}
+
+function extractToolResultMap(content) {
+  if (!Array.isArray(content)) return null;
+  let map = null;
+  for (const block of content) {
+    if (!block || typeof block !== "object" || block.type !== "tool_result") continue;
+    const id = typeof block.tool_use_id === "string" && block.tool_use_id.trim() ? block.tool_use_id.trim() : null;
+    if (!id) continue;
+    let text = "";
+    if (typeof block.content === "string") {
+      text = block.content;
+    } else if (Array.isArray(block.content)) {
+      text = block.content
+        .filter(item => item && typeof item === "object" && item.type === "text" && typeof item.text === "string")
+        .map(item => item.text)
+        .join("\n");
+    }
+    if (!map) map = new Map();
+    map.set(id, { text: text.trim(), isError: block.is_error === true });
+  }
+  return map;
+}
+
+function parseAskUserQuestionAnswerText(rawResultText) {
+  if (typeof rawResultText !== "string") return "";
+  const prefix = "Your questions have been answered:";
+  const idx = rawResultText.indexOf(prefix);
+  if (idx < 0) return "";
+  let body = rawResultText.slice(idx + prefix.length).trim();
+  const suffixIdx = body.lastIndexOf(". You can now continue");
+  if (suffixIdx >= 0) body = body.slice(0, suffixIdx).trim();
+  if (!body) return "";
+  const pairs = [];
+  const re = /"((?:\\.|[^"\\])*)"\s*=\s*"((?:\\.|[^"\\])*)"/g;
+  let match;
+  while ((match = re.exec(body)) !== null) {
+    const unescape = value => value.replace(/\\"/g, '"').replace(/\\\\/g, "\\").trim();
+    const q = unescape(match[1]);
+    const a = unescape(match[2]);
+    if (a) pairs.push({ question: q, answer: a });
+  }
+  if (!pairs.length) return "";
+  if (pairs.length === 1) return pairs[0].answer;
+  return pairs.map((pair, i) => `${i + 1}. ${pair.answer}`).join("\n");
+}
+
+function formatQuestionGroupText(group) {
+  const hasDescriptions = group.items.some(item => item.options.some(opt => opt.description));
+  return group.items
+    .map(item => {
+      const heading = hasDescriptions && item.header && !item.title.startsWith(item.header)
+        ? `**${item.header}**：${item.title}`
+        : item.title;
+      const lines = [heading];
+      for (const opt of item.options) {
+        if (hasDescriptions && opt.description) {
+          lines.push(`- **${opt.label}**：${opt.description}`);
+        } else {
+          lines.push(`- ${opt.label}`);
+        }
+      }
+      return lines.join("\n");
+    })
+    .join("\n\n");
+}
+
+function claudeQuestionKey(sessionId, turnId, toolUseId, index) {
+  return createHash("sha256")
+    .update(`claude-question\0${sessionId || ""}\0${turnId || ""}\0${toolUseId}\0${index}`)
+    .digest("hex");
+}
+
 function extractAssistantText(content) {
   if (typeof content === "string") return { text: content.trim(), hasToolUse: false };
   if (!Array.isArray(content)) return { text: "", hasToolUse: false };
@@ -106,7 +255,7 @@ function extractAssistantText(content) {
     if (block.type === "text" && typeof block.text === "string") {
       const cleaned = block.text.trim();
       if (cleaned) parts.push(cleaned);
-    } else if (block.type === "tool_use" || block.type === "server_tool_use") {
+    } else if ((block.type === "tool_use" || block.type === "server_tool_use") && block.name !== "mcp__ccd_turn__wrap_up") {
       hasToolUse = true;
     }
   }
@@ -218,12 +367,14 @@ export function readClaudeJsonlFile(filePath, maxBytes = MAX_JSONL_BYTES) {
   }
 }
 
-export function parseClaudeJsonl(rawText, { limit = 80, before = null } = {}) {
+export function parseClaudeJsonl(rawText, { limit = 80, before = null, sessionId = "" } = {}) {
   const lines = typeof rawText === "string" ? rawText.split("\n") : [];
   const rawMessages = [];
   const turnDurations = new Map();
   const failuresByTurn = new Map();
   const toolUseMessageIds = new Set();
+  const questionGroupsById = new Map();
+  const deferredWrapUpByTurn = new Map();
   let customTitle = null;
   let aiTitle = null;
   let agentName = null;
@@ -291,6 +442,27 @@ export function parseClaudeJsonl(rawText, { limit = 80, before = null } = {}) {
     if (obj.isSidechain === true || obj.isMeta === true) continue;
 
     if (type === "user") {
+      const toolResults = extractToolResultMap(obj.message?.content);
+      if (toolResults) {
+        for (const [toolUseId, result] of toolResults) {
+          const group = questionGroupsById.get(toolUseId);
+          if (group && group.kind === "ask_user_question" && !group.answered) {
+            group.answered = true;
+            const answerSummary = !result.isError ? parseAskUserQuestionAnswerText(result.text) : "";
+            if (answerSummary) {
+              const clippedAns = clipText(answerSummary);
+              rawMessages.push({
+                id: typeof obj.uuid === "string" && obj.uuid ? `${obj.uuid}:ans:${toolUseId}` : `ua-${i}-${toolUseId}`,
+                role: "user",
+                text: clippedAns.text,
+                ...(clippedAns.truncated ? { truncated: true } : {}),
+                ...(ts ? { timestamp: ts } : {}),
+                turnId: group.turnId,
+              });
+            }
+          }
+        }
+      }
       const text = extractUserText(obj.message?.content);
       if (!text) continue;
       const turnId = (typeof obj.turnPromptId === "string" && obj.turnPromptId) ||
@@ -323,6 +495,7 @@ export function parseClaudeJsonl(rawText, { limit = 80, before = null } = {}) {
       if (typeof obj.effort === "string" && obj.effort.trim()) effort = obj.effort.trim();
 
       const extracted = extractAssistantText(obj.message?.content);
+      const questionCalls = extractAssistantQuestions(obj.message?.content);
       const text = extracted.text;
       const hasToolUse = extracted.hasToolUse;
       const turnId = currentTurnId || (typeof obj.uuid === "string" && obj.uuid) || `turn-${i}`;
@@ -350,7 +523,7 @@ export function parseClaudeJsonl(rawText, { limit = 80, before = null } = {}) {
         let matched = false;
         if (apiMsgId) {
           for (let j = rawMessages.length - 1; j >= 0; j--) {
-            if (rawMessages[j].role === "assistant" && rawMessages[j]._apiMsgId === apiMsgId) {
+            if (rawMessages[j].role === "assistant" && !rawMessages[j].isQuestion && rawMessages[j]._apiMsgId === apiMsgId) {
               rawMessages[j]._hasToolUse = true;
               matched = true;
             }
@@ -358,7 +531,7 @@ export function parseClaudeJsonl(rawText, { limit = 80, before = null } = {}) {
         }
         if (!matched) {
           for (let j = rawMessages.length - 1; j >= 0; j--) {
-            if (rawMessages[j].role === "assistant" && rawMessages[j].turnId === turnId) {
+            if (rawMessages[j].role === "assistant" && !rawMessages[j].isQuestion && rawMessages[j].turnId === turnId) {
               rawMessages[j]._hasToolUse = true;
               break;
             }
@@ -367,43 +540,99 @@ export function parseClaudeJsonl(rawText, { limit = 80, before = null } = {}) {
         lastTurnCompletedAt = null;
       }
 
-      if (!text) continue;
-      const effectiveHasToolUse = hasToolUse || (apiMsgId !== null && toolUseMessageIds.has(apiMsgId));
-      const clipped = clipText(text);
-      rawMessages.push({
-        id: typeof obj.uuid === "string" && obj.uuid ? obj.uuid : `a-${i}`,
-        role: "assistant",
-        text: clipped.text,
-        _fullText: text,
-        ...(clipped.truncated ? { truncated: true } : {}),
-        ...(ts ? { timestamp: ts } : {}),
-        turnId,
-        _hasToolUse: effectiveHasToolUse,
-        _apiMsgId: apiMsgId,
-      });
-      if (!effectiveHasToolUse && ts) {
-        lastTurnCompletedAt = ts;
-      } else if (effectiveHasToolUse) {
-        lastTurnCompletedAt = null;
+      if (text) {
+        const effectiveHasToolUse = hasToolUse || (apiMsgId !== null && toolUseMessageIds.has(apiMsgId));
+        const clipped = clipText(text);
+        rawMessages.push({
+          id: typeof obj.uuid === "string" && obj.uuid ? obj.uuid : `a-${i}`,
+          role: "assistant",
+          text: clipped.text,
+          _fullText: text,
+          ...(clipped.truncated ? { truncated: true } : {}),
+          ...(ts ? { timestamp: ts } : {}),
+          turnId,
+          _hasToolUse: effectiveHasToolUse,
+          _apiMsgId: apiMsgId,
+        });
+        if (!effectiveHasToolUse && ts) {
+          lastTurnCompletedAt = ts;
+        } else if (effectiveHasToolUse) {
+          lastTurnCompletedAt = null;
+        }
+      }
+
+      for (const call of questionCalls) {
+        if (questionGroupsById.has(call.toolUseId)) continue;
+        const msgId = `q:${call.toolUseId}`;
+        const formatted = formatQuestionGroupText(call);
+        const clippedQ = clipText(formatted);
+        const group = {
+          ...call,
+          msgId,
+          turnId,
+          timestamp: ts,
+          answered: false,
+          message: {
+            id: msgId,
+            role: "assistant",
+            text: clippedQ.text,
+            _fullText: formatted,
+            ...(clippedQ.truncated ? { truncated: true } : {}),
+            ...(ts ? { timestamp: ts } : {}),
+            turnId,
+            isQuestion: true,
+            phase: "final_answer",
+          },
+        };
+        questionGroupsById.set(call.toolUseId, group);
+        if (call.kind === "wrap_up") {
+          // Defer wrap_up question card to the end of its turn so the closing prose renders above it.
+          deferredWrapUpByTurn.set(turnId, group);
+        } else {
+          rawMessages.push(group.message);
+        }
       }
     }
   }
 
+  // Insert deferred wrap_up question messages immediately after the last message of their turn.
+  if (deferredWrapUpByTurn.size > 0) {
+    const lastIdxByTurn = new Map();
+    for (let i = 0; i < rawMessages.length; i++) {
+      lastIdxByTurn.set(rawMessages[i].turnId, i);
+    }
+    const insertions = [];
+    for (const [turnId, group] of deferredWrapUpByTurn) {
+      const idx = lastIdxByTurn.has(turnId) ? lastIdxByTurn.get(turnId) + 1 : rawMessages.length;
+      insertions.push({ idx, group });
+    }
+    insertions.sort((a, b) => b.idx - a.idx);
+    for (const { idx, group } of insertions) {
+      rawMessages.splice(idx, 0, group.message);
+    }
+  }
+
   // Assign assistant phase per turn: intermediate segments are commentary (foldable),
-  // and the last assistant text in each turn without trailing tool_use is final_answer.
+  // and the last non-question assistant text in each turn without trailing tool_use is final_answer.
   const lastAssistantIdxByTurn = new Map();
   for (let i = 0; i < rawMessages.length; i++) {
-    if (rawMessages[i].role === "assistant") {
+    if (rawMessages[i].role === "assistant" && !rawMessages[i].isQuestion) {
       lastAssistantIdxByTurn.set(rawMessages[i].turnId, i);
     }
   }
   const fullTextByMsg = new WeakMap();
   const allMessages = rawMessages.map((msg, idx) => {
     if (msg.role !== "assistant") return msg;
+    const fullText = msg._fullText ?? msg.text;
+    if (msg.isQuestion) {
+      const cleaned = { ...msg, phase: "final_answer" };
+      delete cleaned._fullText;
+      fullTextByMsg.set(cleaned, fullText);
+      return cleaned;
+    }
     const isLastInTurn = lastAssistantIdxByTurn.get(msg.turnId) === idx;
     const phase = isLastInTurn && !msg._hasToolUse ? "final_answer" : "commentary";
     const duration = isLastInTurn ? turnDurations.get(msg.turnId) : undefined;
-    const fullText = msg._fullText ?? msg.text;
     const cleaned = { ...msg, phase };
     delete cleaned._hasToolUse;
     delete cleaned._apiMsgId;
@@ -412,6 +641,28 @@ export function parseClaudeJsonl(rawText, { limit = 80, before = null } = {}) {
     fullTextByMsg.set(cleaned, fullText);
     return cleaned;
   });
+
+  // Build actionable asyncQuestions for unanswered questions in the latest turn only.
+  const asyncQuestions = [];
+  if (lastTurnId) {
+    for (const group of questionGroupsById.values()) {
+      if (group.turnId !== lastTurnId || group.answered) continue;
+      if (group.kind === "wrap_up" && deferredWrapUpByTurn.get(lastTurnId) !== group) continue;
+      for (let qIdx = 0; qIdx < group.items.length; qIdx++) {
+        const item = group.items[qIdx];
+        asyncQuestions.push({
+          id: `${group.toolUseId}:${qIdx}`,
+          key: claudeQuestionKey(sessionId, group.turnId, group.toolUseId, qIdx),
+          turnId: group.turnId,
+          sourceMessageId: group.msgId,
+          title: item.title,
+          options: item.options.map(o => o.label),
+          ...(item.header ? { _header: item.header } : {}),
+          _groupSize: group.items.length,
+        });
+      }
+    }
+  }
 
   // Latest assistant for PocketContent read watermark (keep untruncated fullText separately)
   let latestAssistant = null;
@@ -495,6 +746,8 @@ export function parseClaudeJsonl(rawText, { limit = 80, before = null } = {}) {
     latestAssistant,
     turnTiming,
     turnFailures: [...failuresByTurn.values()].slice(-30),
+    asyncQuestions,
+    hasPendingQuestions: asyncQuestions.length > 0,
   };
 }
 
@@ -526,12 +779,13 @@ export function readClaudeTranscript(claudeHome, sessionId, { limit = 80, before
       nextBefore: null,
       turnTiming: null,
       turnFailures: [],
+      asyncQuestions: [],
       checkedAt: Date.now(),
       [POCKET_CONTENT]: { known: false },
     };
   }
   const { raw, stat } = readClaudeJsonlFile(file, MAX_JSONL_BYTES);
-  const parsed = parseClaudeJsonl(raw, { limit, before });
+  const parsed = parseClaudeJsonl(raw, { limit, before, sessionId });
   const visibleIncludesLatest = Boolean(
     parsed.latestAssistant && parsed.messages.some(m => m.id === parsed.latestAssistant.id),
   );
@@ -545,6 +799,7 @@ export function readClaudeTranscript(claudeHome, sessionId, { limit = 80, before
     nextBefore: parsed.nextBefore,
     turnTiming: parsed.turnTiming,
     turnFailures: parsed.turnFailures,
+    asyncQuestions: parsed.asyncQuestions,
     checkedAt: Date.now(),
     model: parsed.model,
     effort: parsed.effort,

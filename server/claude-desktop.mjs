@@ -202,7 +202,13 @@ export class ClaudeDesktopService {
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS claude_dispatches_thread ON claude_dispatches(thread_id, created_at DESC);`);
+    CREATE INDEX IF NOT EXISTS claude_dispatches_thread ON claude_dispatches(thread_id, created_at DESC);
+    CREATE TABLE IF NOT EXISTS claude_question_answers(
+      id TEXT PRIMARY KEY COLLATE NOCASE,
+      thread_id TEXT NOT NULL,
+      question_key TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS claude_question_answers_lookup ON claude_question_answers(thread_id, question_key);`);
     const dispatchColumns = new Set(
       this.store.db.prepare("PRAGMA table_info(claude_dispatches)").all().map(col => col.name),
     );
@@ -411,6 +417,31 @@ export class ClaudeDesktopService {
       ? "inProgress"
       : (turnTiming?.status || (turnFailures.length && turnFailures.at(-1)?.turnId === latestTurnId ? "failed" : "completed"));
 
+    const rawQuestions = Array.isArray(saved.asyncQuestions) ? saved.asyncQuestions : [];
+    const lookupAnswer = this.store.db.prepare(
+      "SELECT d.id AS requestId, d.status FROM claude_question_answers q JOIN claude_dispatches d ON d.id = q.id WHERE q.thread_id = ? AND q.question_key = ? ORDER BY d.created_at DESC, d.rowid DESC LIMIT 1",
+    );
+    const asyncQuestions = rawQuestions.map(question => {
+      const answerRow = lookupAnswer.get(threadId, question.key);
+      let response = null;
+      if (answerRow) {
+        const inFlightForAnswer = this.inFlight.get(threadId)?.requestId === answerRow.requestId;
+        response = {
+          requestId: answerRow.requestId,
+          status: answerRow.status === "pending" && !inFlightForAnswer ? "unknown" : answerRow.status,
+        };
+      }
+      return {
+        id: question.id,
+        key: question.key,
+        turnId: question.turnId,
+        sourceMessageId: question.sourceMessageId,
+        title: question.title,
+        options: question.options,
+        response,
+      };
+    });
+
     return {
       ...saved,
       messages,
@@ -429,7 +460,7 @@ export class ClaudeDesktopService {
       hint: desktopBusy ? "该会话正在 Claude 桌面端运行中，请等待本轮完成后再继续发送。" : "",
       outbox: [],
       pendingRequests: [],
-      asyncQuestions: [],
+      asyncQuestions,
       connection: { status: "connected", checkedAt: now },
       activeTurnId,
       latestTurnId,
@@ -575,6 +606,11 @@ export class ClaudeDesktopService {
       "INSERT INTO claude_dispatches(id, thread_id, text, text_hash, status, created_at, updated_at) VALUES(?,?,?,?,?,?,?)",
     ).run(requestId, threadId, text, digest, "pending", now, now);
 
+    return this.dispatchClaudeTurn(thread, { requestId, text, cwd, now });
+  }
+
+  async dispatchClaudeTurn(thread, { requestId, text, cwd, now }) {
+    const threadId = thread.id;
     const turnPlaceholder = randomUUID();
     const flight = { requestId, turnId: turnPlaceholder, proc: null, startedAt: now, clearKillTimers: null };
     this.inFlight.set(threadId, flight);
@@ -744,7 +780,85 @@ export class ClaudeDesktopService {
     return receipt;
   }
 
-  async answer() { throw new AppError("Claude 连接暂不支持远程问答卡片", 409); }
+  async answer(threadId, questionKey, input) {
+    const thread = this.store.thread(threadId);
+    if (
+      !input ||
+      typeof input !== "object" ||
+      Array.isArray(input) ||
+      Object.keys(input).some(k => !["requestId", "text"].includes(k)) ||
+      typeof input.requestId !== "string" ||
+      !UUID_RE.test(input.requestId) ||
+      typeof input.text !== "string" ||
+      !input.text.trim() ||
+      input.text.length > 16000 ||
+      !/^[a-f0-9]{64}$/.test(questionKey)
+    ) {
+      throw new AppError("回答需为 1–16000 字，并带有效请求编号", 400);
+    }
+
+    const requestId = input.requestId.toLowerCase();
+    const rawAnswer = input.text.trim();
+    const hash = textHash(questionKey + "\0" + rawAnswer);
+
+    const existing = this.store.db.prepare("SELECT * FROM claude_dispatches WHERE id=?").get(requestId);
+    if (existing) {
+      if (existing.thread_id !== threadId || existing.text_hash !== hash) {
+        throw new AppError("请求编号已用于另一条回答", 409);
+      }
+      return this.getReceipt(threadId, requestId);
+    }
+
+    if (thread.archived || thread.missing) {
+      throw new AppError("会话已归档或不可用", 409);
+    }
+    const live = readLiveClaudeSessions(this.claudeHome, { checkPid: this.checkPid }).get(threadId);
+    if (live?.status === "busy") {
+      throw new AppError("该会话正在 Claude 桌面端运行中，请等待本轮完成后再继续发送。", 409);
+    }
+    if (this.inFlight.has(threadId)) {
+      throw new AppError("上一条消息仍在执行中，请稍候。", 409);
+    }
+
+    const saved = readClaudeTranscript(this.claudeHome, threadId);
+    const question = (saved.asyncQuestions || []).find(q => q.key === questionKey);
+    if (!question) {
+      return { requestId, status: "rejected", code: "question_changed" };
+    }
+
+    const prior = this.store.db.prepare(
+      "SELECT d.id FROM claude_question_answers q JOIN claude_dispatches d ON d.id = q.id WHERE q.thread_id = ? AND q.question_key = ? AND d.status IN ('pending', 'accepted', 'unknown')",
+    ).get(threadId, questionKey);
+    if (prior) {
+      throw new AppError("这道问题已有回答，请先核对状态", 409);
+    }
+
+    let cwdValid = false;
+    try {
+      cwdValid = Boolean(thread.cwd && existsSync(thread.cwd) && statSync(thread.cwd).isDirectory());
+    } catch {
+      cwdValid = false;
+    }
+    if (!cwdValid) {
+      throw new AppError("会话工作目录不可用，无法发送消息", 409);
+    }
+
+    const dispatchText = question._groupSize > 1
+      ? `关于「${question._header || question.title}」：${rawAnswer}`
+      : rawAnswer;
+
+    const now = Date.now();
+    this.transaction(() => {
+      this.store.db.prepare(
+        "INSERT INTO claude_dispatches(id, thread_id, text, text_hash, status, created_at, updated_at) VALUES(?,?,?,?,?,?,?)",
+      ).run(requestId, threadId, dispatchText, hash, "pending", now, now);
+      this.store.db.prepare(
+        "INSERT INTO claude_question_answers(id, thread_id, question_key) VALUES(?,?,?)",
+      ).run(requestId, threadId, questionKey);
+    });
+
+    return this.dispatchClaudeTurn(thread, { requestId, text: dispatchText, cwd: thread.cwd, now });
+  }
   async respond() { throw new AppError("Claude 连接暂不支持远程权限审批卡片", 409); }
   getResponseReceipt() { throw new AppError("找不到响应记录", 404); }
   async compact() { throw new AppError("Claude 连接暂不支持远程压缩", 409); }
