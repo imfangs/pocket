@@ -10,7 +10,8 @@ import { readCodexSource } from "./source.mjs";
 import { readClaudeSource } from "./claude-source.mjs";
 import { ClaudeHistoryPageReader } from "./claude-history.mjs";
 import { createClaudeTaskStatusReader } from "./claude-runtime.mjs";
-import { ClaudeAutomations, ClaudeDesktopService, ClaudeLifecycleService, ClaudeRenameService } from "./claude-desktop.mjs";
+import { ClaudeDesktopService, ClaudeLifecycleService, ClaudeRenameService } from "./claude-desktop.mjs";
+import { ClaudeAutomations } from "./claude-automations.mjs";
 import { AccessControl, readConnection } from "./auth.mjs";
 import { DesktopService } from "./desktop.mjs";
 import { OfficialQueue } from "./official-queue.mjs";
@@ -117,7 +118,9 @@ export function makeApp(options = {}) {
   const pocketContent = new PocketContentService(store, sourceHome, options.pocketContent);
   const feedback = createPocketFeedback({ store, desktop, machineId, config: options.feedbackConfig,
     ...(options.feedbackOptions || {}) });
-  const automations = isClaude ? new ClaudeAutomations() : new ThreadAutomations(codexHome, options.automations);
+  const automations = isClaude
+    ? new ClaudeAutomations(options.claude?.desktopRoots || options.claudeSource?.desktopRoots, options.automations)
+    : new ThreadAutomations(codexHome, options.automations);
   const catalog = () => automations.enrich(pocketContent.catalog(store.catalog()));
   const notifications = new Notifications(store, desktop, { ...options.notifications, machineId });
   const images = new MessageImages();
@@ -165,7 +168,10 @@ export function makeApp(options = {}) {
   let sourceReady = false, sourceCheckedAt = null;
   function sync() {
     try {
-      const data = pocketContent.source(readSource());
+      const rawSource = isClaude && typeof desktop.mergePendingCreateThreads === "function"
+        ? desktop.mergePendingCreateThreads(readSource())
+        : readSource();
+      const data = pocketContent.source(rawSource);
       store.sync(data);
       sourceReady = true; sourceCheckedAt = Date.now();
       return data.sourceInfo;

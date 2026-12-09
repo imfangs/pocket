@@ -248,6 +248,75 @@ function claudeQuestionKey(sessionId, turnId, toolUseId, index) {
     .digest("hex");
 }
 
+const IGNORED_ACTIVITY_TOOLS = new Set(["mcp__ccd_turn__wrap_up", "AskUserQuestion"]);
+
+function classifyClaudeTool(name, input) {
+  if (typeof name !== "string" || !name || IGNORED_ACTIVITY_TOOLS.has(name)) return null;
+  if (name === "Bash") {
+    const command = typeof input?.command === "string" ? input.command : "";
+    if (/\bgit\s+status\b/.test(command)) return { kind: "command", label: "git-status" };
+    if (/\bgit\s+commit\b/.test(command)) return { kind: "command", label: "git-commit" };
+    if (/\bgit\s+push\b/.test(command)) return { kind: "command", label: "git-publish" };
+    if (/\b(npm|pnpm|yarn)\s+(run\s+)?build\b|\btsc\b|\bvite\s+build\b/.test(command)) return { kind: "command", label: "build" };
+    if (/\b(test|pytest|vitest|jest)\b/.test(command)) return { kind: "command", label: "test" };
+    return { kind: "command", label: "command" };
+  }
+  if (name === "Read") return { kind: "tool", label: "read" };
+  if (name === "Glob" || name === "Grep" || name === "WebSearch" || name === "WebFetch") {
+    return { kind: "tool", label: "search" };
+  }
+  if (name === "Edit" || name === "Write" || name === "NotebookEdit") {
+    return { kind: "file", label: "file" };
+  }
+  if (name === "Agent" || name === "Workflow") {
+    return { kind: "delegation", label: "delegation" };
+  }
+  return { kind: "tool", label: "tool" };
+}
+
+function extractAssistantToolUses(content) {
+  if (!Array.isArray(content)) return [];
+  const tools = [];
+  for (const block of content) {
+    if (!block || typeof block !== "object") continue;
+    if (block.type !== "tool_use" && block.type !== "server_tool_use") continue;
+    const classified = classifyClaudeTool(block.name, block.input);
+    if (!classified) continue;
+    const id = typeof block.id === "string" && block.id.trim() ? block.id.trim() : null;
+    tools.push({ id, kind: classified.kind, label: classified.label });
+  }
+  return tools;
+}
+
+function clampEventTime(value, observedAt) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  const floored = Math.floor(value);
+  if (floored <= 0) return null;
+  return Math.min(floored, observedAt);
+}
+
+function validActivityMessageId(value) {
+  if (typeof value !== "string" || value.length === 0 || value.length > 128) return null;
+  if (/[\x00-\x1f\x7f]/.test(value)) return null;
+  return value;
+}
+
+function parseUsageTotal(usage) {
+  if (!usage || typeof usage !== "object" || Array.isArray(usage)) return null;
+  const field = value => {
+    if (value === undefined || value === null) return 0;
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  };
+  const input = field(usage.input_tokens);
+  const cacheRead = field(usage.cache_read_input_tokens);
+  const cacheCreate = field(usage.cache_creation_input_tokens);
+  const output = field(usage.output_tokens);
+  if (input === null || cacheRead === null || cacheCreate === null || output === null) return null;
+  const total = input + cacheRead + cacheCreate + output;
+  return total > 0 ? total : null;
+}
+
 function extractAssistantText(content) {
   if (typeof content === "string") return { text: content.trim(), hasToolUse: false };
   if (!Array.isArray(content)) return { text: "", hasToolUse: false };
@@ -394,6 +463,13 @@ export function parseClaudeJsonl(rawText, { limit = 80, before = null, sessionId
   let lastTurnStartedAt = null;
   let lastTurnCompletedAt = null;
   let lastTurnFailed = false;
+  const pendingTools = new Map();
+  let toolSeq = 0;
+  let turnLastEventAt = null;
+  let turnLastActionAt = null;
+  let turnLastMessageAt = null;
+  let turnLatestAction = null;
+  let latestUsage = null;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -437,7 +513,12 @@ export function parseClaudeJsonl(rawText, { limit = 80, before = null, sessionId
       if (obj.subtype === "turn_duration" && Number.isFinite(Number(obj.durationMs))) {
         const tid = obj.turnId || currentTurnId;
         if (tid) turnDurations.set(tid, Number(obj.durationMs));
-        if (ts) lastTurnCompletedAt = ts;
+        if (ts) {
+          lastTurnCompletedAt = ts;
+          if (tid && tid === lastTurnId) {
+            turnLastEventAt = turnLastEventAt === null ? ts : Math.max(turnLastEventAt, ts);
+          }
+        }
       }
       continue;
     }
@@ -448,6 +529,20 @@ export function parseClaudeJsonl(rawText, { limit = 80, before = null, sessionId
       const toolResults = extractToolResultMap(obj.message?.content);
       if (toolResults) {
         for (const [toolUseId, result] of toolResults) {
+          const pending = pendingTools.get(toolUseId);
+          if (pending) {
+            pendingTools.delete(toolUseId);
+            if (ts) {
+              turnLastActionAt = turnLastActionAt === null ? ts : Math.max(turnLastActionAt, ts);
+              turnLastEventAt = turnLastEventAt === null ? ts : Math.max(turnLastEventAt, ts);
+              turnLatestAction = {
+                kind: pending.kind,
+                state: result.isError ? "failed" : "completed",
+                at: ts,
+                label: pending.label,
+              };
+            }
+          }
           const group = questionGroupsById.get(toolUseId);
           if (group && group.kind === "ask_user_question" && !group.answered) {
             group.answered = true;
@@ -474,9 +569,14 @@ export function parseClaudeJsonl(rawText, { limit = 80, before = null, sessionId
         `turn-${i}`;
       currentTurnId = turnId;
       lastTurnId = turnId;
-      if (ts) lastTurnStartedAt = ts;
+      lastTurnStartedAt = ts ?? null;
       lastTurnCompletedAt = null;
       lastTurnFailed = false;
+      pendingTools.clear();
+      turnLastEventAt = ts ?? null;
+      turnLastActionAt = null;
+      turnLastMessageAt = null;
+      turnLatestAction = null;
       if (!firstUserText) firstUserText = text;
       const clipped = clipText(text);
       rawMessages.push({
@@ -499,6 +599,7 @@ export function parseClaudeJsonl(rawText, { limit = 80, before = null, sessionId
 
       const extracted = extractAssistantText(obj.message?.content);
       const questionCalls = extractAssistantQuestions(obj.message?.content);
+      const toolUses = extractAssistantToolUses(obj.message?.content);
       const text = extracted.text;
       const hasToolUse = extracted.hasToolUse;
       const turnId = currentTurnId || (typeof obj.uuid === "string" && obj.uuid) || `turn-${i}`;
@@ -516,8 +617,18 @@ export function parseClaudeJsonl(rawText, { limit = 80, before = null, sessionId
         if (failure) failuresByTurn.set(turnId, failure);
         if (!lastTurnId) lastTurnId = turnId;
         lastTurnFailed = true;
-        if (ts) lastTurnCompletedAt = ts;
+        if (ts) {
+          lastTurnCompletedAt = ts;
+          if (turnId === lastTurnId) {
+            turnLastEventAt = turnLastEventAt === null ? ts : Math.max(turnLastEventAt, ts);
+          }
+        }
         continue;
+      }
+
+      const usageTotal = parseUsageTotal(obj.message?.usage);
+      if (usageTotal !== null) {
+        latestUsage = { usedTokens: usageTotal, model: reqModel || msgModel || model };
       }
 
       if (hasToolUse) {
@@ -546,8 +657,9 @@ export function parseClaudeJsonl(rawText, { limit = 80, before = null, sessionId
       if (text) {
         const effectiveHasToolUse = hasToolUse || (apiMsgId !== null && toolUseMessageIds.has(apiMsgId));
         const clipped = clipText(text);
+        const msgId = typeof obj.uuid === "string" && obj.uuid ? obj.uuid : `a-${i}`;
         rawMessages.push({
-          id: typeof obj.uuid === "string" && obj.uuid ? obj.uuid : `a-${i}`,
+          id: msgId,
           role: "assistant",
           text: clipped.text,
           _fullText: text,
@@ -561,6 +673,43 @@ export function parseClaudeJsonl(rawText, { limit = 80, before = null, sessionId
           lastTurnCompletedAt = ts;
         } else if (effectiveHasToolUse) {
           lastTurnCompletedAt = null;
+        }
+        if (turnId === lastTurnId && ts) {
+          turnLastMessageAt = turnLastMessageAt === null ? ts : Math.max(turnLastMessageAt, ts);
+          turnLastEventAt = turnLastEventAt === null ? ts : Math.max(turnLastEventAt, ts);
+          const validMid = validActivityMessageId(msgId);
+          if (validMid) {
+            turnLatestAction = {
+              kind: "message",
+              state: "updated",
+              at: ts,
+              label: "message",
+              messageId: validMid,
+            };
+          }
+        }
+      }
+
+      if (toolUses.length > 0 && turnId === lastTurnId) {
+        for (const tool of toolUses) {
+          if (tool.id) {
+            pendingTools.set(tool.id, {
+              kind: tool.kind,
+              label: tool.label,
+              startedAt: ts ?? null,
+              seq: ++toolSeq,
+            });
+          }
+          if (ts) {
+            turnLastActionAt = turnLastActionAt === null ? ts : Math.max(turnLastActionAt, ts);
+            turnLastEventAt = turnLastEventAt === null ? ts : Math.max(turnLastEventAt, ts);
+            turnLatestAction = {
+              kind: tool.kind,
+              state: "started",
+              at: ts,
+              label: tool.label,
+            };
+          }
         }
       }
 
@@ -730,6 +879,88 @@ export function parseClaudeJsonl(rawText, { limit = 80, before = null, sessionId
     status: turnStatus,
   } : null;
 
+  let activeOperation = null;
+  if (lastTurnId && turnStatus === "inProgress" && pendingTools.size > 0) {
+    let newest = null;
+    for (const op of pendingTools.values()) {
+      if (!newest) {
+        newest = op;
+      } else {
+        const opStart = op.startedAt ?? -1;
+        const newestStart = newest.startedAt ?? -1;
+        if (opStart > newestStart || (opStart === newestStart && op.seq > newest.seq)) {
+          newest = op;
+        }
+      }
+    }
+    if (newest) {
+      activeOperation = {
+        kind: newest.kind,
+        startedAt: clampEventTime(newest.startedAt, observedAt),
+      };
+    }
+  }
+
+  let clampedLatestAction = null;
+  if (turnLatestAction) {
+    const at = clampEventTime(turnLatestAction.at, observedAt);
+    if (at !== null) {
+      if (turnLatestAction.kind === "message") {
+        const mid = validActivityMessageId(turnLatestAction.messageId);
+        if (mid) {
+          clampedLatestAction = {
+            kind: "message",
+            state: "updated",
+            at,
+            label: "message",
+            messageId: mid,
+          };
+        }
+      } else {
+        clampedLatestAction = {
+          kind: turnLatestAction.kind,
+          state: turnLatestAction.state,
+          at,
+          label: turnLatestAction.label,
+        };
+      }
+    }
+  }
+
+  const clampedLastEventAt = clampEventTime(turnLastEventAt, observedAt);
+  const clampedLastActionAt = clampEventTime(turnLastActionAt, observedAt);
+  const clampedLastMessageAt = clampEventTime(turnLastMessageAt, observedAt);
+
+  const runtimeActivity = lastTurnId ? {
+    turnId: lastTurnId,
+    lastEventAt: clampedLastEventAt,
+    lastActionAt: clampedLastActionAt,
+    lastMessageAt: clampedLastMessageAt,
+    activeOperation,
+    ...(clampedLatestAction ? { latestAction: clampedLatestAction } : {}),
+  } : null;
+
+  const clampedTurnStartedAt = clampEventTime(lastTurnStartedAt, observedAt);
+  const recordedTurn = lastTurnId && clampedLastEventAt !== null && clampedLastEventAt > 0 ? {
+    turnId: lastTurnId,
+    status: turnStatus === "inProgress" ? (clampedLatestAction ? "activity" : "started") : turnStatus,
+    at: clampedLastEventAt,
+    ...(clampedTurnStartedAt !== null ? { startedAt: Math.min(clampedTurnStartedAt, clampedLastEventAt) } : {}),
+    ...(turnStatus === "inProgress" && clampedLatestAction ? { action: clampedLatestAction.kind } : {}),
+  } : undefined;
+
+  let contextUsage = null;
+  if (latestUsage && latestUsage.usedTokens > 0) {
+    const contextWindow = (latestUsage.model || model || "").toLowerCase().includes("[1m]") ? 1000000 : 200000;
+    const usedTokens = Math.round(latestUsage.usedTokens);
+    contextUsage = {
+      usedTokens,
+      contextWindow,
+      remainingTokens: Math.max(0, contextWindow - usedTokens),
+      percent: Math.min(100, Math.round((usedTokens / contextWindow) * 1000) / 10),
+    };
+  }
+
   return {
     messages: slice,
     totalMessages: total,
@@ -748,6 +979,9 @@ export function parseClaudeJsonl(rawText, { limit = 80, before = null, sessionId
     lastTimestamp,
     latestAssistant,
     turnTiming,
+    runtimeActivity,
+    ...(recordedTurn ? { recordedTurn } : {}),
+    contextUsage,
     turnFailures: [...failuresByTurn.values()].slice(-30),
     asyncQuestions,
     hasPendingQuestions: asyncQuestions.length > 0,
@@ -781,6 +1015,8 @@ export function readClaudeTranscript(claudeHome, sessionId, { limit = 80, before
       hasMore: false,
       nextBefore: null,
       turnTiming: null,
+      runtimeActivity: null,
+      contextUsage: null,
       turnFailures: [],
       asyncQuestions: [],
       checkedAt: Date.now(),
@@ -801,6 +1037,9 @@ export function readClaudeTranscript(claudeHome, sessionId, { limit = 80, before
     hasMore: parsed.hasMore,
     nextBefore: parsed.nextBefore,
     turnTiming: parsed.turnTiming,
+    runtimeActivity: parsed.runtimeActivity,
+    ...(parsed.recordedTurn ? { recordedTurn: parsed.recordedTurn } : {}),
+    contextUsage: parsed.contextUsage,
     turnFailures: parsed.turnFailures,
     asyncQuestions: parsed.asyncQuestions,
     checkedAt: Date.now(),
@@ -828,6 +1067,7 @@ export class ClaudeHistoryPageReader {
       nextCursor: res.nextBefore,
       page: { kind },
       turnTiming: res.turnTiming,
+      ...(res.recordedTurn ? { recordedTurn: res.recordedTurn } : {}),
       checkedAt: res.checkedAt,
       [POCKET_CONTENT]: res[POCKET_CONTENT],
     };

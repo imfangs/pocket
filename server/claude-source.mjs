@@ -50,8 +50,9 @@ function readDesktopPinnedOrder(desktopRoots) {
   return order;
 }
 
-function scanDesktopSessions(desktopRoots) {
+export function scanDesktopSessions(desktopRoots) {
   const byCliId = new Map();
+  const byLocalId = new Map();
   const deletedCliIds = new Set();
   for (const root of desktopRoots) {
     const base = join(root, "claude-code-sessions");
@@ -78,12 +79,16 @@ function scanDesktopSessions(desktopRoots) {
           try { data = JSON.parse(readFileSync(join(dir, item.name), "utf8")); } catch { continue; }
           const cliId = typeof data?.cliSessionId === "string" ? data.cliSessionId.trim() : "";
           if (!UUID_RE.test(cliId)) continue;
+          const localFromFile = item.name.slice(0, -".json".length);
+          const desktopId = typeof data.sessionId === "string" && data.sessionId.trim() ? data.sessionId.trim() : null;
+          if (desktopId) byLocalId.set(desktopId, cliId);
+          if (localFromFile) byLocalId.set(localFromFile, cliId);
           const prev = byCliId.get(cliId);
           const activity = Number(data.lastActivityAt || data.createdAt || 0);
           if (prev && prev.lastActivityAt > activity) continue;
           byCliId.set(cliId, {
             cliSessionId: cliId,
-            desktopId: typeof data.sessionId === "string" ? data.sessionId : null,
+            desktopId,
             title: typeof data.title === "string" ? data.title.trim() : "",
             cwd: typeof data.cwd === "string" ? data.cwd : (typeof data.originCwd === "string" ? data.originCwd : ""),
             archived: data.isArchived === true,
@@ -99,7 +104,7 @@ function scanDesktopSessions(desktopRoots) {
       }
     }
   }
-  return { byCliId, deletedCliIds };
+  return { byCliId, byLocalId, deletedCliIds };
 }
 
 function scanProjectJsonls(claudeHome) {
@@ -170,7 +175,7 @@ function readJsonlMetadata(jsonl) {
   const cached = getCachedSourceMeta(version);
   if (cached) return { ...cached, stat: jsonl.stat };
   const { raw, stat } = readClaudeJsonlFile(jsonl.path, SOURCE_MAX_JSONL_BYTES);
-  const parsed = parseClaudeJsonl(raw, { limit: 1, sessionId: jsonl.sessionId });
+  const parsed = parseClaudeJsonl(raw, { limit: 1, sessionId: jsonl.id });
   const visibleIncludesLatest = Boolean(
     parsed.latestAssistant && parsed.messages.some(m => m.id === parsed.latestAssistant.id),
   );

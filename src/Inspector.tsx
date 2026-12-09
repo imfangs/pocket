@@ -144,7 +144,7 @@ export default function Inspector(p: Props) {
           {operationStatus}
           {p.operation?.code === "outbox_not_empty" && <button type="button" className="text-button" onClick={() => setInfoOpen(false)}>{t("查看待发消息")}</button>}
           {error && <p className="inline-error" role="alert">{t(error)}</p>}
-          {!isClaude && <ThreadAutomations thread={p.thread} />}
+          <ThreadAutomations thread={p.thread} />
           <UsageFeedback threadId={p.thread.id} pending={p.feedback && !p.feedback.ready}
             onStart={p.feedback?.enabled ? () => { setInfoOpen(false); void p.feedback!.open(p.thread.id); } : undefined} />
           <dl className="conversation-info-details">

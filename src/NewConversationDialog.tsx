@@ -91,6 +91,7 @@ export default function NewConversationDialog({ preferredCwd, initialQuery, init
       const additions = createLocalAttachmentDrafts(files);
       const next = [...attachmentSelection.current, ...additions];
       attachmentSelection.current = next; setAttachments(next); setAttachmentError("");
+      if (next.length && error === "新建 Claude 会话请填写第一句消息") setError("");
     } catch (failure) { setAttachmentError((failure as Error).message); }
   };
   useEffect(() => {
@@ -202,7 +203,7 @@ export default function NewConversationDialog({ preferredCwd, initialQuery, init
         (directory ? projectSelect.current : directorySelect.current)?.focus();
         return;
       }
-      if (isClaude && !query.trim()) {
+      if (isClaude && !query.trim() && !attachments.length) {
         setError("新建 Claude 会话请填写第一句消息");
         queryBox.current?.querySelector("textarea")?.focus();
         return;
@@ -282,7 +283,7 @@ export default function NewConversationDialog({ preferredCwd, initialQuery, init
       <footer>
         {optionsError && <Button type="button" className="secondary" variant="soft" color="gray" disabled={loading || locked} onClick={() => { setError(""); void optionsReader.current?.read(); }}>{loading ? tr("正在读取…") : tr("重新读取目录")}</Button>}
         {activeOperation(operation) && <Button type="button" className="secondary" variant="soft" color="gray" disabled={busy} onClick={onClose}>{tr("返回列表")}</Button>}
-        <Button type="submit" className="primary" disabled={loading || !available || locked || queryTooLong || (isClaude && !query.trim()) || !!attachments.length && !supportsAttachments}>{busy || operation?.status === "pending" ? tr("正在创建…") : loading ? tr("正在准备…") : isClaude || query.trim() || attachments.length ? tr("创建并发送") : tr("创建会话")}</Button>
+        <Button type="submit" className="primary" disabled={loading || !available || locked || queryTooLong || (isClaude && !query.trim() && !attachments.length) || (!!attachments.length && !supportsAttachments)}>{busy || operation?.status === "pending" ? tr("正在创建…") : loading ? tr("正在准备…") : isClaude || query.trim() || attachments.length ? tr("创建并发送") : tr("创建会话")}</Button>
       </footer>
     </form>
   </Modal>;

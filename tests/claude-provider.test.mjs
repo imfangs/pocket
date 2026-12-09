@@ -595,7 +595,7 @@ test('makeApp(provider=claude) serves model/rename contracts, echo binding, two-
   const opts = await fetch(`${base}/api/tasks/create-options`, { headers: auth }).then(r => r.json());
   assert.equal(opts.available, true);
   assert.equal(opts.canCreate, true);
-  assert.equal(opts.supportsInitialAttachments, false);
+  assert.equal(opts.supportsInitialAttachments, true);
   const locA = opts.locations.find(l => l.cwd === f.projA);
   assert.ok(locA);
   assert.equal(locA.id, createHash('sha256').update(`${f.projA}:${locA.projectId}`).digest('hex'));
@@ -1030,5 +1030,150 @@ test('makeApp(provider=claude) supports image/file uploads, --add-dir attachment
   assert.equal(echoed.attachments[0].id, uploadId);
   assert.equal(echoed.attachments[0].name, 'notes.txt');
 });
+
+test('makeApp(provider=claude) exposes contextUsage, live runtimeActivity, scheduled automations, and initial-attachment session creation', async t => {
+  const f = buildFixture(t);
+  // Seed usage + tool activity into SID_IDLE JSONL
+  const usageJsonl = join(f.claudeHome, 'projects/proj-a', `${SID_IDLE}.jsonl`);
+  appendFileSync(usageJsonl, JSON.stringify({
+    type: 'assistant',
+    uuid: 'a-usage-1',
+    timestamp: new Date().toISOString(),
+    requestedModel: 'anthropic/magpie-7786074038[1m]',
+    message: {
+      id: 'm-usage-1',
+      role: 'assistant',
+      usage: { input_tokens: 5000, cache_read_input_tokens: 95000, cache_creation_input_tokens: 0, output_tokens: 1000 },
+      content: [{ type: 'text', text: '带用量统计的最终回复。' }],
+    },
+  }) + '\n');
+
+  // Seed a Claude scheduled task bound to local_idle
+  const skillFile = join(f.desktopRoot, 'task-prompt.md');
+  writeFileSync(skillFile, '---\nname: daily-check\n---\n每天早上巡检项目健康并汇报。\n');
+  writeFileSync(join(f.desktopRoot, 'claude-code-sessions/org-1/profile-1/scheduled-tasks.json'), JSON.stringify({
+    scheduledTasks: [
+      {
+        id: 'daily-check',
+        displayName: '每日巡检',
+        cronExpression: '30 8 * * *',
+        enabled: true,
+        filePath: skillFile,
+        cwd: f.projA,
+        notifySessionId: 'local_idle',
+      },
+    ],
+  }));
+
+  const createDispatches = [];
+  const app = makeApp({
+    provider: 'claude',
+    dataDir: f.dataDir,
+    claudeHome: f.claudeHome,
+    machineId: 'ged-claude',
+    claudeSource: { desktopRoots: [f.desktopRoot], checkPid: () => true },
+    claude: {
+      desktopRoots: [f.desktopRoot],
+      checkPid: () => true,
+      claudeBin: '/fake/claude',
+      runner: async ({ args, onStarted, onActivity }) => {
+        const prompt = args.at(-1);
+        const sessionIdx = args.indexOf('--session-id');
+        const createdSid = sessionIdx >= 0 ? args[sessionIdx + 1] : null;
+        createDispatches.push({ args, prompt, createdSid, hasAddDir: args.includes('--add-dir') });
+        const tid = randomUUID();
+        onStarted?.({ turnId: tid, sessionId: createdSid || SID_IDLE });
+        onActivity?.({ type: 'tool_use', toolName: 'Read', toolUseId: 'tu-img', input: { file_path: '/tmp/a.txt' }, at: Date.now() });
+        await new Promise(resolve => setTimeout(resolve, 25));
+        onActivity?.({ type: 'tool_result', toolUseId: 'tu-img', isError: false, at: Date.now() });
+        if (createdSid) {
+          writeFileSync(join(f.claudeHome, 'projects/proj-a', `${createdSid}.jsonl`), [
+            JSON.stringify({ type: 'user', uuid: 'u-init', promptId: tid, cwd: f.projA, timestamp: new Date().toISOString(), message: { role: 'user', content: prompt } }),
+            JSON.stringify({ type: 'assistant', uuid: 'a-init', timestamp: new Date().toISOString(), message: { id: 'm-init', role: 'assistant', content: [{ type: 'text', text: '新会话已读到首条附件。' }] } }),
+          ].join('\n') + '\n');
+        }
+        return { ok: true, sessionId: createdSid || SID_IDLE, turnId: tid, resultText: 'done' };
+      },
+    },
+  });
+  await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    app.server.closeAllConnections();
+    await new Promise(resolve => app.server.close(resolve));
+  });
+  const base = `http://127.0.0.1:${app.server.address().port}`;
+  const auth = { Authorization: `Bearer ${app.auth.localToken}` };
+  const catalog = await fetch(`${base}/api/catalog`, { headers: auth }).then(r => r.json());
+  const writes = { ...auth, Origin: base, 'Content-Type': 'application/json', 'X-Navigator-Token': catalog.csrfToken };
+
+  // 1. Automations summary on catalog + details endpoint
+  const idleRow = catalog.threads.find(item => item.id === SID_IDLE);
+  assert.deepEqual(idleRow.automationSummary, { count: 1, activeCount: 1, pausedCount: 0, stale: false });
+  const autoDetails = await fetch(`${base}/api/tasks/${SID_IDLE}/automations`, { headers: auth }).then(r => r.json());
+  assert.equal(autoDetails.available, true);
+  assert.equal(autoDetails.automations.length, 1);
+  assert.equal(autoDetails.automations[0].name, '每日巡检');
+  assert.equal(autoDetails.automations[0].scheduleLabel, '每天 08:30');
+  assert.equal(autoDetails.automations[0].status, 'ACTIVE');
+  assert.match(autoDetails.automations[0].prompt, /每天早上巡检项目健康/);
+
+  // 2. Context usage & recordedTurn/runtimeActivity on history
+  const hist = await fetch(`${base}/api/tasks/${SID_IDLE}/history`, { headers: auth }).then(r => r.json());
+  assert.equal(hist.contextUsage.usedTokens, 101000);
+  assert.equal(hist.contextUsage.contextWindow, 1000000);
+  assert.equal(hist.contextUsage.percent, 10.1);
+  assert.ok(hist.runtimeActivity && hist.runtimeActivity.turnId);
+  assert.ok(hist.recordedTurn && hist.recordedTurn.turnId);
+
+  // 3. Create new Claude conversation with initial attachment (attachment-only, empty initialQuery)
+  const opts = await fetch(`${base}/api/tasks/create-options`, { headers: auth }).then(r => r.json());
+  const locA = opts.locations.find(l => l.cwd === f.projA);
+  const createReqId = randomUUID();
+  const fileId = randomUUID();
+  const payloadBytes = Buffer.from('initial claude file content\n');
+  const fileSha = createHash('sha256').update(payloadBytes).digest('hex');
+
+  const createRes = await fetch(`${base}/api/tasks`, {
+    method: 'POST',
+    headers: writes,
+    body: JSON.stringify({
+      requestId: createReqId,
+      locationId: locA.id,
+      initialQuery: '',
+      initialAttachmentUploads: [{ id: fileId, name: 'brief.txt', size: payloadBytes.length, mime: 'text/plain', sourceSha256: fileSha }],
+    }),
+  });
+  assert.equal(createRes.status, 200);
+  const createdOp = await createRes.json();
+  assert.equal(createdOp.status, 'succeeded');
+  assert.equal(createdOp.creationStatus, 'created');
+  assert.ok(createdOp.threadId);
+  assert.ok(createdOp.initialMessage?.requestId);
+  assert.equal(createdOp.initialMessage.uploadProgress.total, 1);
+  assert.equal(createdOp.initialMessage.uploadProgress.uploaded, 0);
+
+  // Upload the reserved initial attachment -> triggers automatic --session-id dispatch
+  const putRes = await fetch(`${base}/api/tasks/${createdOp.threadId}/attachments/${fileId}?name=brief.txt&requestId=${createdOp.initialMessage.requestId}`, {
+    method: 'PUT',
+    headers: { ...auth, Origin: base, 'Content-Type': 'text/plain', 'X-Navigator-Token': catalog.csrfToken },
+    body: payloadBytes,
+  });
+  assert.equal(putRes.status, 200);
+
+  for (let i = 0; i < 40 && createDispatches.length === 0; i++) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.equal(createDispatches.length, 1);
+  assert.equal(createDispatches[0].createdSid, createdOp.threadId);
+  assert.equal(createDispatches[0].hasAddDir, true);
+  assert.match(createDispatches[0].prompt, /## brief\.txt:/);
+
+  // Wait for turn completion and verify history restores the clean attachment card
+  await new Promise(resolve => setTimeout(resolve, 60));
+  const newHist = await fetch(`${base}/api/tasks/${createdOp.threadId}/history`, { headers: auth }).then(r => r.json());
+  assert.equal(newHist.messages.some(m => m.attachments?.some(a => a.name === 'brief.txt')), true);
+  assert.equal(newHist.messages.some(m => m.text.includes('新会话已读到首条附件。')), true);
+});
+
 
 
