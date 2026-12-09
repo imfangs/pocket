@@ -69,9 +69,10 @@ function ModelSettingsSession({ thread, disabled = false, onConnect, onActivity,
     : summary ? modelSummaryPresentation(summary) : modelPresentation(null, thread.savedModelSettings);
   const editable = source?.source === "desktop" && source.canChange && !!source.revision && !disabled && !thread.archived && !thread.missing;
   const changed = editing && !unresolved && !!source?.current && (model !== source.current.model || effort !== source.current.effort);
-  const selected = source?.models.find(value => value.id === model);
+  const models = source?.models ?? [];
+  const selected = models.find(value => value.id === model);
   const waiting = loading || connecting || checking || submitting;
-  const request = source ? modelSettingsRequest(source, model, effort, "preview") : null;
+  const request = source && models.length ? modelSettingsRequest({ ...source, models }, model, effort, "preview") : null;
   useReloadGuard(() => submitting ? "正在保存模型设置，请稍后更新。" : unresolved ? "模型设置结果尚未确认，请先核对。" : changed ? "模型设置还有未保存的修改。" : null);
 
   const accept = (incoming: ModelOperation, cacheTicket?: ThreadInfoTicket): boolean => {
@@ -282,7 +283,7 @@ function ModelSettingsSession({ thread, disabled = false, onConnect, onActivity,
   const clearResult = () => { operationRef.current = undefined; setOperation(undefined); setError(""); };
   const status = connecting ? "正在连接…" : checking ? "正在核对设置…" : loading ? "正在读取设置…"
     : unresolved || operation ? modelOperationText(operation) : !editable ? modelSourceHint(source) : "思考强度修改后，对后续消息生效。";
-  const displayModels = source?.source === "desktop" ? source.models : summary?.models;
+  const displayModels = source?.source === "desktop" ? models : summary?.models;
   const modelLabel = !presentation.value || !presentation.value.model && !presentation.value.effort ? t("暂未读取")
     : `${presentation.value.model ? modelName(presentation.value.model, displayModels) : t("模型未提供")}${presentation.value.effort ? ` · ${effortName(presentation.value.effort)}` : ""}`;
   return <section className="thread-model-settings" aria-label={t("模型设置")}>
@@ -293,11 +294,11 @@ function ModelSettingsSession({ thread, disabled = false, onConnect, onActivity,
         disabled={disabled || loading || thread.archived || thread.missing} onClick={() => void beginEdit()}>{t("修改")}</Button>}
     </div>
     {editing && <form id={editorId} className="thread-model-editor" onSubmit={event => void submit(event)}>
-      {source?.canChangeModel !== false && source?.source === "desktop" && source.models.length > 1 ? <label htmlFor={modelId}>
+      {source?.canChangeModel !== false && source?.source === "desktop" && models.length > 1 ? <label htmlFor={modelId}>
         <span>{t("模型")}</span><select id={modelId} value={model} disabled={!editable || waiting || unresolved} aria-describedby={statusId}
-          onChange={event => { const next = event.target.value; setModel(next); setEffort(effortForModel(source.models.find(value => value.id === next), effort)); clearResult(); }}>
-          {!source.models.some(value => value.id === model) && <option value={model}>{modelName(model)}</option>}
-          {source.models.map(value => <option key={value.id} value={value.id}>{modelName(value.id, source.models)}</option>)}
+          onChange={event => { const next = event.target.value; setModel(next); setEffort(effortForModel(models.find(value => value.id === next), effort)); clearResult(); }}>
+          {!models.some(value => value.id === model) && <option value={model}>{modelName(model)}</option>}
+          {models.map(value => <option key={value.id} value={value.id}>{modelName(value.id, models)}</option>)}
         </select>
       </label> : null}
       {selected && <label htmlFor={effortId}><span>{t("思考强度")}</span><select id={effortId} value={effort} disabled={!editable || waiting || unresolved} aria-describedby={statusId}

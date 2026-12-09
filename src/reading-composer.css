@@ -39,7 +39,7 @@
 
 /* Long recovery actions must not push the first touch target off a small
    phone. Preserve the labels and target heights before allowing a new row. */
-@media (max-width: 360px) and (hover: none) and (pointer: coarse) {
+@media (max-width: 430px) and (hover: none) and (pointer: coarse) {
   .conversation-composer:not(.is-compact) .composer-actions {
     gap: 4px;
     padding-inline: 0;

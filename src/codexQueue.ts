@@ -229,8 +229,8 @@ function createQueueView(threadId: string, scope: string, trustedReadingScope?: 
     claimVerifiedDraft(requestId: string, consume: () => void) { drafts.set(requestId, consume); },
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     async discover(eligible: boolean, signal: AbortSignal): Promise<Discovery> {
-      available = false; canWithdrawOwnQueued = false; canSendAndOpen = canSendAttachments = canReserveNativeAttachments = false; maxNativeImageBytes = 0; discovery = "checking"; emit();
-      if (!eligible && !rows.size) { discovery = "unavailable"; emit(); return discovery; }
+      available = false; canSendAndOpen = canSendAttachments = canReserveNativeAttachments = false; maxNativeImageBytes = 0; discovery = "checking"; emit();
+      if (!eligible && !rows.size) { canWithdrawOwnQueued = false; withdrawable.clear(); discovery = "unavailable"; emit(); return discovery; }
       const seen = new Map(revisions);
       try {
         const result = await api<{ available: boolean; canWithdrawOwnQueued?: boolean; canSendAndOpen?: boolean; canSendAttachments?: boolean;
@@ -239,19 +239,57 @@ function createQueueView(threadId: string, scope: string, trustedReadingScope?: 
         if (typeof result?.available !== "boolean" || !Array.isArray(result.items) || !result.items.every(validReceipt)) throw Error();
         available = eligible && result.available && !!globalThis.crypto?.subtle;
         canWithdrawOwnQueued = available && result.canWithdrawOwnQueued === true;
-        withdrawable.clear();
+        if (!canWithdrawOwnQueued) withdrawable.clear();
         canSendAndOpen = available && result.canSendAndOpen === true;
         maxNativeImageBytes = Number.isSafeInteger(result.maxNativeImageBytes) && result.maxNativeImageBytes! > 0 ? result.maxNativeImageBytes! : 0;
         canSendAttachments = canSendAndOpen && result.canSendAttachments === true && maxNativeImageBytes > 0;
         canReserveNativeAttachments = canSendAttachments && result.canReserveNativeAttachments === true;
         discovery = available ? "ready" : "unavailable";
+        const refreshed = new Set<string>();
         for (const row of result.items) {
-          if (signal.aborted || busy.has(row.requestId) || revisions.get(row.requestId) !== seen.get(row.requestId) || !await adopt(row,signal)) continue;
+          if (signal.aborted) return discovery;
+          const id = row.requestId;
+          if (busy.has(id) || revisions.get(id) !== seen.get(id)) {
+            refreshed.add(id);
+            if (canWithdrawOwnQueued) {
+              const current = rows.get(id);
+              if (current) setWithdrawalRevision(current);
+              else withdrawable.delete(id);
+            }
+            continue;
+          }
+          if (!await adopt(row, signal)) {
+            if (signal.aborted) return discovery;
+            if (busy.has(id) || revisions.get(id) !== seen.get(id)) {
+              refreshed.add(id);
+              if (canWithdrawOwnQueued) {
+                const current = rows.get(id);
+                if (current) setWithdrawalRevision(current);
+                else withdrawable.delete(id);
+              }
+            } else {
+              withdrawable.delete(id);
+            }
+            continue;
+          }
+          refreshed.add(id);
           setWithdrawalRevision(row);
+        }
+        if (canWithdrawOwnQueued) {
+          for (const current of rows.values()) {
+            const id = current.requestId;
+            if (!refreshed.has(id) && (busy.has(id) || revisions.get(id) !== seen.get(id))) {
+              refreshed.add(id);
+              setWithdrawalRevision(current);
+            }
+          }
+          for (const id of [...withdrawable.keys()]) {
+            if (!refreshed.has(id)) withdrawable.delete(id);
+          }
         }
       } catch (error) {
         if (signal.aborted) return discovery;
-        available = false; canWithdrawOwnQueued = false; canSendAndOpen = canSendAttachments = canReserveNativeAttachments = false;
+        available = false; canWithdrawOwnQueued = false; withdrawable.clear(); canSendAndOpen = canSendAttachments = canReserveNativeAttachments = false;
         discovery = (error as { status?: number })?.status === 404 ? "unsupported" : "failed";
       }
       emit(); return discovery;

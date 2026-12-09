@@ -1,10 +1,34 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
-import { POCKET_CONTENT } from "./pocket-content.mjs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, join, sep } from "node:path";
+import { DESKTOP_READ, POCKET_CONTENT, contentFileVersion } from "./pocket-content.mjs";
 import { defaultDesktopRoots, isProcessAlive, readLiveClaudeSessions, UUID_RE } from "./claude-runtime.mjs";
-import { claudeContentEvidence, hashClaudePath, parseClaudeJsonl } from "./claude-history.mjs";
+import {
+  claudeContentEvidence,
+  hashClaudePath,
+  parseClaudeJsonl,
+  readClaudeJsonlFile,
+} from "./claude-history.mjs";
 
 const reasoningEfforts = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
+const SOURCE_META_CACHE_MAX = 512;
+const SOURCE_MAX_JSONL_BYTES = 64 * 1024 * 1024;
+const sourceMetaCache = new Map();
+
+function getCachedSourceMeta(fileVersion) {
+  const hit = sourceMetaCache.get(fileVersion);
+  if (!hit) return null;
+  sourceMetaCache.delete(fileVersion);
+  sourceMetaCache.set(fileVersion, hit);
+  return hit;
+}
+
+function setCachedSourceMeta(fileVersion, entry) {
+  sourceMetaCache.delete(fileVersion);
+  sourceMetaCache.set(fileVersion, entry);
+  while (sourceMetaCache.size > SOURCE_META_CACHE_MAX) {
+    sourceMetaCache.delete(sourceMetaCache.keys().next().value);
+  }
+}
 
 function scanDesktopSessions(desktopRoots) {
   const byCliId = new Map();
@@ -61,22 +85,28 @@ function scanProjectJsonls(claudeHome) {
   const projectsDir = join(claudeHome, "projects");
   const byId = new Map();
   if (!existsSync(projectsDir)) return byId;
+  let realProjectsDir;
+  try { realProjectsDir = realpathSync(projectsDir); } catch { return byId; }
   let dirs;
-  try { dirs = readdirSync(projectsDir, { withFileTypes: true }); } catch { return byId; }
+  try { dirs = readdirSync(realProjectsDir, { withFileTypes: true }); } catch { return byId; }
   for (const dir of dirs) {
     if (!dir.isDirectory()) continue;
-    const fullDir = join(projectsDir, dir.name);
+    const fullDir = join(realProjectsDir, dir.name);
     let files;
     try { files = readdirSync(fullDir, { withFileTypes: true }); } catch { continue; }
     for (const file of files) {
       if (!file.isFile() || !file.name.endsWith(".jsonl")) continue;
       const id = file.name.slice(0, -".jsonl".length);
       if (!UUID_RE.test(id)) continue;
-      const path = join(fullDir, file.name);
+      const candidate = join(fullDir, file.name);
       try {
-        const stat = statSync(path, { bigint: true });
+        const realPath = realpathSync(candidate);
+        if (!realPath.startsWith(realProjectsDir + sep)) continue;
+        const stat = statSync(realPath, { bigint: true });
         if (!stat.isFile()) continue;
-        byId.set(id, { id, path, stat, projectFolder: dir.name });
+        const prev = byId.get(id);
+        if (prev && prev.stat.mtimeNs >= stat.mtimeNs) continue;
+        byId.set(id, { id, path: realPath, stat, projectFolder: dir.name });
       } catch { /* ignore */ }
     }
   }
@@ -107,10 +137,41 @@ function buildProjectMap(cwds) {
 }
 
 function savedModelSettings(model, effort) {
-  const m = typeof model === "string" && model.length <= 120 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(model) && model.trim()
-    ? model.trim() : null;
+  const rawModel = typeof model === "string" && model.length <= 120 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(model)
+    ? model.trim() : "";
+  const m = rawModel && !rawModel.startsWith("<") ? rawModel : null;
   const e = typeof effort === "string" && reasoningEfforts.has(effort.toLowerCase()) ? effort.toLowerCase() : null;
   return m || e ? { model: m, effort: e } : null;
+}
+
+function readJsonlMetadata(jsonl) {
+  const version = contentFileVersion(jsonl.stat);
+  const cached = getCachedSourceMeta(version);
+  if (cached) return { ...cached, stat: jsonl.stat };
+  const { raw, stat } = readClaudeJsonlFile(jsonl.path, SOURCE_MAX_JSONL_BYTES);
+  const parsed = parseClaudeJsonl(raw, { limit: 1 });
+  const visibleIncludesLatest = Boolean(
+    parsed.latestAssistant && parsed.messages.some(m => m.id === parsed.latestAssistant.id),
+  );
+  const entry = {
+    totalMessages: parsed.totalMessages,
+    customTitle: parsed.customTitle,
+    aiTitle: parsed.aiTitle,
+    agentName: parsed.agentName,
+    lastPrompt: parsed.lastPrompt,
+    firstUserText: parsed.firstUserText,
+    cwd: parsed.cwd,
+    gitBranch: parsed.gitBranch,
+    model: parsed.model,
+    effort: parsed.effort,
+    firstTimestamp: parsed.firstTimestamp,
+    lastTimestamp: parsed.lastTimestamp,
+    latestAssistant: parsed.latestAssistant,
+    visibleIncludesLatest,
+    turnStatus: parsed.turnTiming?.status || "completed",
+  };
+  setCachedSourceMeta(contentFileVersion(stat), entry);
+  return { ...entry, stat };
 }
 
 export function readClaudeSource({
@@ -134,11 +195,15 @@ export function readClaudeSource({
 
     let parsed = null;
     let pocketContent = { known: false };
-    if (jsonl && Number(jsonl.stat.size) <= 64 * 1024 * 1024) {
+    const isBusy = live?.status === "busy";
+    if (jsonl && Number(jsonl.stat.size) <= SOURCE_MAX_JSONL_BYTES) {
       try {
-        const raw = readFileSync(jsonl.path, "utf8");
-        parsed = parseClaudeJsonl(raw, { limit: 1 });
-        pocketContent = claudeContentEvidence(jsonl.path, jsonl.stat, parsed.latestAssistant);
+        parsed = readJsonlMetadata(jsonl);
+        const turnState = isBusy || parsed.turnStatus === "inProgress" ? "running" : "ended";
+        pocketContent = claudeContentEvidence(jsonl.path, parsed.stat, parsed.latestAssistant, {
+          visibleIncludesLatest: parsed.visibleIncludesLatest,
+          turnState,
+        });
       } catch {
         parsed = null;
       }
@@ -151,6 +216,7 @@ export function readClaudeSource({
     const titleRaw =
       desktop?.title ||
       parsed?.customTitle ||
+      parsed?.aiTitle ||
       live?.name ||
       parsed?.agentName ||
       parsed?.lastPrompt ||
@@ -168,10 +234,16 @@ export function readClaudeSource({
     );
     const lastMessageAt = parsed?.lastTimestamp || desktop?.lastActivityAt || mtimeMs || updatedAt;
     const archived = desktop?.archived === true;
-    const isBusy = live?.status === "busy";
     const hasUnreadTurn = !archived && !isBusy && (
       desktop?.needsAction === true ||
       (desktop?.lastActivityAt && desktop?.lastFocusedAt && desktop.lastActivityAt > desktop.lastFocusedAt + 1000)
+    );
+    const desktopRead = Boolean(
+      !isBusy &&
+      desktop &&
+      desktop.lastActivityAt &&
+      desktop.lastFocusedAt &&
+      desktop.lastFocusedAt >= desktop.lastActivityAt,
     );
     const modelSettings = savedModelSettings(desktop?.model || parsed?.model, parsed?.effort);
 
@@ -189,11 +261,12 @@ export function readClaudeSource({
       savedModelSettings: modelSettings,
       source: live?.entrypoint || (desktop ? "claude-desktop" : "claude-cli"),
       [POCKET_CONTENT]: pocketContent,
+      ...(desktopRead ? { [DESKTOP_READ]: true } : {}),
     });
   }
 
   rawItems.sort((a, b) => b.updatedAt - a.updatedAt);
-  const projectMap = buildProjectMap(rawItems.map(item => item.cwd));
+  const projectMap = buildProjectMap(rawItems.filter(item => !item.archived).map(item => item.cwd));
   const projects = [...projectMap.values()];
 
   const threads = rawItems.map(item => {
@@ -218,6 +291,7 @@ export function readClaudeSource({
       needsInput: item.needsInput,
       ...(item.savedModelSettings ? { savedModelSettings: item.savedModelSettings } : {}),
       [POCKET_CONTENT]: item[POCKET_CONTENT],
+      ...(item[DESKTOP_READ] ? { [DESKTOP_READ]: true } : {}),
     };
   });
 

@@ -207,7 +207,7 @@ test('missing or malformed pre-submission history leaves the request unclaimed',
   snapshot = { state:'available', baseline:{ anchors:[], atStart:false } };
   assert.equal((await f.post(req)).status, 409);
   assert.equal((await f.get('codex-queue/' + req.requestId)).status, 404);
-  assert.deepEqual(calls, ['probe','baseline','baseline']);
+  assert.deepEqual(calls, ['probe','baseline','probe','baseline']);
   snapshot = { state:'available', baseline:{ anchors:[], atStart:true } };
   assert.equal((await (await f.post(req)).json()).status, 'rejected');
   assert.deepEqual(await (await f.post(req)).json(), { ...req, status:'rejected', text:'' });

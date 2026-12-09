@@ -25,7 +25,7 @@ export default function RenameThreadDialog({ thread, onClose, onSaved }: {
   const inputId = useId(), statusId = useId(), errorId = useId();
   saved.current = onSaved;
   const unresolved = renameUnresolved(operation), dirty = !unresolved && name !== baseline;
-  const nameDisabled = loading || submitting || unresolved || source?.canRename === false;
+  const nameDisabled = loading || submitting || unresolved || (source !== null && !source.canRename);
   useReloadGuard(() => submitting ? "正在提交新名称，请稍后更新。" : dirty ? "会话名称还有未保存的修改。" : null);
   const editName = (value: string) => {
     setName(value);
@@ -49,7 +49,8 @@ export default function RenameThreadDialog({ thread, onClose, onSaved }: {
     try {
       const next = await api<RenameSource>(`/api/tasks/${thread.id}/name`, "GET", undefined, { signal: AbortSignal.timeout(15000) });
       if (!alive.current) return;
-      setSource(next); setBaseline(next.title);
+      const nextTitle = next.title ?? thread.title;
+      setSource(next); setBaseline(nextTitle);
       const recovered = next.operation?.threadId === thread.id ? next.operation : undefined;
       operationRef.current = recovered ? undefined : retainedReceipt;
       setOperation(operationRef.current);
@@ -59,7 +60,7 @@ export default function RenameThreadDialog({ thread, onClose, onSaved }: {
       if (recovered) {
         setName(recovered.name);
         accept(recovered);
-      } else if (!preserveInput) setName(next.title);
+      } else if (!preserveInput) setName(nextTitle);
     } catch (failure) {
       if (alive.current) setError((failure as Error).message);
     } finally {
@@ -116,7 +117,7 @@ export default function RenameThreadDialog({ thread, onClose, onSaved }: {
     const validation = renameNameError(name);
     if (validation) { setError(validation); nameInput.current?.focus(); return; }
     const nextName = name.trim();
-    if (nextName === source.title) return;
+    if (nextName === (source.title ?? thread.title)) return;
     const pending: RenameOperation = { requestId: crypto.randomUUID(), threadId: thread.id, name: nextName, status: "pending" };
     operationRef.current = pending; setOperation(pending);
     inFlight.current = true; setSubmitting(true); setError("");
@@ -168,7 +169,7 @@ export default function RenameThreadDialog({ thread, onClose, onSaved }: {
           <Button type="button" className="secondary" variant="soft" color="gray" disabled={busy || submitting} onClick={() => void check()}>{busy ? tr("正在核对…") : tr("核对结果")}</Button>
         </> : <>
           {(!source || !source.canRename) && <Button type="button" className="secondary" variant="soft" color="gray" disabled={loading} onClick={() => void readSource(true)}>{tr("重新读取")}</Button>}
-          <Button type="submit" className="primary" disabled={loading || submitting || !source?.canRename || !name.trim() || name.trim() === source.title}>{tr("保存名称")}</Button>
+          <Button type="submit" className="primary" disabled={loading || submitting || !source?.canRename || !name.trim() || name.trim() === (source.title ?? thread.title)}>{tr("保存名称")}</Button>
         </>}
       </footer>
     </form>

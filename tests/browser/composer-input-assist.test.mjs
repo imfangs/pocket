@@ -268,3 +268,172 @@ for (const engine of engines) for (const locale of ['zh-CN', 'en-US']) {
     },
   }));
 }
+
+for (const engine of engines) {
+  test(`${engine} en-US @ 375px & 320px: expanded composer actions have no overflow or button overlap`, { timeout: 30000 }, () => runScenario({
+    engine,
+    name: 'en-US narrow viewport composer actions geometry without overflow or overlap',
+    create: () => createHarness(engine, { width: 375, locale: 'en-US' }),
+    record: () => {},
+    run: async h => {
+      const now = Date.now();
+      h.patchHistory(ids.regular, {
+        source: 'rollout',
+        runtime: 'unavailable',
+        canSend: false,
+        canAttemptSend: false,
+        canCompact: true,
+        contextUsage: { usedTokens: 42000, contextWindow: 100000, remainingTokens: 58000, percent: 42 },
+        compactionRequest: { requestId: 'comp-check-1', status: 'unknown' },
+        connection: { status: 'failed', code: 'desktop_disconnected', checkedAt: now },
+        messages: [
+          { id: 'geo-u1', role: 'user', text: 'Check narrow English layout', turnId: 't1', timestamp: now - 2000 },
+          { id: 'geo-a1', role: 'assistant', phase: 'final_answer', text: 'Checking layout geometry.', turnId: 't1', timestamp: now - 1000 },
+        ],
+      });
+      const page = await h.open();
+      const input = page.locator('.conversation-composer textarea');
+      await input.click();
+      await page.locator('.composer-actions > .composer-recall').waitFor();
+
+      const checkNoOverflowOrOverlap = async viewportWidth => {
+        const geometry = await page.evaluate(maxWidth => {
+          const overflow = document.documentElement.scrollWidth > window.innerWidth;
+          const actions = document.querySelector('.conversation-composer .composer-actions');
+          if (!actions) return { overflow, missing: true };
+          const buttons = [...actions.querySelectorAll('button')].filter(el => {
+            const style = getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            return style.display !== 'none' && style.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+          }).map(el => {
+            const r = el.getBoundingClientRect();
+            return { cls: el.className, x: r.x, y: r.y, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+          });
+          const overlaps = [];
+          for (let i = 0; i < buttons.length; i++) {
+            for (let j = i + 1; j < buttons.length; j++) {
+              const a = buttons[i], b = buttons[j];
+              const ix = Math.min(a.right, b.right) - Math.max(a.x, b.x);
+              const iy = Math.min(a.bottom, b.bottom) - Math.max(a.y, b.y);
+              if (ix > 0.5 && iy > 0.5) overlaps.push({ a: a.cls, b: b.cls, ix, iy });
+            }
+          }
+          const outOfBounds = buttons.filter(b => b.x < -1 || b.right > maxWidth + 1);
+          return { overflow, count: buttons.length, overlaps, outOfBounds, buttons };
+        }, viewportWidth);
+        assert.equal(geometry.missing, undefined);
+        assert.equal(geometry.overflow, false, JSON.stringify(geometry));
+        assert.ok(geometry.count >= 4, JSON.stringify(geometry));
+        assert.deepEqual(geometry.overlaps, [], JSON.stringify(geometry));
+        assert.deepEqual(geometry.outOfBounds, [], JSON.stringify(geometry));
+      };
+
+      // Check normal + compaction-check + disconnected state at 375px.
+      await checkNoOverflowOrOverlap(375);
+      // Also check with draft text showing "Queue in Pocket" + retry delivery button.
+      await input.fill('Draft text for narrow wrapping');
+      await checkNoOverflowOrOverlap(375);
+
+      // Resize to 320px with empty draft so .attachment-picker and .composer-recall sit side by side.
+      await input.fill('');
+      await page.setViewportSize({ width: 320, height: 844 });
+      await page.locator('.composer-actions > .composer-recall').waitFor();
+      await checkNoOverflowOrOverlap(320);
+    },
+  }));
+
+  test(`${engine}: long quote scrolls textarea to bottom and triple-click last paragraph quotes cleanly without footer or code header text`, { timeout: 30000 }, () => runScenario({
+    engine,
+    name: 'long quote scrollTop and triple-click last paragraph selection quote',
+    create: () => createHarness(engine, { width: 390, locale: 'zh-CN' }),
+    record: () => {},
+    run: async h => {
+      const now = Date.now();
+      const longLines = Array.from({ length: 28 }, (_, i) => `第 ${i + 1} 行长回复内容，用于验证插入长引用后输入框立即滚动到底部。`).join('\n');
+      const codeAndTail = [
+        '```ts',
+        'export const answer = 42;',
+        '```',
+        '',
+        '最后一段结论：保持接口兼容。',
+      ].join('\n');
+
+      h.patchHistory(ids.regular, {
+        messages: [
+          { id: 'lq-u1', role: 'user', text: '请给详细说明', turnId: 't1', timestamp: now - 4000 },
+          { id: 'lq-a1', role: 'assistant', phase: 'final_answer', text: longLines, turnId: 't1', timestamp: now - 3000 },
+          { id: 'lq-u2', role: 'user', text: '再给个代码示例', turnId: 't2', timestamp: now - 2000 },
+          { id: 'lq-a2', role: 'assistant', phase: 'final_answer', text: codeAndTail, turnId: 't2', timestamp: now - 1000 },
+        ],
+      });
+
+      const page = await h.open();
+      const input = page.locator('.conversation-composer textarea');
+
+      // 1. Clicking quote button on the long message scrolls the textarea to the bottom so the caret is in view.
+      await page.locator('article[data-message-id="lq-a1"] .quote-button').click();
+      const scrollState = await input.evaluate(el => ({
+        focused: document.activeElement === el,
+        atEnd: el.selectionStart === el.value.length && el.selectionEnd === el.value.length,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+        scrollTop: el.scrollTop,
+      }));
+      assert.equal(scrollState.focused, true, JSON.stringify(scrollState));
+      assert.equal(scrollState.atEnd, true, JSON.stringify(scrollState));
+      assert.ok(scrollState.scrollHeight > scrollState.clientHeight, JSON.stringify(scrollState));
+      assert.ok(scrollState.scrollTop + scrollState.clientHeight >= scrollState.scrollHeight - 2, JSON.stringify(scrollState));
+
+      // 2. Code block header is non-selectable.
+      const headerUserSelect = await page.locator('article[data-message-id="lq-a2"] .code-block-header').evaluate(el => {
+        const s = getComputedStyle(el);
+        return s.userSelect || s.webkitUserSelect;
+      });
+      assert.equal(headerUserSelect, 'none');
+
+      // 3. Simulate triple-click on the last paragraph where range.endContainer lands on .message-footer with endOffset === 0.
+      await input.fill('');
+      await page.evaluate(() => {
+        const article = document.querySelector('article[data-message-id="lq-a2"]');
+        const paragraphs = article.querySelectorAll('.message-markdown p');
+        const lastP = paragraphs[paragraphs.length - 1];
+        const footer = article.querySelector('.message-footer');
+        const range = document.createRange();
+        range.setStart(lastP.firstChild, 0);
+        range.setEnd(footer, 0);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        document.dispatchEvent(new Event('selectionchange'));
+      });
+      const bar = page.locator('.composer-selection-quote');
+      await bar.waitFor();
+      await bar.locator('.composer-selection-quote-action').click();
+      await bar.waitFor({ state: 'detached' });
+      assert.equal(await input.inputValue(), '> 最后一段结论：保持接口兼容。\n\n');
+
+      // 4. Selection spanning from code block across .code-block-header (from code to last paragraph) excludes header/footer labels.
+      await input.fill('');
+      await page.evaluate(() => {
+        const article = document.querySelector('article[data-message-id="lq-a2"]');
+        const code = article.querySelector('pre code');
+        const paragraphs = article.querySelectorAll('.message-markdown p');
+        const lastP = paragraphs[paragraphs.length - 1];
+        const range = document.createRange();
+        range.setStart(code, 0);
+        range.setEnd(lastP.firstChild, lastP.firstChild.nodeValue.length);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        document.dispatchEvent(new Event('selectionchange'));
+      });
+      await bar.waitFor();
+      await bar.locator('.composer-selection-quote-action').click();
+      await bar.waitFor({ state: 'detached' });
+      const quotedCodeAndTail = await input.inputValue();
+      assert.ok(quotedCodeAndTail.includes('export const answer = 42;'), quotedCodeAndTail);
+      assert.ok(quotedCodeAndTail.includes('最后一段结论：保持接口兼容。'), quotedCodeAndTail);
+      assert.ok(!quotedCodeAndTail.includes('复制'), quotedCodeAndTail);
+    },
+  }));
+}

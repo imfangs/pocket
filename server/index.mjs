@@ -3,7 +3,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { resolve, join, extname } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { pipeline } from "node:stream/promises";
 import { NavigatorStore, AppError } from "./store.mjs";
 import { readCodexSource } from "./source.mjs";
@@ -91,7 +91,7 @@ export function makeApp(options = {}) {
     join(homedir(), ".claude");
   const sourceHome = isClaude ? claudeHome : codexHome;
   const auth = new AccessControl(store.directory, store.db, { minimumPassphraseLength: deployment.minimumPassphraseLength });
-  const openThread = options.openThread || (id => openDesktop({ threadId:id }));
+  const openThread = options.openThread || (isClaude ? () => { throw new AppError("Claude 会话请在 Claude 桌面端手动打开", 409); } : (id => openDesktop({ threadId:id })));
   const historyPages = options.historyPages || (isClaude ? new ClaudeHistoryPageReader(claudeHome) : new HistoryPageReader(options.historyPageOptions));
   const desktop = isClaude
     ? new ClaudeDesktopService(store, claudeHome, {
@@ -112,7 +112,8 @@ export function makeApp(options = {}) {
   desktop.officialQueue = officialQueue;
   const unsupportedCoreControl = async () => ({ ok: false, sent: false, status: 'unavailable', code: 'core_operation_unsupported' });
   const readState = new ReadStateService(store, sourceHome, { ...options.readState,
-    ...(modernControl || isClaude ? { write: unsupportedCoreControl } : {}) });
+    ...(modernControl || isClaude ? { write: unsupportedCoreControl } : {}),
+    ...(isClaude && !options.readState?.readSnapshot ? { readSnapshot: () => null } : {}) });
   const pocketContent = new PocketContentService(store, sourceHome, options.pocketContent);
   const feedback = createPocketFeedback({ store, desktop, machineId, config: options.feedbackConfig,
     ...(options.feedbackOptions || {}) });
@@ -143,7 +144,7 @@ export function makeApp(options = {}) {
     ? new ClaudeLifecycleService(store, desktop, sync)
     : new LifecycleService(store, desktop, codexHome, sync, { ...options.lifecycle, officialQueue });
   const rename = isClaude
-    ? new ClaudeRenameService()
+    ? new ClaudeRenameService(store)
     : new RenameService(store, codexHome, sync, {
         ...options.rename, lifecycleBlocked: id => lifecycle.blocked.has(id) || desktop.models.pending(id),
       });
@@ -471,6 +472,7 @@ export function makeApp(options = {}) {
         if (method === "GET" && !uploadId)
           return json(res, 200, desktop.attachments.list(threadId));
         if (method === "PUT" && uploadId) {
+          if (isClaude) throw new AppError("Claude 连接暂不支持上传附件", 409);
           if ([...url.searchParams.keys()].some(key => !["name", "requestId"].includes(key)) || url.searchParams.getAll("name").length !== 1 || url.searchParams.getAll("requestId").length > 1) throw new AppError("附件参数无效");
           if (Number(req.headers["content-length"]) > desktop.attachments.maxBytes) throw new AppError("每个附件最多 20 MiB", 413);
           req.setTimeout(120000, () => req.destroy());
@@ -761,6 +763,11 @@ export function makeApp(options = {}) {
       const message = path.match(/^\/api\/tasks\/([a-f0-9-]{36})\/messages$/i);
       if (message && method === "POST") {
         const input = await body(req, 70000);
+        if (isClaude && input && typeof input === "object" && !Array.isArray(input)) {
+          const requestId = (typeof input.requestId === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(input.requestId)
+            ? input.requestId : randomUUID()).toLowerCase();
+          return await replyToSend(res, message[1], requestId, desktop.send(message[1], { ...input, requestId }));
+        }
         return await replyToSend(res, message[1], input?.requestId, desktop.send(message[1], input));
       }
       const receipt = path.match(
@@ -826,7 +833,10 @@ export function makeApp(options = {}) {
           if (t.sourceExcluded || t.separator || desktop.renamePending?.(t.id))
             throw new AppError("当前无法打开这条会话", 409);
           try { await openThread(t.id); }
-          catch { throw new AppError("Mac 未确认打开这条会话", 503); }
+          catch (err) {
+            if (isClaude && err instanceof AppError) throw err;
+            throw new AppError("Mac 未确认打开这条会话", 503);
+          }
           const thread = store.recordOpen(t.id);
           return json(res, 200, { status: "open_requested", thread, connection: { status: "idle" },
             ...(thread.archived ? { readOnly:true } : {}) });

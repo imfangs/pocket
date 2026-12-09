@@ -247,6 +247,7 @@ export class OfficialQueue {
     if (!capable) throw new AppError('此会话的 Codex 队列当前不可用，消息尚未提交', 409);
     this.requireWritable(id);
     const snapshot = await this.request('baseline', id);
+    if (snapshot?.state === 'unavailable') this.probes.delete(id);
     if (snapshot?.state !== 'available' || !validBaseline(snapshot.baseline)) {
       const claimed = existing();
       if (claimed) return this.receipt(claimed);

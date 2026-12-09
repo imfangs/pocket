@@ -96,6 +96,7 @@ export interface Catalog {
     archived: number;
     total: number;
     scope: string;
+    provider?: "codex" | "claude";
     unread?: { available: boolean; source: string; pending: number };
     pocketRead?: { available: boolean; scope: string };
   } | null;

@@ -1,8 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { chmodSync, existsSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { AppError } from "./store.mjs";
 import { Attachments } from "./attachments.mjs";
+import { normalizeTurnFailures, turnFailureFromError } from "../shared/turn-failure.mjs";
 import {
   defaultDesktopRoots,
   discoverClaudeBinary,
@@ -13,6 +16,32 @@ import {
 import { readClaudeTranscript } from "./claude-history.mjs";
 
 const textHash = text => createHash("sha256").update(String(text)).digest("hex");
+const MAX_STDOUT_LINE_BYTES = 16 * 1024 * 1024;
+const TURN_ID_RE = /^[a-z0-9_-]{1,160}$/i;
+
+function sendSignalToProc(proc, signal) {
+  if (!proc) return;
+  if (Number.isInteger(proc.pid) && proc.pid > 0) {
+    try {
+      process.kill(-proc.pid, signal);
+      return;
+    } catch { /* fall through to direct kill */ }
+  }
+  try { proc.kill(signal); } catch { /* ignore */ }
+}
+
+function terminateProcGroup(proc) {
+  if (!proc) return () => {};
+  sendSignalToProc(proc, "SIGINT");
+  const tTerm = setTimeout(() => sendSignalToProc(proc, "SIGTERM"), 1500);
+  const tKill = setTimeout(() => sendSignalToProc(proc, "SIGKILL"), 3500);
+  tTerm.unref?.();
+  tKill.unref?.();
+  return () => {
+    clearTimeout(tTerm);
+    clearTimeout(tKill);
+  };
+}
 
 function defaultClaudeRunner({
   claudeBin,
@@ -20,21 +49,26 @@ function defaultClaudeRunner({
   args,
   env,
   onSpawn,
+  onStarted,
   timeoutMs = 300000,
 }) {
   return new Promise(resolve => {
     let settled = false;
+    let startedNotified = false;
     let stdoutBuf = "";
+    let droppingOversizedLine = false;
     let stderrTail = "";
     let sessionId = null;
     let turnId = null;
     let resultText = null;
     let isError = false;
     let timedOut = false;
+    let clearKillTimers = () => {};
 
     const proc = spawn(claudeBin, args, {
       cwd,
       env,
+      detached: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
     onSpawn?.(proc);
@@ -43,33 +77,60 @@ function defaultClaudeRunner({
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearKillTimers();
       resolve(payload);
     };
 
     const timer = setTimeout(() => {
       timedOut = true;
-      try { proc.kill("SIGINT"); } catch { /* ignore */ }
-      setTimeout(() => { try { proc.kill("SIGTERM"); } catch { /* ignore */ } }, 1500).unref?.();
+      clearKillTimers = terminateProcGroup(proc);
     }, timeoutMs);
     timer.unref?.();
 
+    const handleStreamLine = line => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("{")) return;
+      try {
+        const ev = JSON.parse(trimmed);
+        if (!ev || typeof ev !== "object") return;
+        if (typeof ev.session_id === "string" && UUID_RE.test(ev.session_id)) sessionId = ev.session_id;
+        if (ev.type === "assistant" && typeof ev.uuid === "string") turnId = ev.uuid;
+        if (ev.type === "system" && typeof ev.uuid === "string" && !turnId) turnId = ev.uuid;
+        if (ev.type === "result") {
+          if (typeof ev.result === "string") resultText = ev.result;
+          if (ev.is_error === true) isError = true;
+          if (typeof ev.uuid === "string" && !turnId) turnId = ev.uuid;
+        }
+        if (!startedNotified && ev.type !== "error" && ev.is_error !== true) {
+          startedNotified = true;
+          if (!turnId) turnId = randomUUID();
+          try { onStarted?.({ sessionId, turnId }); } catch { /* ignore */ }
+        }
+      } catch { /* ignore malformed stream line */ }
+    };
+
     proc.stdout.on("data", chunk => {
-      stdoutBuf += chunk.toString("utf8");
-      const lines = stdoutBuf.split("\n");
-      stdoutBuf = lines.pop() ?? "";
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("{")) continue;
-        try {
-          const ev = JSON.parse(trimmed);
-          if (typeof ev.session_id === "string" && UUID_RE.test(ev.session_id)) sessionId = ev.session_id;
-          if (ev.type === "assistant" && typeof ev.uuid === "string") turnId = ev.uuid;
-          if (ev.type === "result") {
-            if (typeof ev.result === "string") resultText = ev.result;
-            if (ev.is_error === true) isError = true;
-            if (typeof ev.uuid === "string" && !turnId) turnId = ev.uuid;
-          }
-        } catch { /* ignore malformed stream line */ }
+      const text = chunk.toString("utf8");
+      if (droppingOversizedLine) {
+        const nl = text.indexOf("\n");
+        if (nl === -1) return;
+        droppingOversizedLine = false;
+        stdoutBuf = text.slice(nl + 1);
+      } else {
+        stdoutBuf += text;
+      }
+
+      let nl = stdoutBuf.indexOf("\n");
+      while (nl !== -1) {
+        const line = stdoutBuf.slice(0, nl);
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        handleStreamLine(line);
+        nl = stdoutBuf.indexOf("\n");
+      }
+
+      if (Buffer.byteLength(stdoutBuf, "utf8") > MAX_STDOUT_LINE_BYTES) {
+        stdoutBuf = "";
+        droppingOversizedLine = true;
       }
     });
 
@@ -82,17 +143,10 @@ function defaultClaudeRunner({
     });
 
     proc.on("close", (code, signal) => {
-      if (stdoutBuf.trim().startsWith("{")) {
-        try {
-          const ev = JSON.parse(stdoutBuf.trim());
-          if (typeof ev.session_id === "string" && UUID_RE.test(ev.session_id)) sessionId = ev.session_id;
-          if (ev.type === "result") {
-            if (typeof ev.result === "string") resultText = ev.result;
-            if (ev.is_error === true) isError = true;
-          }
-        } catch { /* ignore */ }
+      if (!droppingOversizedLine && stdoutBuf.trim().startsWith("{")) {
+        handleStreamLine(stdoutBuf);
       }
-      if (signal === "SIGINT" || signal === "SIGTERM") {
+      if (signal === "SIGINT" || signal === "SIGTERM" || signal === "SIGKILL") {
         finish({ ok: false, code: timedOut ? "claude_timeout" : "interrupted", sessionId, turnId, resultText });
         return;
       }
@@ -131,6 +185,8 @@ export class ClaudeDesktopService {
     this.sending = new Set();
     this.inFlight = new Map();
     this.stopReceipts = new Map();
+    this.runtimeFailures = new Map();
+    this.closed = false;
     this.store.db.exec(`CREATE TABLE IF NOT EXISTS dispatches(id TEXT PRIMARY KEY,thread_id TEXT NOT NULL,text_hash TEXT NOT NULL,status TEXT NOT NULL,turn_id TEXT,code TEXT,created_at INTEGER NOT NULL,auto_direct INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS outgoing_messages(id TEXT PRIMARY KEY REFERENCES dispatches(id),thread_id TEXT NOT NULL,text TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS claude_dispatches(
@@ -142,10 +198,21 @@ export class ClaudeDesktopService {
       turn_id TEXT,
       code TEXT,
       error TEXT,
+      matched_message_id TEXT,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS claude_dispatches_thread ON claude_dispatches(thread_id, created_at DESC);`);
+    const dispatchColumns = new Set(
+      this.store.db.prepare("PRAGMA table_info(claude_dispatches)").all().map(col => col.name),
+    );
+    if (!dispatchColumns.has("matched_message_id")) {
+      this.store.db.exec("ALTER TABLE claude_dispatches ADD COLUMN matched_message_id TEXT");
+    }
+    // Recover any dispatches left pending from a previous server process.
+    this.store.db.exec(
+      "UPDATE claude_dispatches SET status='unknown', code=COALESCE(code, 'dispatch_interrupted') WHERE status='pending'",
+    );
     this.attachments = new Attachments(store, options.attachmentOptions);
     this.modernControl = null;
     this.officialQueue = null;
@@ -155,10 +222,13 @@ export class ClaudeDesktopService {
         const thread = this.store.thread(id);
         return {
           threadId: id,
-          editable: false,
-          supported: false,
-          savedModelSettings: thread.savedModelSettings || null,
+          source: "saved",
+          current: thread.savedModelSettings || null,
+          revision: null,
+          models: [],
+          canChange: false,
           reason: "Claude 会话模型设置请在 Claude 桌面端调整",
+          checkedAt: Date.now(),
         };
       },
       get: async () => { throw new AppError("Claude 会话暂不支持远程修改模型", 404); },
@@ -167,12 +237,65 @@ export class ClaudeDesktopService {
     };
     this.stops = {
       receipt: (threadId, requestId) => {
-        const key = `${threadId}:${requestId}`;
+        this.store.thread(threadId);
+        const key = `${threadId}:${String(requestId || "").toLowerCase()}`;
         const row = this.stopReceipts.get(key);
-        if (!row) throw new AppError("找不到这条停止记录", 404);
+        if (!row) return { requestId, status: "not_found" };
         return row;
       },
     };
+  }
+
+  recordTurnFailure(threadId, failure) {
+    if (!failure) return;
+    const list = this.runtimeFailures.get(threadId) || [];
+    const next = normalizeTurnFailures([...list, failure]);
+    this.runtimeFailures.set(threadId, next);
+    if (this.runtimeFailures.size > 200) {
+      this.runtimeFailures.delete(this.runtimeFailures.keys().next().value);
+    }
+  }
+
+  attachDispatchEchoes(threadId, messages) {
+    if (!Array.isArray(messages) || messages.length === 0) return messages;
+    const rows = this.store.db.prepare(
+      "SELECT id, text, text_hash, status, created_at, matched_message_id FROM claude_dispatches WHERE thread_id=? ORDER BY created_at ASC, rowid ASC",
+    ).all(threadId);
+    if (!rows.length) return messages;
+
+    const usedMessageIds = new Set();
+    const boundByMessageId = new Map();
+    for (const row of rows) {
+      if (row.matched_message_id) {
+        usedMessageIds.add(row.matched_message_id);
+        boundByMessageId.set(row.matched_message_id, row.id);
+      }
+    }
+
+    const persistMatch = this.store.db.prepare(
+      "UPDATE claude_dispatches SET matched_message_id=? WHERE id=? AND matched_message_id IS NULL",
+    );
+    for (const row of rows) {
+      if (row.matched_message_id || row.status === "rejected") continue;
+      const trimmedDispatchHash = textHash(String(row.text || "").trim());
+      for (const msg of messages) {
+        if (msg.role !== "user" || usedMessageIds.has(msg.id) || msg.clientMessageId) continue;
+        if (typeof msg.timestamp !== "number" || msg.timestamp < row.created_at - 15000) continue;
+        const msgHash = textHash(String(msg.text || "").trim());
+        if (msgHash !== row.text_hash && msgHash !== trimmedDispatchHash) continue;
+        usedMessageIds.add(msg.id);
+        boundByMessageId.set(msg.id, row.id);
+        try { persistMatch.run(msg.id, row.id); } catch { /* ignore */ }
+        break;
+      }
+    }
+
+    if (boundByMessageId.size === 0) return messages;
+    return messages.map(msg =>
+      msg.role === "user" && boundByMessageId.has(msg.id)
+        ? { ...msg, clientMessageId: boundByMessageId.get(msg.id) }
+        : msg,
+    );
   }
 
   transaction(fn) {
@@ -218,25 +341,81 @@ export class ClaudeDesktopService {
 
   async checkActiveTurn(threadId) {
     const flight = this.inFlight.get(threadId);
-    return flight?.turnId || null;
+    if (flight?.turnId) return flight.turnId;
+    const live = readLiveClaudeSessions(this.claudeHome, { checkPid: this.checkPid }).get(threadId);
+    if (live?.status === "busy") {
+      return `claude-live-${live.pid || threadId}`;
+    }
+    return null;
   }
 
   transcript(threadId) {
     this.store.thread(threadId);
-    return readClaudeTranscript(this.claudeHome, threadId);
+    const saved = readClaudeTranscript(this.claudeHome, threadId);
+    return {
+      ...saved,
+      messages: this.attachDispatchEchoes(threadId, saved.messages),
+    };
   }
 
   async history(threadId) {
     const thread = this.store.thread(threadId);
     const saved = readClaudeTranscript(this.claudeHome, threadId);
+    const messages = this.attachDispatchEchoes(threadId, saved.messages);
     const live = readLiveClaudeSessions(this.claudeHome, { checkPid: this.checkPid }).get(threadId);
     const flight = this.inFlight.get(threadId);
     const desktopBusy = !flight && live?.status === "busy";
     const active = Boolean(flight) || desktopBusy;
     const now = Date.now();
 
+    const turnFailures = normalizeTurnFailures([
+      ...(saved.turnFailures || []),
+      ...(this.runtimeFailures.get(threadId) || []),
+    ]);
+
+    const busyTurnId = desktopBusy
+      ? (saved.turnTiming?.turnId || `claude-live-${live?.pid || threadId}`)
+      : null;
+    const activeTurnId = flight?.turnId || busyTurnId || null;
+
+    let turnTiming = saved.turnTiming ? { ...saved.turnTiming, observedAt: now } : null;
+    if (flight) {
+      turnTiming = {
+        turnId: flight.turnId,
+        status: "inProgress",
+        startedAt: flight.startedAt,
+        durationMs: null,
+        observedAt: now,
+      };
+    } else if (desktopBusy) {
+      const startedAt =
+        (saved.turnTiming?.status === "inProgress" && Number.isFinite(saved.turnTiming.startedAt)
+          ? saved.turnTiming.startedAt
+          : null) ||
+        live?.statusUpdatedAt ||
+        live?.startedAt ||
+        now;
+      turnTiming = {
+        turnId: busyTurnId,
+        status: "inProgress",
+        startedAt,
+        durationMs: null,
+        observedAt: now,
+      };
+    } else if (turnTiming && turnFailures.some(f => f.turnId === turnTiming.turnId)) {
+      turnTiming = { ...turnTiming, status: "failed" };
+    }
+
+    const latestTurnId = activeTurnId || turnTiming?.turnId || turnFailures.at(-1)?.turnId || null;
+    const latestTurnStatus = active
+      ? "inProgress"
+      : (turnTiming?.status || (turnFailures.length && turnFailures.at(-1)?.turnId === latestTurnId ? "failed" : "completed"));
+
     return {
       ...saved,
+      messages,
+      turnTiming,
+      turnFailures,
       threadId,
       source: "desktop",
       resumeState: "resumed",
@@ -252,18 +431,20 @@ export class ClaudeDesktopService {
       pendingRequests: [],
       asyncQuestions: [],
       connection: { status: "connected", checkedAt: now },
-      activeTurnId: flight?.turnId || null,
-      latestTurnId: flight?.turnId || saved.turnTiming?.turnId || null,
-      latestTurnStatus: active ? "inProgress" : (saved.turnTiming?.status || "completed"),
+      activeTurnId,
+      latestTurnId,
+      latestTurnStatus,
       checkedAt: now,
     };
   }
 
   getReceipt(threadId, requestId) {
     if (!UUID_RE.test(requestId || "")) return null;
-    const row = this.store.db.prepare("SELECT * FROM claude_dispatches WHERE id=? AND thread_id=?").get(requestId, threadId);
+    const normalizedId = requestId.toLowerCase();
+    const row = this.store.db.prepare("SELECT * FROM claude_dispatches WHERE id=? AND thread_id=?").get(normalizedId, threadId);
     if (!row) return null;
-    const status = row.status === "pending" && !this.inFlight.has(threadId) ? "unknown" : row.status;
+    const inFlightForRow = this.inFlight.get(threadId)?.requestId === row.id;
+    const status = row.status === "pending" && !inFlightForRow ? "unknown" : row.status;
     return {
       requestId: row.id,
       status,
@@ -277,7 +458,7 @@ export class ClaudeDesktopService {
     this.store.thread(threadId);
     if (!UUID_RE.test(requestId || "")) throw new AppError("无效的请求编号", 400);
     const existing = this.getReceipt(threadId, requestId);
-    if (!existing) return { requestId, status: "not_found" };
+    if (!existing) return { requestId: requestId.toLowerCase(), status: "not_found" };
     return existing;
   }
 
@@ -296,27 +477,40 @@ export class ClaudeDesktopService {
     return env;
   }
 
-  buildCliArgs({ sessionId = null, model = null, text }) {
+  prepareCliArgs({ sessionId = null, model = null, text }) {
     const args = ["-p", "--output-format", "stream-json", "--verbose"];
     if (sessionId) args.push("--resume", sessionId);
     const resolvedModel = model || this.defaultModel;
     if (resolvedModel) args.push("--model", resolvedModel);
     if (this.permissionMode) args.push("--permission-mode", this.permissionMode);
+    let settingsFile = null;
     if (this.baseUrl) {
       // Claude Code's ~/.claude/settings.json env block overrides parent process.env.
-      // Pass an inline --settings override so the configured gateway (e.g. 127.0.0.1:3425)
-      // takes precedence while keeping the user's other settings, skills and hooks intact.
-      const envOverride = {
-        ANTHROPIC_BASE_URL: this.baseUrl,
-        ANTHROPIC_AUTH_TOKEN: this.apiKey || "",
-      };
-      args.push("--settings", JSON.stringify({ env: envOverride }));
+      // Write a mode-0600 temp settings file instead of placing secrets in argv.
+      const envOverride = { ANTHROPIC_BASE_URL: this.baseUrl };
+      if (typeof this.apiKey === "string" && this.apiKey.length > 0) {
+        envOverride.ANTHROPIC_AUTH_TOKEN = this.apiKey;
+      }
+      settingsFile = join(tmpdir(), `pocket-claude-settings-${randomUUID()}.json`);
+      writeFileSync(settingsFile, JSON.stringify({ env: envOverride }), { encoding: "utf8", mode: 0o600 });
+      try { chmodSync(settingsFile, 0o600); } catch { /* ignore */ }
+      args.push("--settings", settingsFile);
     }
     if (this.mcpConfig && existsSync(this.mcpConfig)) {
       args.push("--strict-mcp-config", "--mcp-config", this.mcpConfig);
     }
     args.push("--", text);
-    return args;
+    const cleanup = () => {
+      if (!settingsFile) return;
+      const target = settingsFile;
+      settingsFile = null;
+      try { rmSync(target, { force: true }); } catch { /* ignore */ }
+    };
+    return { args, cleanup };
+  }
+
+  buildCliArgs(opts) {
+    return this.prepareCliArgs(opts).args;
   }
 
   async send(threadId, input) {
@@ -324,8 +518,8 @@ export class ClaudeDesktopService {
     if (!input || typeof input !== "object" || Array.isArray(input)) {
       throw new AppError("消息内容无效", 400);
     }
-    const requestId = typeof input.requestId === "string" && UUID_RE.test(input.requestId)
-      ? input.requestId : randomUUID();
+    const requestId = (typeof input.requestId === "string" && UUID_RE.test(input.requestId)
+      ? input.requestId : randomUUID()).toLowerCase();
     const text = typeof input.text === "string" ? input.text : "";
     if (!text.trim() || text.length > 16000) {
       throw new AppError("请输入 1–16000 字的消息内容", 400);
@@ -365,66 +559,188 @@ export class ClaudeDesktopService {
       };
     }
 
-    const cwd = thread.cwd && existsSync(thread.cwd) && statSync(thread.cwd).isDirectory()
-      ? thread.cwd : process.cwd();
+    let cwdValid = false;
+    try {
+      cwdValid = Boolean(thread.cwd && existsSync(thread.cwd) && statSync(thread.cwd).isDirectory());
+    } catch {
+      cwdValid = false;
+    }
+    if (!cwdValid) {
+      throw new AppError("会话工作目录不可用，无法发送消息", 409);
+    }
+    const cwd = thread.cwd;
+
     const now = Date.now();
     this.store.db.prepare(
       "INSERT INTO claude_dispatches(id, thread_id, text, text_hash, status, created_at, updated_at) VALUES(?,?,?,?,?,?,?)",
     ).run(requestId, threadId, text, digest, "pending", now, now);
 
     const turnPlaceholder = randomUUID();
-    const flight = { requestId, turnId: turnPlaceholder, proc: null, startedAt: now };
+    const flight = { requestId, turnId: turnPlaceholder, proc: null, startedAt: now, clearKillTimers: null };
     this.inFlight.set(threadId, flight);
     this.sending.add(threadId);
 
     const model = thread.savedModelSettings?.model || null;
-    const args = this.buildCliArgs({ sessionId: threadId, model, text });
+    const { args, cleanup } = this.prepareCliArgs({ sessionId: threadId, model, text });
     const env = this.buildCliEnv();
 
-    try {
-      const outcome = await this.runner({
+    let accepted = false;
+    let resolveSend;
+    const sendPromise = new Promise(resolve => { resolveSend = resolve; });
+
+    const markAccepted = (resolvedTurnId, { syncFirst = false } = {}) => {
+      if (accepted) return;
+      accepted = true;
+      const finalTurnId = resolvedTurnId || flight.turnId || turnPlaceholder;
+      flight.turnId = finalTurnId;
+      const acceptedAt = Date.now();
+      if (!this.closed) {
+        try {
+          this.store.db.prepare(
+            "UPDATE claude_dispatches SET status='accepted', turn_id=?, code=NULL, error=NULL, updated_at=? WHERE id=?",
+          ).run(finalTurnId, acceptedAt, requestId);
+        } catch { /* ignore if store already closed */ }
+        if (syncFirst) {
+          try { this.onSync(); } catch { /* ignore */ }
+        }
+        try { this.onAccepted?.(threadId, finalTurnId); } catch { /* ignore */ }
+      }
+      resolveSend({ requestId, status: "accepted", turnId: finalTurnId });
+    };
+
+    Promise.resolve()
+      .then(() => this.runner({
         claudeBin: this.claudeBin,
         cwd,
         args,
         env,
         onSpawn: proc => { flight.proc = proc; },
+        onStarted: info => {
+          if (info?.turnId) flight.turnId = info.turnId;
+          markAccepted(info?.turnId);
+        },
+      }))
+      .then(outcome => {
+        if (this.closed) {
+          if (!accepted) resolveSend({ requestId, status: "unknown", code: "service_closed" });
+          return;
+        }
+        const finishedAt = Date.now();
+        if (outcome?.ok) {
+          const finalTurnId = outcome.turnId || flight.turnId || turnPlaceholder;
+          if (!accepted) {
+            markAccepted(finalTurnId, { syncFirst: true });
+          } else {
+            if (outcome.turnId && outcome.turnId !== flight.turnId) {
+              flight.turnId = outcome.turnId;
+              try {
+                this.store.db.prepare(
+                  "UPDATE claude_dispatches SET turn_id=?, updated_at=? WHERE id=?",
+                ).run(finalTurnId, finishedAt, requestId);
+              } catch { /* ignore */ }
+            }
+            try { this.onSync(); } catch { /* ignore */ }
+          }
+          return;
+        }
+        const code = outcome?.code || "claude_turn_failed";
+        const errorMsg = outcome?.error || null;
+        if (!accepted) {
+          const status = code === "claude_timeout" ? "unknown" : "rejected";
+          try {
+            this.store.db.prepare(
+              "UPDATE claude_dispatches SET status=?, code=?, error=?, updated_at=? WHERE id=?",
+            ).run(status, code, errorMsg, finishedAt, requestId);
+          } catch { /* ignore */ }
+          try { this.onSync(); } catch { /* ignore */ }
+          resolveSend({ requestId, status, code, ...(errorMsg ? { error: errorMsg } : {}) });
+        } else {
+          const failureTurnId = outcome?.turnId || flight.turnId || turnPlaceholder;
+          if (code !== "interrupted") {
+            const failure = turnFailureFromError(
+              failureTurnId,
+              { message: errorMsg || `Claude turn failed (${code})`, code },
+              finishedAt,
+            );
+            if (failure) this.recordTurnFailure(threadId, failure);
+          }
+          try {
+            this.store.db.prepare(
+              "UPDATE claude_dispatches SET code=?, error=?, updated_at=? WHERE id=?",
+            ).run(code, errorMsg, finishedAt, requestId);
+          } catch { /* ignore */ }
+          try { this.onSync(); } catch { /* ignore */ }
+        }
+      }, err => {
+        if (this.closed) {
+          if (!accepted) resolveSend({ requestId, status: "unknown", code: "service_closed" });
+          return;
+        }
+        const finishedAt = Date.now();
+        const errorMsg = err?.message || "Claude runner failed";
+        if (!accepted) {
+          try {
+            this.store.db.prepare(
+              "UPDATE claude_dispatches SET status='rejected', code='claude_runner_error', error=?, updated_at=? WHERE id=?",
+            ).run(errorMsg, finishedAt, requestId);
+          } catch { /* ignore */ }
+          resolveSend({ requestId, status: "rejected", code: "claude_runner_error", error: errorMsg });
+        } else {
+          const failure = turnFailureFromError(
+            flight.turnId || turnPlaceholder,
+            { message: errorMsg, code: "claude_runner_error" },
+            finishedAt,
+          );
+          if (failure) this.recordTurnFailure(threadId, failure);
+        }
+      })
+      .finally(() => {
+        flight.clearKillTimers?.();
+        cleanup();
+        if (this.inFlight.get(threadId) === flight) this.inFlight.delete(threadId);
+        this.sending.delete(threadId);
       });
-      const finishedAt = Date.now();
-      if (outcome.ok) {
-        const finalTurnId = outcome.turnId || turnPlaceholder;
-        this.store.db.prepare(
-          "UPDATE claude_dispatches SET status='accepted', turn_id=?, code=NULL, error=NULL, updated_at=? WHERE id=?",
-        ).run(finalTurnId, finishedAt, requestId);
-        try { this.onSync(); } catch { /* ignore */ }
-        try { this.onAccepted?.(threadId, finalTurnId); } catch { /* ignore */ }
-        return { requestId, status: "accepted", turnId: finalTurnId };
-      }
-      const status = outcome.code === "claude_timeout" ? "unknown" : "rejected";
-      this.store.db.prepare(
-        "UPDATE claude_dispatches SET status=?, code=?, error=?, updated_at=? WHERE id=?",
-      ).run(status, outcome.code || "claude_turn_failed", outcome.error || null, finishedAt, requestId);
-      try { this.onSync(); } catch { /* ignore */ }
-      return { requestId, status, code: outcome.code, ...(outcome.error ? { error: outcome.error } : {}) };
-    } finally {
-      if (this.inFlight.get(threadId) === flight) this.inFlight.delete(threadId);
-      this.sending.delete(threadId);
-    }
+
+    return await sendPromise;
   }
 
   async stop(threadId, input) {
     this.store.thread(threadId);
-    const requestId = typeof input?.requestId === "string" && UUID_RE.test(input.requestId)
-      ? input.requestId : randomUUID();
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new AppError("停止请求参数无效", 400);
+    }
+    if (typeof input.requestId !== "string" || !UUID_RE.test(input.requestId)) {
+      throw new AppError("停止请求需带有效的请求编号", 400);
+    }
+    if (typeof input.expectedTurnId !== "string" || !TURN_ID_RE.test(input.expectedTurnId)) {
+      throw new AppError("停止请求需带有效的当前执行编号", 400);
+    }
+    const requestId = input.requestId.toLowerCase();
+    const expectedTurnId = input.expectedTurnId;
+    const key = `${threadId}:${requestId}`;
+    const existing = this.stopReceipts.get(key);
+    if (existing) {
+      if (existing.targetTurnId !== expectedTurnId) {
+        throw new AppError("停止请求编号已用于其他执行", 409);
+      }
+      return existing;
+    }
+
     const flight = this.inFlight.get(threadId);
     if (!flight?.proc) {
-      const receipt = { requestId, status: "not_running", code: "no_pocket_turn" };
-      this.stopReceipts.set(`${threadId}:${requestId}`, receipt);
+      const receipt = { requestId, targetTurnId: expectedTurnId, status: "ended", code: "no_pocket_turn" };
+      this.stopReceipts.set(key, receipt);
       return receipt;
     }
-    try { flight.proc.kill("SIGINT"); } catch { /* ignore */ }
-    setTimeout(() => { try { flight.proc?.kill("SIGTERM"); } catch { /* ignore */ } }, 1500).unref?.();
-    const receipt = { requestId, status: "stopped", turnId: flight.turnId };
-    this.stopReceipts.set(`${threadId}:${requestId}`, receipt);
+    if (flight.turnId !== expectedTurnId) {
+      const receipt = { requestId, targetTurnId: expectedTurnId, status: "ended", code: "turn_mismatch" };
+      this.stopReceipts.set(key, receipt);
+      return receipt;
+    }
+
+    flight.clearKillTimers = terminateProcGroup(flight.proc);
+    const receipt = { requestId, targetTurnId: flight.turnId, status: "stopped", code: null };
+    this.stopReceipts.set(key, receipt);
     return receipt;
   }
 
@@ -443,8 +759,10 @@ export class ClaudeDesktopService {
   stopQueue() {}
 
   close() {
+    this.closed = true;
     for (const flight of this.inFlight.values()) {
-      try { flight.proc?.kill("SIGTERM"); } catch { /* ignore */ }
+      flight.clearKillTimers?.();
+      terminateProcGroup(flight.proc);
     }
     this.inFlight.clear();
   }
@@ -457,6 +775,7 @@ export class ClaudeLifecycleService {
     this.onSync = onSync;
     this.blocked = new Set();
     this.operations = new Map();
+    this.procs = new Map();
     this.onBlockedChange = null;
     this.renamePending = () => false;
     this.modelPending = () => false;
@@ -468,12 +787,21 @@ export class ClaudeLifecycleService {
     const seen = new Set();
     for (const p of projects) {
       for (const dir of p.paths || []) {
-        if (!dir || seen.has(dir) || !existsSync(dir)) continue;
+        if (!dir || seen.has(dir)) continue;
+        let isDir = false;
+        try { isDir = existsSync(dir) && statSync(dir).isDirectory(); } catch { isDir = false; }
+        if (!isDir) continue;
         seen.add(dir);
-        locations.push({ projectId: p.id, projectName: p.name, cwd: dir, label: p.name });
+        const id = createHash("sha256").update(`${dir}:${p.id}`).digest("hex");
+        locations.push({ id, projectId: p.id, projectName: p.name, cwd: dir, label: p.name });
       }
     }
-    return { available: true, canCreate: locations.length > 0, locations };
+    return {
+      available: true,
+      canCreate: locations.length > 0,
+      locations,
+      supportsInitialAttachments: false,
+    };
   }
 
   list() {
@@ -481,54 +809,103 @@ export class ClaudeLifecycleService {
   }
 
   async get(id) {
-    const op = this.operations.get(id);
+    const key = String(id || "").toLowerCase();
+    const op = this.operations.get(key);
     if (!op) throw new AppError("找不到这项操作记录", 404);
     return op;
   }
 
   async cancel(id) {
-    const op = this.operations.get(id);
+    const key = String(id || "").toLowerCase();
+    const op = this.operations.get(key);
     if (!op) throw new AppError("找不到这项操作记录", 404);
+    if (op.status === "pending") {
+      op.status = "cancelled";
+      op.updatedAt = Date.now();
+      const proc = this.procs.get(key);
+      if (proc) {
+        terminateProcGroup(proc);
+        this.procs.delete(key);
+      }
+    }
     return op;
   }
 
   startCreate(input) {
-    if (!input || typeof input !== "object") throw new AppError("创建参数无效", 400);
-    const cwd = typeof input.cwd === "string" ? input.cwd.trim() : "";
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new AppError("创建参数无效", 400);
+    }
+    const locations = this.options().locations;
+    let cwd = "";
+    if (typeof input.locationId === "string" && input.locationId.trim()) {
+      const matched = locations.find(l => l.id === input.locationId.trim());
+      if (matched) cwd = matched.cwd;
+    } else if (typeof input.cwd === "string" && input.cwd.trim()) {
+      const candidate = input.cwd.trim();
+      if (locations.some(l => l.cwd === candidate)) cwd = candidate;
+    }
     const initialQuery = typeof input.initialQuery === "string" ? input.initialQuery.trim() : "";
-    const allowedCwds = new Set(this.options().locations.map(l => l.cwd));
-    if (!cwd || !allowedCwds.has(cwd)) throw new AppError("请选择已登记的工作目录", 400);
-    if (!initialQuery) throw new AppError("新建 Claude 会话请填写第一句消息", 400);
+    if (!cwd) throw new AppError("请选择已登记的工作目录", 400);
+    if (!initialQuery || initialQuery.length > 16000) throw new AppError("新建 Claude 会话请填写第一句消息", 400);
 
-    const requestId = typeof input.requestId === "string" && UUID_RE.test(input.requestId)
-      ? input.requestId : randomUUID();
+    const requestId = (typeof input.requestId === "string" && UUID_RE.test(input.requestId)
+      ? input.requestId : randomUUID()).toLowerCase();
     const existing = this.operations.get(requestId);
     if (existing) return existing;
 
+    const now = Date.now();
     const op = {
-      id: requestId,
-      kind: "create",
+      requestId,
+      operation: "create",
       status: "pending",
       cwd,
-      createdAt: Date.now(),
+      createdAt: now,
+      updatedAt: now,
     };
     this.operations.set(requestId, op);
 
-    const args = this.desktop.buildCliArgs({ text: initialQuery });
+    const { args, cleanup } = this.desktop.prepareCliArgs({ text: initialQuery });
     const env = this.desktop.buildCliEnv();
-    void this.desktop.runner({ claudeBin: this.desktop.claudeBin, cwd, args, env }).then(outcome => {
-      if (outcome.ok && outcome.sessionId) {
-        try { this.onSync(); } catch { /* ignore */ }
-        op.status = "completed";
-        op.threadId = outcome.sessionId;
-        try { op.thread = this.store.thread(outcome.sessionId); } catch { /* ignore */ }
-        op.completedAt = Date.now();
-      } else {
-        op.status = "failed";
-        op.error = outcome.error || "创建 Claude 会话未成功";
-        op.completedAt = Date.now();
-      }
-    });
+    void Promise.resolve()
+      .then(() => this.desktop.runner({
+        claudeBin: this.desktop.claudeBin,
+        cwd,
+        args,
+        env,
+        onSpawn: proc => {
+          if (op.status === "cancelled") {
+            terminateProcGroup(proc);
+          } else {
+            this.procs.set(requestId, proc);
+          }
+        },
+      }))
+      .then(outcome => {
+        if (op.status === "cancelled") return;
+        if (outcome?.ok && outcome.sessionId) {
+          try { this.onSync(); } catch { /* ignore */ }
+          op.status = "succeeded";
+          op.creationStatus = "created";
+          op.threadId = outcome.sessionId;
+          try { op.thread = this.store.thread(outcome.sessionId); } catch { /* ignore */ }
+          op.updatedAt = Date.now();
+        } else {
+          op.status = "rejected";
+          if (outcome?.code) op.code = outcome.code;
+          op.message = outcome?.error || "创建 Claude 会话未成功";
+          op.updatedAt = Date.now();
+        }
+      }, err => {
+        if (op.status === "cancelled") return;
+        op.status = "rejected";
+        op.code = "claude_runner_error";
+        op.message = err?.message || "创建 Claude 会话未成功";
+        op.updatedAt = Date.now();
+      })
+      .finally(() => {
+        this.procs.delete(requestId);
+        cleanup();
+      });
     return op;
   }
 
@@ -537,12 +914,29 @@ export class ClaudeLifecycleService {
   }
 
   start() {}
-  stop() {}
+
+  stop() {
+    for (const proc of this.procs.values()) {
+      terminateProcGroup(proc);
+    }
+    this.procs.clear();
+  }
 }
 
 export class ClaudeRenameService {
+  constructor(store) {
+    this.store = store;
+  }
   active() { return null; }
-  async inspect(id) { return { threadId: id, editable: false, supported: false }; }
+  async inspect(id) {
+    const thread = this.store.thread(id);
+    return {
+      threadId: id,
+      title: thread.title,
+      canRename: false,
+      reason: "Claude 会话暂不支持远程改名",
+    };
+  }
   async get() { throw new AppError("Claude 会话暂不支持远程改名", 404); }
   start() { throw new AppError("Claude 会话暂不支持远程改名", 409); }
   stop() {}

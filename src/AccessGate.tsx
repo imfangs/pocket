@@ -217,7 +217,7 @@ export default function AccessGate() {
           <PocketLogo />
           <span>Pocket</span>
         </div>
-        <h1>{t("连接 Codex")}</h1>
+        <h1>{t(machine?.endsWith("-claude") ? "连接 Claude" : "连接 Codex")}</h1>
         {state === "select" ? <p className="access-intro" role={error ? "alert" : undefined}>{error ? t(error) : t("请在设置中选择电脑。")}</p> : state === "offline" ? (
           <div className="access-offline">
             <AppIcon icon={WifiOff} kind="illustration" size={24} />

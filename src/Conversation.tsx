@@ -1171,11 +1171,15 @@ export default function Conversation({
     shownOutbox.some(item => ["pending", "unknown"].includes(item.status)) ||
     visibleSubmissions.some(item => ["pending", "submitting", "connecting", "unknown"].includes(item.status));
   const hasComposerContent = !!draft.text.trim() || attachments.length > 0;
-  const canEditDraft = eligibleQueueTarget && !draft.requestId && !sending && !composer.composing;
+  const canEditDraft = eligibleQueueTarget && !draft.requestId && !sending && !codexQueue.preparing && !composer.composing;
   const recallCandidate = useMemo(() => findLastRecallableUserQuery(shownMessages), [shownMessages]);
-  const hasUnresolvedSubmission = !!draft.requestId || uncertainSameText ||
+  const hasUnresolvedSubmission = !!draft.requestId ||
+    pinnedFingerprints.length > 0 ||
+    codexQueue.unresolvedFingerprints.length > 0 ||
+    codexQueue.preparing ||
+    [...codexQueue.withdrawals.values()].some(unresolvedWithdrawal) ||
     shownOutbox.some(item => ["pending", "unknown"].includes(item.status)) ||
-    visibleSubmissions.some(item => ["pending", "submitting", "connecting", "unknown"].includes(item.status)) ||
+    visibleSubmissions.some(item => ["pending", "submitting", "connecting", "unknown", "uploading", "upload_failed", "not_found"].includes(item.status)) ||
     codexQueue.needsReview.size > 0 ||
     codexQueue.items.some(row => row.status === "pending" || row.status === "unknown");
   const canRecall = canRecallPreviousQuery({
@@ -1198,6 +1202,7 @@ export default function Conversation({
     target.focus({ preventScroll: true });
     const clamped = Math.min(pos, target.value.length);
     target.setSelectionRange(clamped, clamped);
+    target.scrollTop = target.scrollHeight;
   }, [draft.text, composer.ref]);
   const focusComposerEnd = useCallback((nextLength: number) => {
     pendingCaretRef.current = nextLength;
@@ -1430,7 +1435,7 @@ export default function Conversation({
           setAttachmentRecoveryError(error ? readableRequestError(error, "附件暂未同步，请重试。") : ""); setAttachmentRecoveryNeeded(!!error);
           setNotice(error ? "待发消息已删除，附件可重新载入草稿。" : recovered ? "待发消息已删除，附件已放回草稿。" : "待发消息已删除。");
         }} />
-      <ComposerSelectionQuote messagesRef={messages} enabled={canEditDraft} onQuote={text => quoteIntoDraft(text, { fromSelection: true })} />
+      <ComposerSelectionQuote messagesRef={messages} enabled={canEditDraft} resetKey={`${thread.id}:${earlier.active}`} onQuote={text => quoteIntoDraft(text, { fromSelection: true })} />
       <form ref={composer.ref} className={`conversation-composer${composer.compact ? " is-compact" : ""}`}
         data-composer-state={composer.compact ? "compact" : "expanded"}
         onCompositionStart={composer.onCompositionStart} onCompositionEnd={composer.onCompositionEnd}
@@ -1470,8 +1475,9 @@ export default function Conversation({
           onChange={(e) => updateDraft({ text: e.target.value })}
           onInput={(e) => updateDraft({ text: e.currentTarget.value })}
           onKeyDown={event => {
-            if (event.key === "ArrowUp" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey &&
+            if (event.key === "ArrowUp" && !event.repeat && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey &&
               !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229 && !composer.composing && canRecall &&
+              event.currentTarget.value === "" &&
               event.currentTarget.selectionStart === 0 && event.currentTarget.selectionEnd === 0) {
               event.preventDefault();
               recallPreviousQuery();

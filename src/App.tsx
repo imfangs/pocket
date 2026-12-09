@@ -26,6 +26,7 @@ import ThreadSortMenu from "./ThreadSortMenu";
 import "./filter-sort-row.css";
 import CollectionReadFeedback from "./CollectionReadFeedback";
 import Inspector from "./Inspector";
+import { ProviderContext } from "./ConversationMessage";
 import BootSplash from "./BootSplash";
 import type { HistoryCache } from "./conversationFeed";
 import type { ConnectOptions, OpenThreadResult } from "./threadConnection";
@@ -164,6 +165,8 @@ export default function App({
     [newConversationDraft, setNewConversationDraft] = useState<{ text: string; name?: string; selection?: CreationPreference; attachments?: readonly DraftAttachment[]; clipboardRead?: Promise<CreationClipboard> } | null>(null),
     [createRequestId, setCreateRequestId] = useState<string | null>(null);
   const readRevision = useSyncExternalStore(pocketReadState.subscribe, pocketReadState.getSnapshot, pocketReadState.getSnapshot);
+  const provider: "codex" | "claude" = catalog.sourceInfo?.provider === "claude" ||
+    (!catalog.sourceInfo && currentMachineId()?.endsWith("-claude")) ? "claude" : "codex";
   const pocketReadScope = catalog.sourceInfo?.pocketRead?.scope;
   const displayCatalog = useMemo(() => ({ ...catalog, threads: catalog.threads.map(thread => {
     const unread = pocketReadState.unread(thread);
@@ -632,7 +635,13 @@ export default function App({
     setMobile(false);
     refreshAfterActivity();
   });
+  useEffect(() => {
+    if (provider === "claude" && scope === "codex-pinned") {
+      setNavigation(previous => changeNavigation(previous, { type: "scope", scope: "all" }));
+    }
+  }, [provider, scope]);
   const switchView = (view: View) => {
+    if (provider === "claude" && view === "codex-pinned") return;
     if (view === "all" || view === "priority" || view === "codex-pinned" || view === "archived" || view === "hidden")
       updateNavigation({ type: "scope", scope: view }, true);
   };
@@ -758,9 +767,10 @@ export default function App({
   };
   if (loading && !hasCatalog) return <BootSplash />;
   return (
+    <ProviderContext.Provider value={provider}>
     <TaskReferencesProvider machine={currentMachineId()} scope={pocketReadScope} threads={displayCatalog.threads}
       excluded={catalog.excludedThreadIds} states={runtimeStates}>
-    <div className="app-shell">
+    <div className="app-shell" data-provider={provider}>
       <Sidebar
         catalog={displayCatalog}
         counts={navigationCounts}
@@ -908,7 +918,7 @@ export default function App({
               error={catalogReadError} stale={taskStatuses.listRuntimeStale}
               cachedStatus={taskStatuses.listRuntimeCached} cachedList={catalogFromDisk}
               retry={() => { void syncTasks().catch(() => {}); void taskStatuses.refresh(); }} />}>
-              {scope === "codex-pinned" && navigationCounts.hiddenCodexPinned > 0 && catalog.sourceInfo && !catalogFromDisk && !catalog.sourceError && (
+              {provider !== "claude" && scope === "codex-pinned" && navigationCounts.hiddenCodexPinned > 0 && catalog.sourceInfo && !catalogFromDisk && !catalog.sourceError && (
                 <p className="pinned-hidden-summary">{tr("Codex 共置顶 {{total}} 个，{{hidden}} 个已在 Pocket 隐藏", {
                   total: navigationCounts.codexPinned + navigationCounts.hiddenCodexPinned, hidden: navigationCounts.hiddenCodexPinned,
                 })}</p>
@@ -922,6 +932,7 @@ export default function App({
               </section>}
               <CreationPendingRows items={pendingCreationRows} onOpen={operation => void guard(() => openCreation(operation))} onReview={reviewCreation} />
               {hasCatalog && (listThreads.length > 0 || !pendingCreationRows.length) && <TaskList
+                provider={provider}
                 onPriority={prioritizeThread}
                 onHidden={hideThread}
                 runtimeStates={listRuntimeStates}
@@ -1051,5 +1062,6 @@ export default function App({
       )}
     </div>
     </TaskReferencesProvider>
+    </ProviderContext.Provider>
   );
 }

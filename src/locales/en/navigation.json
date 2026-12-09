@@ -299,5 +299,14 @@
   "智能排序": "Smart",
   "活动时间": "Activity",
   "排序：{{label}}": "Sort: {{label}}",
-  "智能": "Smart"
+  "智能": "Smart",
+  "连接 Claude": "Connect to Claude",
+  "未命名会话": "Untitled conversation",
+  "找不到这项操作记录": "Action record not found.",
+  "创建参数无效": "Invalid creation parameters.",
+  "请选择已登记的工作目录": "Choose a registered working directory.",
+  "新建 Claude 会话请填写第一句消息": "Enter a first message to create a Claude conversation.",
+  "创建 Claude 会话未成功": "Could not create the Claude conversation.",
+  "Claude 会话的归档与恢复请在 Claude 桌面端操作": "Archive and restore Claude conversations in the Claude desktop app.",
+  "Claude 会话暂不支持远程改名": "Remote renaming is not supported for Claude conversations yet."
 }

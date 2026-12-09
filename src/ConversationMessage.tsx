@@ -15,7 +15,7 @@ import { createdThreadParts } from "./createdThreadParts";
 import MessageTaskCard from "./MessageTaskCard";
 import { messageReferenceDefinitions } from "./messageDetails";
 import { displayMessageMarkdown } from "./messageEnvelope";
-import { useMemo, useRef, type Ref, type ReactNode } from "react";
+import { createContext, useContext, useMemo, useRef, type Ref, type ReactNode } from "react";
 import AttachmentList from "./AttachmentList";
 import UnavailableAttachmentList from "./UnavailableAttachmentList";
 import { sanitizeUnavailableAttachments } from "../shared/unavailable-attachments.mjs";
@@ -29,12 +29,17 @@ import MessageTimestamp, { ProgressMessageFooter } from "./MessageTimestamp";
 import { validMessageTimestamp } from "./messageTime";
 import "./message-footer.css";
 
-export default function ConversationMessage({ message, threadId, recentlySent = false, queryDisclosure, readMarker, changeLayout, queryDelivery, onQuote }: {
+export const ProviderContext = createContext<"codex" | "claude">("codex");
+
+export default function ConversationMessage({ message, threadId, recentlySent = false, queryDisclosure, readMarker, changeLayout, queryDelivery, onQuote, provider }: {
   message: Message; threadId?: string; recentlySent?: boolean; queryDisclosure?: QueryDisclosure; readMarker?: Ref<HTMLDivElement>; changeLayout?: AnnotationLayoutChange;
   queryDelivery?: { requestId: string; state?: string; controls: ReactNode; hasControls: boolean };
   onQuote?: (text: string, options?: { fromSelection?: boolean }) => void;
+  provider?: "codex" | "claude";
 }) {
   const locale = useLocale();
+  const contextProvider = useContext(ProviderContext);
+  const isClaude = (provider ?? contextProvider) === "claude";
   const articleRef = useRef<HTMLElement>(null);
   const pendingSelectionRef = useRef("");
   const notification = useMemo(() => message.isQuestion ? null : subagentNotification(message.text), [message.isQuestion, message.text]);
@@ -62,12 +67,12 @@ export default function ConversationMessage({ message, threadId, recentlySent = 
     notification ? notification.label : kind === "user"
       ? "你"
       : message.isQuestion
-        ? "Codex · 问题"
+        ? isClaude ? "Claude · 问题" : "Codex · 问题"
         : progress
-          ? "Codex · 过程"
+          ? isClaude ? "Claude · 过程" : "Codex · 过程"
           : final
-            ? "Codex · 最终回复"
-            : "Codex · 回复";
+            ? isClaude ? "Claude · 最终回复" : "Codex · 最终回复"
+            : isClaude ? "Claude · 回复" : "Codex · 回复";
   const confirmed = kind === "user" && recentlySent;
   const copyable = kind !== "progress" && !!presentation.copyText.trim();
   const quotable = !!onQuote && kind === "answer" && copyable;
@@ -117,6 +122,8 @@ export default function ConversationMessage({ message, threadId, recentlySent = 
           aria-label={t("引用回复")}
           title={t("引用回复")}
           onPointerDown={() => { pendingSelectionRef.current = selectedTextInside(articleRef.current); }}
+          onPointerCancel={() => { pendingSelectionRef.current = ""; }}
+          onBlur={() => { pendingSelectionRef.current = ""; }}
           onMouseDown={event => { if (event.button === 0) event.preventDefault(); }}
           onClick={() => {
             const selected = pendingSelectionRef.current || selectedTextInside(articleRef.current);

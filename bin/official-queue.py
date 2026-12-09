@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import select
+import signal
 import subprocess
 import sys
 import time
@@ -123,15 +124,19 @@ class OfficialQueue:
         self.buffer = b''
         self.sequence = 0
         self.deadline = time.monotonic() + 10
+        self.tainted = False
 
     def begin_request(self, timeout=10):
         self.deadline = time.monotonic() + timeout
 
     def is_reusable(self, home):
-        if self.process is None or self.process.poll() is not None or self.home != home or not self.binary:
+        if (self.tainted or self.process is None or self.process.poll() is not None or
+                self.home != home or not self.binary):
             return False
         try:
             no_managed_socket(self.home)
+            if bundled_cli(load_bridge_config()['appPath'])['executable'] != self.binary:
+                return False
             if stat_identity(self.binary) != self.binary_stat:
                 return False
             db = os.stat(self.home / 'state_5.sqlite')
@@ -141,7 +146,7 @@ class OfficialQueue:
             if self.buffer or select.select([self.process.stdout], [], [], 0)[0]:
                 return False
             return True
-        except (OSError, Unavailable):
+        except (OSError, ValueError, KeyError, TypeError, Unavailable):
             return False
 
     def __enter__(self):
@@ -197,24 +202,28 @@ class OfficialQueue:
         # Drain an oversized line so a read-only paginated request can retry with fewer items.
         data = bytearray()
         oversized = False
-        while time.monotonic() < self.deadline:
-            if not self.buffer:
-                if not select.select([self.process.stdout], [], [], max(0, self.deadline - time.monotonic()))[0]:
-                    break
-                self.buffer = os.read(self.process.stdout.fileno(), 256 * 1024)
+        try:
+            while time.monotonic() < self.deadline:
                 if not self.buffer:
-                    break
-            chunk, newline, self.buffer = self.buffer.partition(b'\n')
-            if len(data) + len(chunk) > MAX_FRAME:
-                oversized = True
-                data.clear()
-            if not oversized:
-                data.extend(chunk)
-            if newline:
-                if oversized:
-                    raise FrameTooLarge()
-                return json.loads(data)
-        raise Unavailable()
+                    if not select.select([self.process.stdout], [], [], max(0, self.deadline - time.monotonic()))[0]:
+                        break
+                    self.buffer = os.read(self.process.stdout.fileno(), 256 * 1024)
+                    if not self.buffer:
+                        break
+                chunk, newline, self.buffer = self.buffer.partition(b'\n')
+                if len(data) + len(chunk) > MAX_FRAME:
+                    oversized = True
+                    data.clear()
+                if not oversized:
+                    data.extend(chunk)
+                if newline:
+                    if oversized:
+                        raise FrameTooLarge()
+                    return json.loads(data)
+            raise Unavailable()
+        except BaseException:
+            self.tainted = True
+            raise
 
     def call(self, method, params):
         if method not in METHODS:
@@ -222,6 +231,7 @@ class OfficialQueue:
         if method in ('thread/queue/add', 'thread/queue/delete'):
             no_managed_socket(self.home)
         self.sequence += 1
+        self.tainted = True
         self.write({'id': self.sequence, 'method': method, 'params': params})
         while time.monotonic() < self.deadline:
             frame = self.read_frame()
@@ -236,10 +246,14 @@ class OfficialQueue:
                 # Preserve explicit/unknown typed refusals. Localized messages
                 # neither authorize an alternative read nor prove archive state.
                 specific = error.get('data') not in (None, {}) or bool(set(error) - {'code', 'message', 'data'})
-                raise RpcError(error.get('code'), specific_reason=specific)
+                rpc_error = RpcError(error.get('code'), specific_reason=specific)
+                self.tainted = False
+                raise rpc_error
             if not isinstance(frame.get('result'), dict):
                 raise Unavailable()
-            return frame['result']
+            reply = frame['result']
+            self.tainted = False
+            return reply
         raise Unavailable()
 
     def close(self):
@@ -624,11 +638,11 @@ def serve_worker(connect=OfficialQueue, idle_timeout=45.0):
             return session
 
         def __exit__(self, exc_type, exc, tb):
-            if exc_type is not None:
-                # Preserve clean frame boundaries: tear down on any unexpected
-                # transport/process error; typed RPC refusals leave stdio framed.
-                if exc_type is not RpcError or session is None or session.buffer:
-                    drop_session()
+            # Preserve clean frame boundaries: tear down on any unexpected
+            # transport/process error, tainted session, or buffered unread bytes;
+            # typed RPC refusals leave stdio framed only when untainted and empty.
+            if exc_type not in (None, RpcError) or session is None or session.tainted or session.buffer:
+                drop_session()
             return False
 
     try:
@@ -664,6 +678,10 @@ def serve_worker(connect=OfficialQueue, idle_timeout=45.0):
 
 if __name__ == '__main__':
     if '--worker' in sys.argv[1:]:
+        def _handle_sigterm(_signum, _frame):
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            raise SystemExit(0)
+        signal.signal(signal.SIGTERM, _handle_sigterm)
         raw_idle = os.environ.get('POCKET_QUEUE_WORKER_IDLE_SEC', '45')
         try:
             idle = max(1.0, min(300.0, float(raw_idle)))

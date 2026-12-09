@@ -56,6 +56,7 @@ interface Props {
   runtimeUnavailable?: boolean;
   runtimeLoading?: boolean;
   creationCues?: ReadonlyMap<string, CreationCue>;
+  provider?: "codex" | "claude";
 }
 export default function TaskList(p: Props) {
   useLocale();
@@ -416,7 +417,7 @@ export default function TaskList(p: Props) {
                   </div>}
                   {pendingId === t.id && <span className="sr-only" role="status">{tr("正在保存…")}</span>}
                 </button>
-                <IconButton type="button"
+                {p.provider !== "claude" && <IconButton type="button"
                   className="row-open icon-button"
                   aria-label={tr("在 Codex 打开 {{title}}", { title: t.title })}
                   title={tr("在 Codex 打开")}
@@ -424,7 +425,7 @@ export default function TaskList(p: Props) {
                   disabled={inactive || t.missing || p.busy || !!pendingId}
                 >
                   <AppIcon icon={ArrowUpRight} kind="action" />
-                </IconButton>
+                </IconButton>}
               </SwipeTaskRow>
             );
           })}

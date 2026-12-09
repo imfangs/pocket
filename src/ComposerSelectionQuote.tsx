@@ -4,71 +4,136 @@ import { AppIcon } from "./ui/AppIcon";
 import { t, useLocale } from "./i18n";
 import { previewQuoteText } from "./composerInputAssist";
 
-const excludedSelector = "textarea, input, button, .message-footer, .query-controls, .submitted-query-actions, .submitted-query-primary-actions, .outbox-inline-actions";
+const excludedSelector = "textarea, input, button, .message-footer, .code-block-header, .query-controls, .submitted-query-actions, .submitted-query-primary-actions, .outbox-inline-actions";
+const cloneStripSelector = `${excludedSelector}, .progress-disclosure-toggle`;
+const readableContainerSelector = ".conversation-message, .question-card, .question-source-text";
+const blockTags = new Set([
+  "ADDRESS", "ARTICLE", "ASIDE", "BLOCKQUOTE", "DD", "DETAILS", "DIV", "DL", "DT",
+  "FIELDSET", "FIGCAPTION", "FIGURE", "FOOTER", "FORM", "H1", "H2", "H3", "H4", "H5", "H6",
+  "HEADER", "HR", "LI", "MAIN", "NAV", "OL", "P", "PRE", "SECTION", "TABLE", "TR", "UL",
+]);
 
 function nodeElement(node: Node | null): Element | null {
   if (!node) return null;
   return node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
 }
 
-function isReadableMessageNode(node: Node | null, root: HTMLElement): boolean {
-  const element = nodeElement(node);
-  if (!element || !root.contains(element)) return false;
-  if (element.closest(excludedSelector)) return false;
-  const container = element.closest(".conversation-message, .question-card");
-  return !!container && root.contains(container);
+function isValidSelectionRange(range: Range, root: HTMLElement, requireReadableContainer: boolean): boolean {
+  const start = nodeElement(range.startContainer);
+  if (!start || !root.contains(start) || start.closest(excludedSelector) || start.closest("[hidden], [inert]")) return false;
+  if (requireReadableContainer) {
+    const startContainer = start.closest(readableContainerSelector);
+    if (!startContainer || !root.contains(startContainer)) return false;
+  }
+  const end = nodeElement(range.endContainer);
+  if (!end || !root.contains(end)) return false;
+  if (range.endOffset !== 0) {
+    if (end.closest(excludedSelector) || end.closest("[hidden], [inert]")) return false;
+    if (requireReadableContainer) {
+      const endContainer = end.closest(readableContainerSelector);
+      if (!endContainer || !root.contains(endContainer)) return false;
+    }
+  }
+  return true;
+}
+
+function extractFragmentText(fragment: DocumentFragment): string {
+  const parts: string[] = [];
+  const pushNewline = () => {
+    const last = parts[parts.length - 1];
+    if (!last || last.endsWith("\n")) return;
+    parts.push("\n");
+  };
+  const walk = (node: Node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const value = node.nodeValue ?? "";
+      if (value) parts.push(value);
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE && node.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) return;
+    const tag = node.nodeType === Node.ELEMENT_NODE ? (node as Element).tagName : "";
+    if (tag === "BR") {
+      parts.push("\n");
+      return;
+    }
+    const isBlock = blockTags.has(tag);
+    if (isBlock) pushNewline();
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+      walk(child);
+    }
+    if (isBlock) pushNewline();
+  };
+  walk(fragment);
+  return parts.join("").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function readSelectionInRoot(root: HTMLElement | null, requireReadableContainer: boolean): string {
+  if (!root || root.closest("[hidden], [inert]")) return "";
+  if (root.ownerDocument.querySelector("dialog[open]")) return "";
+  const selection = root.ownerDocument.defaultView?.getSelection?.();
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0) return "";
+  const fragments: DocumentFragment[] = [];
+  let strippedExcluded = false;
+  for (let i = 0; i < selection.rangeCount; i++) {
+    const range = selection.getRangeAt(i);
+    if (!isValidSelectionRange(range, root, requireReadableContainer)) return "";
+    const fragment = range.cloneContents();
+    for (const node of fragment.querySelectorAll(cloneStripSelector)) {
+      if (node.textContent?.trim()) strippedExcluded = true;
+      node.remove();
+    }
+    fragments.push(fragment);
+  }
+  if (!strippedExcluded && selection.rangeCount === 1) {
+    return selection.toString().trim();
+  }
+  return fragments.map(extractFragmentText).filter(Boolean).join("\n\n").trim();
 }
 
 export function selectedTextInside(container: HTMLElement | null): string {
-  if (!container) return "";
-  const selection = container.ownerDocument.defaultView?.getSelection?.();
-  if (!selection || selection.isCollapsed || selection.rangeCount === 0) return "";
-  const text = selection.toString().trim();
-  if (!text) return "";
-  for (let i = 0; i < selection.rangeCount; i++) {
-    const range = selection.getRangeAt(i);
-    if (!container.contains(range.commonAncestorContainer)) return "";
-    const anchor = nodeElement(range.startContainer);
-    const focus = nodeElement(range.endContainer);
-    if (anchor?.closest(excludedSelector) || focus?.closest(excludedSelector)) return "";
-  }
-  return text;
+  return readSelectionInRoot(container, false);
 }
 
 function readConversationSelection(root: HTMLElement | null): string {
-  if (!root) return "";
-  const selection = root.ownerDocument.defaultView?.getSelection?.();
-  if (!selection || selection.isCollapsed || selection.rangeCount === 0) return "";
-  const range = selection.getRangeAt(0);
-  if (!isReadableMessageNode(range.startContainer, root) || !isReadableMessageNode(range.endContainer, root)) return "";
-  return selection.toString().trim();
+  return readSelectionInRoot(root, true);
 }
 
 export default function ComposerSelectionQuote({
   messagesRef,
   enabled,
+  resetKey,
   onQuote,
 }: {
   messagesRef: RefObject<HTMLDivElement | null>;
   enabled: boolean;
+  resetKey?: string;
   onQuote: (text: string) => void;
 }) {
   useLocale();
   const [selectedText, setSelectedText] = useState("");
   const snapshotRef = useRef("");
   const preservingRef = useRef(false);
-  const releaseFrameRef = useRef<number | null>(null);
+  const releaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
+  const clearReleaseTimer = () => {
+    if (releaseTimerRef.current !== null) {
+      clearTimeout(releaseTimerRef.current);
+      releaseTimerRef.current = null;
+    }
+  };
+
   useEffect(() => {
+    clearReleaseTimer();
+    preservingRef.current = false;
     if (!enabled) {
       snapshotRef.current = "";
-      preservingRef.current = false;
       setSelectedText("");
       return;
     }
     const doc = messagesRef.current?.ownerDocument ?? (typeof document !== "undefined" ? document : null);
     if (!doc) return;
+    const win = doc.defaultView ?? (typeof window !== "undefined" ? window : null);
     const sync = () => {
       if (preservingRef.current) return;
       const next = readConversationSelection(messagesRef.current);
@@ -81,39 +146,44 @@ export default function ComposerSelectionQuote({
         // Keep the captured selection across touch/mouse pointerdown so the
         // browser clearing selection before click does not unmount this bar.
         preservingRef.current = true;
-        if (releaseFrameRef.current !== null) {
-          cancelAnimationFrame(releaseFrameRef.current);
-          releaseFrameRef.current = null;
-        }
+        clearReleaseTimer();
+      } else if (preservingRef.current || releaseTimerRef.current !== null) {
+        clearReleaseTimer();
+        preservingRef.current = false;
       }
     };
     const handlePointerRelease = () => {
       if (!preservingRef.current) return;
-      if (releaseFrameRef.current !== null) cancelAnimationFrame(releaseFrameRef.current);
-      releaseFrameRef.current = requestAnimationFrame(() => {
-        releaseFrameRef.current = null;
+      clearReleaseTimer();
+      releaseTimerRef.current = setTimeout(() => {
+        releaseTimerRef.current = null;
         if (!preservingRef.current) return;
         preservingRef.current = false;
         sync();
-      });
+      }, 300);
     };
+    snapshotRef.current = "";
+    setSelectedText("");
     sync();
     doc.addEventListener("selectionchange", sync);
     doc.addEventListener("pointerdown", handlePointerDown, true);
     doc.addEventListener("pointerup", handlePointerRelease, true);
     doc.addEventListener("pointercancel", handlePointerRelease, true);
+    win?.addEventListener("pocket-reading-visibility-change", sync);
     return () => {
-      if (releaseFrameRef.current !== null) cancelAnimationFrame(releaseFrameRef.current);
+      clearReleaseTimer();
       doc.removeEventListener("selectionchange", sync);
       doc.removeEventListener("pointerdown", handlePointerDown, true);
       doc.removeEventListener("pointerup", handlePointerRelease, true);
       doc.removeEventListener("pointercancel", handlePointerRelease, true);
+      win?.removeEventListener("pocket-reading-visibility-change", sync);
     };
-  }, [enabled, messagesRef]);
+  }, [enabled, messagesRef, resetKey]);
 
   if (!enabled || !selectedText) return null;
 
   const clearSelection = () => {
+    clearReleaseTimer();
     preservingRef.current = false;
     snapshotRef.current = "";
     setSelectedText("");
@@ -131,7 +201,6 @@ export default function ComposerSelectionQuote({
     <div
       ref={containerRef}
       className="composer-selection-quote"
-      data-composer-reading-control=""
       role="region"
       aria-label={t("引用选中内容")}
     >
@@ -151,7 +220,11 @@ export default function ComposerSelectionQuote({
         aria-label={t("取消引用")}
         title={t("取消引用")}
         onMouseDown={event => { if (event.button === 0) event.preventDefault(); }}
-        onClick={clearSelection}
+        onClick={event => {
+          const fromKeyboard = event.detail === 0;
+          clearSelection();
+          if (fromKeyboard) messagesRef.current?.focus({ preventScroll: true });
+        }}
       >
         <AppIcon icon={X} kind="auxiliary" aria-hidden="true" />
       </button>

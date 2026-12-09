@@ -20,12 +20,31 @@
   min-height: 44px;
   padding: 6px 4px;
   border: 0;
+  border-radius: calc(var(--radius-control) - 2px);
   background: transparent;
   color: inherit;
   font: inherit;
   font-size: 13px;
   text-align: left;
   cursor: pointer;
+}
+
+.composer-selection-quote-action:active {
+  background: var(--soft);
+}
+
+.composer-selection-quote-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.code-block-header {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.app-shell[data-provider="claude"] .sidebar [data-view="codex-pinned"] {
+  display: none;
 }
 
 .composer-selection-quote-action > svg {
@@ -59,7 +78,7 @@
 
 .message-footer .quote-button {
   flex-shrink: 0;
-  margin-inline: 0;
+  margin: 0;
   width: 44px;
   height: 44px;
   min-width: 44px;
@@ -72,7 +91,7 @@
 }
 
 .composer-actions > .composer-recall {
-  margin-right: auto;
+  margin: 0 auto 0 0;
   flex: none;
   width: 44px;
   height: 44px;
@@ -89,6 +108,7 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
+  .composer-selection-quote-action:hover,
   .message-footer .quote-button:hover,
   .composer-actions > .composer-recall:hover {
     background: var(--soft);
