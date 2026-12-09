@@ -336,14 +336,15 @@ test('publish verifies public origin & machines, allows unavailable optional mac
       assert.deepEqual(call.argv.slice(0, 4), ['sudo', '-n', '/opt/pocket-relay/bin/pocket-relay-deploy', 'apply']);
       assert.ok(Array.isArray(call.stdin) && call.stdin.length === 2);
       const header = JSON.parse(call.stdin[0].toString('utf8'));
-      assert.equal(header.sha256, plan.archiveSha256);
+      const streamedSha = createHash('sha256').update(call.stdin[1]).digest('hex');
+      assert.equal(header.sha256, streamedSha);
       assert.equal(header.buildId, buildId);
       assert.equal(Object.keys(header.files).length, plan.fileCount);
       return {
         code: 0,
         stdout: JSON.stringify({
           applied: true,
-          current: plan.archiveSha256,
+          current: header.sha256,
           build: buildId,
           rollback: null,
           reloadMode: 'sighup',

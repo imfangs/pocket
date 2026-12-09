@@ -20,6 +20,7 @@ import https from 'node:https';
 import { isMain } from './is-main.mjs';
 import { archiveRelayPackage, packageRelay } from './package-relay.mjs';
 import { readPublicBuildAssetPolicy } from './prepare-pages.mjs';
+import { readUsageAnalyticsConfig } from './usage-analytics-config.mjs';
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
 const MACHINE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -688,7 +689,7 @@ def _read_build_id(release_dir):
 
 def _atomic_symlink(target_path, link_path):
     parent = Path(link_path).parent
-    tmp_link = parent / f".current.next.{os.getpid()}.{time.time_ns()}"
+    tmp_link = parent / f".current.next.{os.getpid()}.{int(time.time() * 1000000)}"
     if tmp_link.exists() or tmp_link.is_symlink():
         tmp_link.unlink()
     os.symlink(str(target_path), str(tmp_link))
@@ -726,7 +727,7 @@ def _validate_release(release_dir, expected_build_id, settings):
             "--config",
             val_cfg_path,
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
             raise RuntimeError(f"Release validation failed (exit {proc.returncode}): {detail}")
@@ -794,13 +795,13 @@ def _reload_or_restart(expected_build_id, code_changed, force_restart, dist_uses
 
     can_sighup = (not force_restart) and (not code_changed) and dist_uses_current and has_old_release
     if can_sighup:
-        proc = subprocess.run([systemctl_bin, "kill", "-s", "HUP", service_name], capture_output=True, text=True, timeout=15)
+        proc = subprocess.run([systemctl_bin, "kill", "-s", "HUP", service_name], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=15)
         if proc.returncode == 0:
             ok, _ = _poll_loopback_build(port, host, expected_build_id, sighup_timeout)
             if ok:
                 return True, "sighup", None
 
-    proc = subprocess.run([systemctl_bin, "restart", service_name], capture_output=True, text=True, timeout=30)
+    proc = subprocess.run([systemctl_bin, "restart", service_name], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
         return False, "restart", f"systemctl restart failed (exit {proc.returncode}): {detail}"
@@ -827,7 +828,7 @@ def _prune_releases(releases_dir, keep_releases, protected_names):
     pruned = []
     for _, name, path in candidates:
         if name not in kept:
-            shutil.rmtree(path)
+            shutil.rmtree(str(path))
             pruned.append(name)
     pruned.sort()
     return pruned
@@ -846,7 +847,7 @@ def apply_release(archive_path, sha256, build_id, manifest_files, keep_releases,
     releases_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(releases_dir, 0o755)
 
-    staging_dir = releases_dir / f".staging-{sha256}-{os.getpid()}-{time.time_ns()}"
+    staging_dir = releases_dir / f".staging-{sha256}-{os.getpid()}-{int(time.time() * 1000000)}"
     replaced_dir = None
     release_dir = releases_dir / sha256
     created_new_release_dir = False
@@ -879,12 +880,12 @@ def apply_release(archive_path, sha256, build_id, manifest_files, keep_releases,
                     existing_file = release_dir / rel
                     if not existing_file.is_file() or _sha256_file(existing_file) != expected_digest:
                         raise ValueError(f"Existing active release differs from archive at {rel}")
-                shutil.rmtree(staging_dir)
+                shutil.rmtree(str(staging_dir))
             else:
-                replaced_dir = releases_dir / f".replaced-{sha256}-{os.getpid()}-{time.time_ns()}"
+                replaced_dir = releases_dir / f".replaced-{sha256}-{os.getpid()}-{int(time.time() * 1000000)}"
                 os.rename(str(release_dir), str(replaced_dir))
                 os.rename(str(staging_dir), str(release_dir))
-                shutil.rmtree(replaced_dir, ignore_errors=True)
+                shutil.rmtree(str(replaced_dir), ignore_errors=True)
                 replaced_dir = None
                 created_new_release_dir = True
         else:
@@ -917,7 +918,7 @@ def apply_release(archive_path, sha256, build_id, manifest_files, keep_releases,
                 _atomic_symlink(old_release_dir, current_link)
                 rolled_back = True
                 systemctl_bin = _find_bin("systemctl", ("/usr/bin/systemctl", "/bin/systemctl"))
-                subprocess.run([systemctl_bin, "restart", settings["serviceName"]], capture_output=True, text=True, timeout=30)
+                subprocess.run([systemctl_bin, "restart", settings["serviceName"]], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
                 try:
                     old_build_id = _read_build_id(old_release_dir)
                     restart_timeout = _env_float("POCKET_DEPLOY_RESTART_TIMEOUT", 10.0)
@@ -956,13 +957,13 @@ def apply_release(archive_path, sha256, build_id, manifest_files, keep_releases,
         }
     except Exception:
         if staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
+            shutil.rmtree(str(staging_dir), ignore_errors=True)
         if replaced_dir is not None and replaced_dir.exists() and not release_dir.exists():
             os.rename(str(replaced_dir), str(release_dir))
         elif created_new_release_dir and release_dir.exists():
             # Keep failed new release only if current still points to it; otherwise clean up
             if not (current_link.is_symlink() and current_link.resolve() == release_dir):
-                shutil.rmtree(release_dir, ignore_errors=True)
+                shutil.rmtree(str(release_dir), ignore_errors=True)
         raise
     finally:
         if cleanup_archive and archive_path and os.path.exists(archive_path):
@@ -1026,7 +1027,7 @@ def rollback_release(target_sha, force_restart, settings):
         if previous_dir is not None and previous_dir.is_dir():
             _atomic_symlink(previous_dir, current_link)
             systemctl_bin = _find_bin("systemctl", ("/usr/bin/systemctl", "/bin/systemctl"))
-            subprocess.run([systemctl_bin, "restart", settings["serviceName"]], capture_output=True, text=True, timeout=30)
+            subprocess.run([systemctl_bin, "restart", settings["serviceName"]], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
         raise RuntimeError(f"Rollback failed: {failure_reason}")
 
     return {
@@ -1253,11 +1254,56 @@ export function httpGet(origin, path, { timeoutMs = 15_000, headers = {} } = {})
   });
 }
 
-function runVerifyPublicCli(publicOrigin) {
+async function verifyPublicWithNodeHttp(publicOrigin, request) {
+  const repoRoot = fileURLToPath(new URL('../', import.meta.url));
+  const analytics = readUsageAnalyticsConfig(repoRoot);
+  const page = await request(publicOrigin, '/');
+  const policy = page.headers?.['content-security-policy'];
+  const expectedPolicy = readFileSync(new URL('../public/_headers', import.meta.url), 'utf8').match(/Content-Security-Policy: (.+)/)?.[1];
+  if (page.status !== 200 || !expectedPolicy || policy !== expectedPolicy) {
+    throw new Error('Published document CSP does not match the application policy');
+  }
+  const connects = policy.split(';').map(v => v.trim()).find(v => v.startsWith('connect-src '))?.split(/\s+/).slice(1) ?? [];
+  if (analytics.enabled && (!connects.includes(new URL(analytics.apiHost).origin) || !connects.includes('https://us-assets.i.posthog.com'))) {
+    throw new Error('Published CSP blocks the configured PostHog ingestion or remote configuration');
+  }
+  for (const path of ['/api/catalog', '/api/export']) {
+    const r = await request(publicOrigin, path);
+    if (r.status !== 401) throw new Error(`${path} must require authentication: ${r.status}`);
+  }
+  const manifestRes = await request(publicOrigin, '/manifest.webmanifest');
+  if (manifestRes.status !== 200) throw new Error(`Manifest must return HTTP 200: ${manifestRes.status}`);
+  let manifest;
+  try {
+    manifest = JSON.parse(manifestRes.body);
+  } catch {
+    throw new Error('Manifest response is not valid JSON');
+  }
+  if (manifest?.display !== 'standalone') throw new Error('Manifest unavailable');
+  return {
+    ok: true,
+    anonymousProtected: true,
+    manifest: true,
+    documentCsp: true,
+    analyticsConnections: analytics.enabled ? 'allowed' : 'disabled',
+    transport: 'node-https-fallback',
+  };
+}
+
+function runVerifyPublicCli(publicOrigin, request = httpGet) {
   return new Promise((resolvePromise, rejectPromise) => {
-    execFile(process.execPath, [VERIFY_PUBLIC_SCRIPT, publicOrigin], { timeout: 30_000 }, (error, stdout, stderr) => {
+    execFile(process.execPath, [VERIFY_PUBLIC_SCRIPT, publicOrigin], { timeout: 30_000 }, async (error, stdout, stderr) => {
       if (error) {
         const detail = (stderr || stdout || error.message || '').trim();
+        if (/\(curl (?:35|52|56),/.test(detail)) {
+          try {
+            resolvePromise(await verifyPublicWithNodeHttp(publicOrigin, request));
+            return;
+          } catch (fallbackError) {
+            rejectPromise(new Error(`verify-public fallback failed for ${publicOrigin}: ${fallbackError.message}`));
+            return;
+          }
+        }
         rejectPromise(new Error(`verify-public.mjs failed for ${publicOrigin}: ${detail}`));
         return;
       }
@@ -1350,7 +1396,7 @@ export async function verifyPublicEndpoint(
   } = {},
 ) {
   const cfg = normalizeDeployConfig(config);
-  const verifyPublic = await runVerifyPublicScript(cfg.publicOrigin);
+  const verifyPublic = await runVerifyPublicScript(cfg.publicOrigin, request);
 
   const versionRes = await request(cfg.publicOrigin, '/pocket-version.json');
   if (versionRes.status !== 200) {
