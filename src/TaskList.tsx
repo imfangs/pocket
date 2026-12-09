@@ -10,7 +10,8 @@ import {
   Clock,
   AlarmClockOff,
 } from "lucide-react";
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { ProviderContext } from "./ConversationMessage";
 import type { ActivityFilter, Thread, ThreadSort, View } from "./types";
 import { ago } from "./model";
 import type { ListRecordedActivity } from "./listActivityCache";
@@ -60,6 +61,8 @@ interface Props {
 }
 export default function TaskList(p: Props) {
   useLocale();
+  const contextProvider = useContext(ProviderContext);
+  const isClaude = (p.provider ?? contextProvider) === "claude";
   const [limits, setLimits] = useState(() => new Map<string, number>());
   const [openRowId, setOpenRowId] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState<{ id: string; kind: "priority" | "hidden" } | null>(null);
@@ -390,7 +393,7 @@ export default function TaskList(p: Props) {
                     {pocketPriority(t) && <AppIcon icon={Star} kind="marker" className="priority-icon"
                       data-list-status="priority" data-list-status-key="pocket" role="img" aria-label={tr("Pocket 优先关注")} />}
                     {codexPinned(t) && <AppIcon icon={Pin} kind="marker" className="pin-icon"
-                      data-list-status="codex-pin" data-list-status-key="codex" data-pin-source="codex" role="img" aria-label={tr("Codex 置顶")} />}
+                      data-list-status="codex-pin" data-list-status-key="codex" data-pin-source="codex" role="img" aria-label={tr(isClaude ? "Claude 置顶" : "Codex 置顶")} />}
                     {hasAutomations && <span className="thread-automation-icon" data-automation-state={automationState}
                       data-automation-stale={automations.stale || undefined} data-list-status="automation"
                       role="img" aria-label={automationLabel} title={automationLabel}>

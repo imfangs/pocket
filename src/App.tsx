@@ -635,13 +635,7 @@ export default function App({
     setMobile(false);
     refreshAfterActivity();
   });
-  useEffect(() => {
-    if (provider === "claude" && scope === "codex-pinned") {
-      setNavigation(previous => changeNavigation(previous, { type: "scope", scope: "all" }));
-    }
-  }, [provider, scope]);
   const switchView = (view: View) => {
-    if (provider === "claude" && view === "codex-pinned") return;
     if (view === "all" || view === "priority" || view === "codex-pinned" || view === "archived" || view === "hidden")
       updateNavigation({ type: "scope", scope: view }, true);
   };
@@ -918,8 +912,8 @@ export default function App({
               error={catalogReadError} stale={taskStatuses.listRuntimeStale}
               cachedStatus={taskStatuses.listRuntimeCached} cachedList={catalogFromDisk}
               retry={() => { void syncTasks().catch(() => {}); void taskStatuses.refresh(); }} />}>
-              {provider !== "claude" && scope === "codex-pinned" && navigationCounts.hiddenCodexPinned > 0 && catalog.sourceInfo && !catalogFromDisk && !catalog.sourceError && (
-                <p className="pinned-hidden-summary">{tr("Codex 共置顶 {{total}} 个，{{hidden}} 个已在 Pocket 隐藏", {
+              {scope === "codex-pinned" && navigationCounts.hiddenCodexPinned > 0 && catalog.sourceInfo && !catalogFromDisk && !catalog.sourceError && (
+                <p className="pinned-hidden-summary">{tr(provider === "claude" ? "Claude 共置顶 {{total}} 个，{{hidden}} 个已在 Pocket 隐藏" : "Codex 共置顶 {{total}} 个，{{hidden}} 个已在 Pocket 隐藏", {
                   total: navigationCounts.codexPinned + navigationCounts.hiddenCodexPinned, hidden: navigationCounts.hiddenCodexPinned,
                 })}</p>
               )}

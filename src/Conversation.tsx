@@ -533,7 +533,8 @@ export default function Conversation({
   const canRecheckOriginalTurn = autoDirect && !attachments.length && canDeliverText && !codexQueue.outstanding && networkObserved.current.history &&
     history?.source === "rollout" && history.canCheckActiveTurn && history.canAttemptSend !== false && !compatibilityCode &&
     !history.queuePaused && !history.outbox?.length && !history.pendingRequests?.length;
-  const waitingForUploads = nativePrimary && !filesReady && !codexQueue.canReserveNativeAttachments;
+  const claudeWaitingForUploads = isClaude && attachments.length > 0 && !filesReady;
+  const waitingForUploads = (nativePrimary && !filesReady && !codexQueue.canReserveNativeAttachments) || claudeWaitingForUploads;
   const imageBytesExceeded = nativePrimary && attachments.reduce((bytes, file) => bytes +
     (file.attachment?.kind === "image" ? file.attachment.size : 0), 0) > codexQueue.maxNativeImageBytes;
   const discoveringDelivery = !isClaude && useDeliveryQueue && !nativePrimary && codexQueue.discovery === "checking";
@@ -1301,6 +1302,7 @@ export default function Conversation({
     if (restoreOnlyAction) return restoring ? { label: t("取消归档中…"), icon: LoaderCircle } : { label: t("取消归档"), icon: ArchiveRestore };
     if (connectionOnlyAction) return connecting ? { label: t("连接中…"), icon: LoaderCircle } : { label: t("重试连接"), icon: RefreshCw };
     if (sending || codexQueue.preparing) return { label: t("提交中…"), icon: Send };
+    if (claudeWaitingForUploads) return { label: t("上传中…"), icon: LoaderCircle };
     if (draft.requestId || uncertainSameText) return { label: t("核对发送状态"), icon: RefreshCw };
     if (managementBlocked) return { label: t("暂不可发送"), icon: Send };
     if (receiptMatch === "checking") return { label: t("核对后发送"), icon: RefreshCw };
@@ -1498,7 +1500,6 @@ export default function Conversation({
             if (!event.repeat) event.currentTarget.form?.requestSubmit();
           }}
           onPaste={event => {
-            if (isClaude) return;
             const files = [...event.clipboardData.items].filter(item => item.kind === "file" && item.type.startsWith("image/")).flatMap(item => { const file = item.getAsFile(); return file ? [file] : []; });
             if (files.length) { event.preventDefault(); if (targetAvailable && !draft.requestId) addFiles(files); }
           }}
@@ -1542,7 +1543,7 @@ export default function Conversation({
             codexQueue.canSendAndOpen ? t("可能在所选 Mac 打开此会话。忙时排队，本轮完成后自动进入下一轮。") : t("通过 Codex 队列发送。原会话忙时，本轮完成后自动续发。")}
         </small>}
         <div className="composer-actions">
-          {!isClaude && <AttachmentPicker disabled={!targetAvailable || !!draft.requestId || attachments.length >= MAX_ATTACHMENTS} onFiles={addFiles} onPickingChange={composer.setPicking} preserveFocus />}
+          <AttachmentPicker disabled={!targetAvailable || !!draft.requestId || attachments.length >= MAX_ATTACHMENTS} onFiles={addFiles} onPickingChange={composer.setPicking} preserveFocus />
           {canRecall && <IconButton
             type="button"
             className="composer-recall"

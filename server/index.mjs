@@ -472,7 +472,6 @@ export function makeApp(options = {}) {
         if (method === "GET" && !uploadId)
           return json(res, 200, desktop.attachments.list(threadId));
         if (method === "PUT" && uploadId) {
-          if (isClaude) throw new AppError("Claude 连接暂不支持上传附件", 409);
           if ([...url.searchParams.keys()].some(key => !["name", "requestId"].includes(key)) || url.searchParams.getAll("name").length !== 1 || url.searchParams.getAll("requestId").length > 1) throw new AppError("附件参数无效");
           if (Number(req.headers["content-length"]) > desktop.attachments.maxBytes) throw new AppError("每个附件最多 20 MiB", 413);
           req.setTimeout(120000, () => req.destroy());

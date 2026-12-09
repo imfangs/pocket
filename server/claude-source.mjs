@@ -30,6 +30,26 @@ function setCachedSourceMeta(fileVersion, entry) {
   }
 }
 
+function readDesktopPinnedOrder(desktopRoots) {
+  const order = new Map();
+  for (const root of desktopRoots) {
+    const cfgPath = join(root, "claude_desktop_config.json");
+    if (!existsSync(cfgPath)) continue;
+    let data;
+    try { data = JSON.parse(readFileSync(cfgPath, "utf8")); } catch { continue; }
+    const list = data?.preferences?.epitaxyPrefs?.["dframe-local-slice"]?.pinnedOrder;
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) {
+      if (typeof raw !== "string") continue;
+      const localId = raw.startsWith("code:") ? raw.slice("code:".length) : raw;
+      if (localId.startsWith("local_") && !order.has(localId)) {
+        order.set(localId, order.size);
+      }
+    }
+  }
+  return order;
+}
+
 function scanDesktopSessions(desktopRoots) {
   const byCliId = new Map();
   const deletedCliIds = new Set();
@@ -67,6 +87,7 @@ function scanDesktopSessions(desktopRoots) {
             title: typeof data.title === "string" ? data.title.trim() : "",
             cwd: typeof data.cwd === "string" ? data.cwd : (typeof data.originCwd === "string" ? data.originCwd : ""),
             archived: data.isArchived === true,
+            isStarred: data.isStarred === true,
             createdAt: Number(data.createdAt || 0) || null,
             lastActivityAt: activity || null,
             lastFocusedAt: Number(data.lastFocusedAt || 0) || null,
@@ -182,6 +203,7 @@ export function readClaudeSource({
   now = Date.now,
 }) {
   const { byCliId: desktopById, deletedCliIds } = scanDesktopSessions(desktopRoots);
+  const pinnedOrderMap = readDesktopPinnedOrder(desktopRoots);
   const liveById = readLiveClaudeSessions(claudeHome, { checkPid });
   const jsonlById = scanProjectJsonls(claudeHome);
 
@@ -248,11 +270,19 @@ export function readClaudeSource({
     );
     const modelSettings = savedModelSettings(desktop?.model || parsed?.model, parsed?.effort);
 
+    const pinIndex = desktop?.desktopId && pinnedOrderMap.has(desktop.desktopId)
+      ? pinnedOrderMap.get(desktop.desktopId)
+      : -1;
+    const isPinned = !archived && (pinIndex >= 0 || desktop?.isStarred === true);
+    const pinnedOrder = isPinned ? (pinIndex >= 0 ? pinIndex : 10000) : -1;
+
     rawItems.push({
       id,
       cwd,
       title,
       archived,
+      pinned: isPinned,
+      pinnedOrder,
       createdAt,
       updatedAt,
       lastMessageAt,
@@ -280,8 +310,9 @@ export function readClaudeSource({
       projectId: project ? project.id : null,
       projectName: project ? project.name : null,
       archived: item.archived,
-      pinned: false,
-      pinnedOrder: -1,
+      pinned: item.pinned,
+      codexPinned: item.pinned,
+      pinnedOrder: item.pinnedOrder,
       separator: false,
       source: item.source,
       createdAt: item.createdAt,

@@ -19,6 +19,7 @@ import {
   contentFileVersion,
 } from "./pocket-content.mjs";
 import { turnFailureFromError } from "../shared/turn-failure.mjs";
+import { userAttachmentEnvelope } from "../shared/user-attachment-envelope.mjs";
 import { UUID_RE } from "./claude-runtime.mjs";
 
 const MAX_MESSAGE_CHARS = 16000;
@@ -41,6 +42,8 @@ function stripSystemTags(raw) {
     .replace(/<local-command-caveat>[\s\S]*?<\/local-command-caveat>/g, "")
     .replace(/<local-command-stdout>[\s\S]*?<\/local-command-stdout>/g, "")
     .replace(/<task-notification>[\s\S]*?<\/task-notification>/g, "");
+  // Preserve leading/trailing newlines on Pocket attachment envelopes so attachments.enrich() can strip them cleanly.
+  if (userAttachmentEnvelope(text)) return text;
   // Unwrap slash command envelope cleanly if it was an explicit user slash command
   const cmd = text.match(/<command-name>([^<]+)<\/command-name>(?:\s*<command-message>[^<]*<\/command-message>)?(?:\s*<command-args>([\s\S]*?)<\/command-args>)?/);
   if (cmd) {

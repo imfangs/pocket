@@ -445,12 +445,13 @@ test('makeApp(provider=claude) serves model/rename contracts, echo binding, two-
   });
   assert.equal(openRes.status, 409);
 
+  // Invalid image bytes are rejected with 415 by attachment validator
   const uploadRes = await fetch(`${base}/api/tasks/${SID_IDLE}/attachments/${randomUUID()}?name=test.png`, {
     method: 'PUT',
     headers: { ...auth, Origin: base, 'X-Navigator-Token': catalog.csrfToken, 'Content-Type': 'image/png' },
     body: Buffer.from([1, 2, 3]),
   });
-  assert.equal(uploadRes.status, 409);
+  assert.equal(uploadRes.status, 415);
 
   // 3. History, Transcript (with PocketContent readable:true) & Pagination contract
   const idleHist = await fetch(`${base}/api/tasks/${SID_IDLE}/history`, { headers: auth }).then(r => r.json());
@@ -918,4 +919,116 @@ test('makeApp(provider=claude) exposes asyncQuestions and handles POST /question
   const histAfter = await fetch(`${base}/api/tasks/${SID_Q}/history`, { headers: auth }).then(r => r.json());
   assert.deepEqual(histAfter.asyncQuestions[0].response, { requestId: ansReqId, status: 'accepted' });
 });
+
+test('makeApp(provider=claude) supports image/file uploads, --add-dir attachment sending, envelope stripping, and Claude Desktop pinnedOrder/isStarred', async t => {
+  const f = buildFixture(t);
+  // Configure pinnedOrder in claude_desktop_config.json and isStarred on local_*.json
+  writeFileSync(join(f.desktopRoot, 'claude_desktop_config.json'), JSON.stringify({
+    preferences: {
+      epitaxyPrefs: {
+        'dframe-local-slice': {
+          pinnedOrder: ['code:local_busy', 'code:local_idle'],
+        },
+      },
+    },
+  }));
+  const idleMetaPath = join(f.desktopRoot, 'claude-code-sessions/org-1/profile-1/local_idle.json');
+  const idleMeta = JSON.parse(readFileSync(idleMetaPath, 'utf8'));
+  idleMeta.isStarred = true;
+  writeFileSync(idleMetaPath, JSON.stringify(idleMeta));
+  writeFileSync(join(f.desktopRoot, 'claude-code-sessions/org-1/profile-1/local_busy.json'), JSON.stringify({
+    sessionId: 'local_busy',
+    cliSessionId: SID_BUSY,
+    title: '忙会话 · 置顶第一',
+    cwd: f.projB,
+    isArchived: false,
+    isStarred: true,
+    createdAt: Date.now() - 8000,
+    lastActivityAt: Date.now() - 6000,
+  }));
+
+  const runnerCalls = [];
+  const app = makeApp({
+    provider: 'claude',
+    dataDir: f.dataDir,
+    claudeHome: f.claudeHome,
+    machineId: 'ged-claude',
+    claudeSource: { desktopRoots: [f.desktopRoot], checkPid: () => true },
+    claude: {
+      desktopRoots: [f.desktopRoot],
+      checkPid: () => true,
+      claudeBin: '/fake/claude',
+      runner: async ({ args, onStarted }) => {
+        const prompt = args.at(-1);
+        runnerCalls.push({ args, prompt });
+        const tid = randomUUID();
+        onStarted?.({ turnId: tid });
+        appendFileSync(join(f.claudeHome, 'projects/proj-a', `${SID_IDLE}.jsonl`), JSON.stringify({
+          type: 'user',
+          uuid: 'u-att-' + tid,
+          promptId: tid,
+          timestamp: new Date().toISOString(),
+          message: { role: 'user', content: prompt },
+        }) + '\n');
+        return { ok: true, sessionId: SID_IDLE, turnId: tid, resultText: '已看到附件' };
+      },
+    },
+  });
+  await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    app.server.closeAllConnections();
+    await new Promise(resolve => app.server.close(resolve));
+  });
+  const base = `http://127.0.0.1:${app.server.address().port}`;
+  const auth = { Authorization: `Bearer ${app.auth.localToken}` };
+  const catalog = await fetch(`${base}/api/catalog`, { headers: auth }).then(r => r.json());
+  const writes = { ...auth, Origin: base, 'Content-Type': 'application/json', 'X-Navigator-Token': catalog.csrfToken };
+
+  // 1. Verify pinnedOrder & isStarred are projected into catalog
+  const busyThread = catalog.threads.find(item => item.id === SID_BUSY);
+  const idleThread = catalog.threads.find(item => item.id === SID_IDLE);
+  assert.equal(busyThread.pinned, true);
+  assert.equal(busyThread.codexPinned, true);
+  assert.equal(busyThread.pinnedOrder, 0);
+  assert.equal(idleThread.pinned, true);
+  assert.equal(idleThread.codexPinned, true);
+  assert.equal(idleThread.pinnedOrder, 1);
+
+  // 2. Upload a real text file attachment to Claude session
+  const uploadId = randomUUID();
+  const putRes = await fetch(`${base}/api/tasks/${SID_IDLE}/attachments/${uploadId}?name=notes.txt`, {
+    method: 'PUT',
+    headers: { ...auth, Origin: base, 'Content-Type': 'text/plain', 'X-Navigator-Token': catalog.csrfToken },
+    body: Buffer.from('hello from phone attachment\n'),
+  });
+  assert.equal(putRes.status, 200);
+  const uploaded = await putRes.json();
+  assert.equal(uploaded.id, uploadId);
+  assert.equal(uploaded.name, 'notes.txt');
+
+  // 3. Send attachment-only message (empty text allowed when attachments present)
+  const reqId = randomUUID();
+  const sendRes = await fetch(`${base}/api/tasks/${SID_IDLE}/messages`, {
+    method: 'POST',
+    headers: writes,
+    body: JSON.stringify({ requestId: reqId, text: '', attachments: [uploadId] }),
+  }).then(r => r.json());
+  assert.equal(sendRes.status, 'accepted');
+  assert.equal(runnerCalls.length, 1);
+  // Verify --add-dir grants Claude access to the uploaded attachment directory
+  const addDirIdx = runnerCalls[0].args.indexOf('--add-dir');
+  assert.ok(addDirIdx >= 0, 'Claude CLI must receive --add-dir for uploaded attachment');
+  assert.match(runnerCalls[0].prompt, /# Files mentioned by the user:/);
+  assert.match(runnerCalls[0].prompt, /## notes\.txt:/);
+
+  // 4. History enriches the echoed message: strips envelope and restores public attachment card
+  const hist = await fetch(`${base}/api/tasks/${SID_IDLE}/history`, { headers: auth }).then(r => r.json());
+  const echoed = hist.messages.find(m => m.clientMessageId === reqId);
+  assert.ok(echoed, 'echoed attachment message must be present in history');
+  assert.equal(echoed.text, '');
+  assert.equal(echoed.attachments?.length, 1);
+  assert.equal(echoed.attachments[0].id, uploadId);
+  assert.equal(echoed.attachments[0].name, 'notes.txt');
+});
+
 

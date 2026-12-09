@@ -1,11 +1,13 @@
 {
   "Codex 共置顶 {{total}} 个，{{hidden}} 个已在 Pocket 隐藏": "{{total}} pinned in Codex, {{hidden}} hidden in Pocket",
+  "Claude 共置顶 {{total}} 个，{{hidden}} 个已在 Pocket 隐藏": "{{total}} pinned in Claude, {{hidden}} hidden in Pocket",
   "已离线，联网后自动恢复。": "Offline. Reconnecting when you're back online.",
   "连接暂未恢复，请重试。": "Still unable to connect. Try again.",
   "正在同步列表…": "Syncing conversations…",
   "等待列表同步": "Waiting to sync conversations",
   "5 分钟内新建，": "Created in the last 5 minutes,",
   "Codex 置顶": "Pinned in Codex",
+  "Claude 置顶": "Pinned in Claude",
   "Pocket 优先关注": "Followed in Pocket",
   "上次的目录或项目已不可用，请重新选择。": "Your last folder or project is no longer available. Choose another.",
   "下拉刷新": "Pull to refresh",
